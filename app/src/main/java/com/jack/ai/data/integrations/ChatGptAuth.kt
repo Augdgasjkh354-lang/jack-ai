@@ -225,6 +225,9 @@ object ChatGptAuth {
             if (!r.isSuccessful) {
                 val err = o?.get("error").string().ifBlank { (o?.get("error") as? JsonObject)?.get("code").string() }
                 if (previous != null && err in TERMINAL) { save(null); throw signedOut() }
+                // 地区不支持是最常见的一种：给一句能看懂、知道怎么办的话，别把英文错误码直接甩给用户
+                if (err == "unsupported_country_region_territory" || text.contains("unsupported_country"))
+                    throw ApiException("ChatGPT 不支持现在连出去的地区（${r.code}），多半是代理节点在香港这类地方。到 设置 → Kavi 专用代理 把「GPT / ChatGPT 走」换成美国、日本、新加坡等地的节点再试", r.code, err)
                 val msg = o?.get("error_description").string().ifBlank { err.ifBlank { text.take(200) } }
                 throw ApiException("ChatGPT 登录服务返回错误（${r.code}）：$msg", r.code, err)
             }

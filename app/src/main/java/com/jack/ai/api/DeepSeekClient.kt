@@ -605,6 +605,8 @@ class DeepSeekClient(
                 json.parseToJsonElement(it).jsonObject["error"]?.jsonObject?.get("message").str()
             }.getOrNull()
         }.orEmpty()
+        // 模型服务不支持所在地区：英文错误码看不懂，直接说怎么办
+        if ("unsupported_country" in (body ?: "")) return "这个模型服务不支持现在连出去的地区（$code），多半是代理节点在香港这类地方：换美国、日本、新加坡等地的节点再试，或者先换个模型"
         val hint = when (code) {
             400 -> "请求格式有问题"
             401, 403 -> "API Key 不对或没有权限，请到设置里检查"

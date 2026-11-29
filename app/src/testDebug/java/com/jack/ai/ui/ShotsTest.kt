@@ -365,7 +365,7 @@ class ShotsTest {
             ChatMessage(role = "assistant", content = "你好！有什么可以帮你？", model = "deepseek-v4-flash"),
             u.copy(alts = listOf(listOf(u.copy(content = "旧的问法")))),
             ChatMessage(role = "assistant", content = "", model = "deepseek-v4-flash",
-                error = "ChatGPT 登录服务返回错误（403）：unsupported_country_region_territory"),
+                error = "ChatGPT 不支持现在连出去的地区（403），多半是代理节点在香港这类地方。到 设置 → Kavi 专用代理 把「GPT / ChatGPT 走」换成美国、日本、新加坡等地的节点再试"),
         ))
         val vm = vm(listOf(c))
         vm.select(c.id)
