@@ -376,18 +376,25 @@
   function strength(h){const [a,b]=h.slice().sort((x,y)=>y.r-x.r),pair=a.r===b.r;return pair?.50+(a.r-2)/12*.5:(a.r+b.r-4)/24*.58+(a.s===b.s?.08:0)+(a.r-b.r<=2?.05:0)+(a.r===14?.045:0)}
   const dist=[];for(let i=0;i<52;i++)for(let j=i+1;j<52;j++)dist.push(strength([deck[i],deck[j]]));dist.sort((a,b)=>b-a);
   const pctCache=new Map();
+  // 169 种起手牌从强到弱（6000 次模拟的单挑、三人胜率加权排序，再按 6 人桌开池表给小对子、同花连张加了可玩性）
+  const ORDER='AKs AQs 66 88 AJs AA KK 77 QQ KQs JJ TT 99 55 KJs ATs QJs A9s AKo A8s AQo KTs QTs 44 AJo A5s JTs ATo KQo A4s A7s KJo K9s KTo Q9s A6s A9o A2s T9s 33 QJo A3s J9s K8s QTo A7o A8o 98s K9o K7s A6o Q8s J8s A5o 87s K6s JTo A4o Q9o K8o T8s K4s 22 97s K5s J9o Q7s Q6s A3o J7s K3s 76s A2o Q8o K2s T7s T9o Q5s Q4s K6o J6s K7o 65s 96s J5s T8o Q3s 86s Q2s K5o J8o J4s Q7o 54s 98o J3s 75s Q6o K4o T6s K3o 85s Q5o J2s T5s T7o 95s J7o 97o K2o 87o 64s J6o T4s Q4o T3s 94s Q3o 86o T2s J5o Q2o 84s T6o 74s 76o J3o 96o 93s 92s 53s 83s J4o 63s 82s T4o 65o T5o 75o 73s 95o 43s J2o 54o 52s 85o 62s T3o 42s 64o T2o 72s 94o 53o 84o 32s 74o 92o 43o 93o 83o 63o 73o 42o 82o 32o 52o 72o 62o'.split(' '),R='23456789TJQKA',ORDER_PCT=new Map();
+  {let cum=0;for(const code of ORDER){const n=code.length===2?6:code[2]==='s'?4:12;ORDER_PCT.set(code,(cum+n/2)/1326);cum+=n}}
+  function code(h){const [a,b]=h.slice().sort((x,y)=>y.r-x.r);return R[a.r-2]+R[b.r-2]+(a.r===b.r?'':a.s===b.s?'s':'o')}
+  function pct2(h){return ORDER_PCT.get(code(h))??.5}
   function pct(h){const ck=h.map(c=>c.r).sort((a,b)=>b-a).join(',')+(h[0].s===h[1].s?'s':'o');if(pctCache.has(ck))return pctCache.get(ck);const v=strength(h);let n=0;for(const x of dist)n+=x>v?1:x===v?.5:0;const result=n/dist.length;pctCache.set(ck,result);return result}
   const cache=new Map();
-  function range(board,desc,known){
-    const ck=JSON.stringify([board,desc,[...known].sort()]);if(cache.has(ck))return cache.get(ck);
+  function range(board,desc,known,v2){
+    const ck=JSON.stringify([board,desc,[...known].sort(),!!v2]);if(cache.has(ck))return cache.get(ck);
     const pool=deck.filter(c=>!known.has(key(c))),out=[];let total=0;
     for(let i=0;i<pool.length;i++)for(let j=i+1;j<pool.length;j++){
-      const h=[pool[i],pool[j]],p=pct(h);let w=Math.max(.006,Math.exp(-Math.pow(p/Math.max(.04,desc.cut*1.2),2)));
+      const h=[pool[i],pool[j]],p=v2?pct2(h):pct(h);let w=Math.max(.006,Math.exp(-Math.pow(p/Math.max(.04,desc.cut*1.2),2)));
       for(const a of desc.actions){if(a.board.length<3)continue;const cat=score([...h,...a.board])[0],top=Math.max(...a.board.map(c=>c.r));const topPair=cat===1&&h.some(c=>c.r===top),over=cat===1&&h[0].r===h[1].r&&h[0].r>top;
         let value=cat>=4?1:cat===3?.93:cat===2?.80:over?.68:topPair?.56:cat===1?.22:.035;
         let draw=0;if(a.board.length<5){const all=[...h,...a.board];const n={};all.forEach(c=>n[c.s]=(n[c.s]||0)+1);if(Object.values(n).some(x=>x===4))draw=.45;const rs=new Set(all.map(c=>c.r));if(rs.has(14))rs.add(1);for(let start=1;start<=10;start++){let missing=0;for(let r=start;r<start+5;r++)if(!rs.has(r))missing++;if(missing===1)draw=Math.max(draw,.32)}}
         if(a.type==='raise'){const polar=Math.min(3,1+a.size);w*=Math.max(.006,Math.pow(value,polar)*(1-desc.bluff)+desc.bluff*(draw||.08))}
         else if(a.type==='call')w*=Math.max(.02,value*.8+draw*.65+.08);
+        // 新版：过牌说明多半没有大牌（偶尔慢打），强牌的权重往下压
+        else if(v2&&a.type==='check')w*=1-Math.max(0,value-.5)*.9;
       }
       total+=w;out.push({h,end:total});
     }
@@ -395,7 +402,7 @@
   }
   function pick(r,used,random){for(let tries=0;tries<100;tries++){let lo=0,hi=r.out.length-1,x=random()*r.total;while(lo<hi){let mid=(lo+hi)>>1;if(r.out[mid].end<x)lo=mid+1;else hi=mid}const h=r.out[lo].h;if(h.every(c=>!used.has(key(c))))return h}return null}
   function equity(input){
-    const {hole,board,opponents}=input,random=rng(input.seed),known=new Set([...hole,...board].map(key)),ranges=opponents.map(d=>range(board,d,known));let won=0,done=0;
+    const {hole,board,opponents}=input,random=rng(input.seed),known=new Set([...hole,...board].map(key)),ranges=opponents.map(d=>range(board,d,known,input.v2));let won=0,done=0;
     for(let n=0;n<(input.samples||400);n++){
       const used=new Set(known),hands=[];let invalid=false;
       for(const r of ranges){const h=pick(r,used,random);if(!h){invalid=true;break}h.forEach(c=>used.add(key(c)));hands.push(h)}if(invalid)continue;
@@ -404,7 +411,7 @@
     }
     return done?won/done:0;
   }
-  root.PokerMath={score,compare,equity};
+  root.PokerMath={score,compare,equity,pct2};
 })(globalThis);
 </script>
 <script>
@@ -433,7 +440,7 @@
     expert:{id:'expert',name:'高手场',bb:5000000,sb:2500000,standardBuyin:500000000,minBuyin:100000000,difficulty:'hard',aiLabel:'高手 AI',desc:'范围更严谨，翻后策略和针对性明显增强。'},
     nightmare:{id:'nightmare',name:'困难场',bb:100000000,sb:50000000,standardBuyin:10000000000,minBuyin:2000000000,difficulty:'elite',aiLabel:'困难 AI',desc:'最高计算精度，最低随机失误，针对性最强。'}
   };
-  const AI_DIFFICULTIES={casual:{label:'新手',samples:.48,randomness:2.15,adapt:.24},standard:{label:'初级',samples:.9,randomness:1.12,adapt:.68},hard:{label:'高手',samples:1.65,randomness:.48,adapt:1},elite:{label:'困难',samples:2.35,randomness:.22,adapt:1.18}};
+  const AI_DIFFICULTIES={casual:{label:'新手',samples:.48,randomness:2.15,adapt:.24},standard:{label:'初级',samples:.9,randomness:1.12,adapt:.68},hard:{label:'高手',samples:1.65,randomness:.48,adapt:1,v2:true},elite:{label:'困难',samples:2.35,randomness:.22,adapt:1.18,v2:true}};
   const PROGRESSION_KEY='poker6max_progression_v1';
   const ROOM_ORDER=['novice','beginner','expert','nightmare'];
   const RANK_NAMES=['新秀','铜牌牌手','银牌牌手','金牌牌手','黑牌'];
@@ -486,6 +493,8 @@
   function updateEconomyUI(){const ids={walletValue:economy.wallet,debtValue:economy.debt,lobbyWallet:lifeNetWorth(),lobbyDebt:economy.debt,walletSide:economy.wallet,debtSide:economy.debt};for(const [id,v] of Object.entries(ids)){const el=$(id);if(el)el.textContent=fmtMoney(v)}if($('lobbyLoans'))$('lobbyLoans').textContent=`${economy.loans} 次`;if($('walletTop'))$('walletTop').textContent=fmtCompact(lifeNetWorth());if($('loanStatus'))$('loanStatus').textContent=economy.debt>0?`欠款 ${fmtMoney(economy.debt)}`:'无贷款';if($('applyLoan'))$('applyLoan').disabled=!loanEligible();for(const id of ['repay100k','repay1m','repayAll'])if($(id))$(id).disabled=economy.debt<=0||economy.wallet<=0;if($('loanNote'))$('loanNote').textContent=economy.debt>0?`所有贷款共欠 ${fmtMoney(economy.debt)}；每完成一手正式牌局，欠款 +1,000。已带债打了 ${economy.handsWithDebt} 手；还款按最早贷款顺序结清。`:`现金低于 ${fmtMoney(ROOMS.novice.minBuyin)}（新手场 20BB）时可申请 100万；每次破产都可以再次申请。`}
   function makeBlindLevels(sb){const mult=[1,1.5,2.5,4,6,10,15,20,30,50,75,100];return mult.map(m=>{const small=Math.max(5,Math.round(sb*m/5)*5);return[small,small*2]})}
   function aiDifficulty(){return AI_DIFFICULTIES[setup.difficulty]||AI_DIFFICULTIES.standard}
+  // 新版规则 AI（真实起手牌排名、过牌压低强牌权重……）只给高手、困难两档；新手、初级保持原样
+  function aiV2(index){return !!aiDifficulty().v2&&index>0}
   const STREET_NAMES=['PREFLOP · 翻牌前','FLOP · 翻牌','TURN · 转牌','RIVER · 河牌'];
   const STREET_CN=['翻牌前','翻牌','转牌','河牌'];
   const SUITS=['♠','♥','♦','♣'];
@@ -1295,7 +1304,7 @@
     const x=a.size+(plan.xp?.size||0)+(plan.bot?.value||0)*.45+(Math.random()-.5)*.14;return x>.88?1:x>.64?.75:.50;
   }
   function decidePreflop(index,legal){
-    const p=players[index],a=p.ai||AI_STYLES.tag,d=aiDifficulty(),xp=exploitFor(index),hr=heroConditionalRead(index,legal),ranges=preflopRangesFor(index),pct=preflopPercentile(p.hole),raw=preflopStrength(p.hole),jitter=(Math.random()-.5)*.018*d.randomness;
+    const p=players[index],a=p.ai||AI_STYLES.tag,d=aiDifficulty(),xp=exploitFor(index),hr=heroConditionalRead(index,legal),ranges=preflopRangesFor(index),pct=aiV2(index)?PokerMath.pct2(p.hole):preflopPercentile(p.hole),raw=preflopStrength(p.hole),jitter=(Math.random()-.5)*.018*d.randomness;
     const handPct=clamp01(pct+jitter),raises=game.preflopRaises||0,limpers=game.preflopLimpers||0,pressure=legal.toCall/Math.max(BIG_BLIND,p.stack+legal.callAmount),posLate=['CO','BTN','SB','BTN/SB'].includes(ranges.pos);
     // 尚无人加注：按位置开池。正常 AI 以 raise/fold 为主，跟注站与疯狗保留少量 limp。
     if(raises===0){
@@ -1338,27 +1347,29 @@
     const eq=aiEquityCache?.key===equityKey(index)?aiEquityCache.value:PokerMath.equity(equitySnapshot(index,samples)),features=postflopFeatures(p.hole,game.board),e=clamp01(eq-(rangeAware?hr.respect*.012:hr.equityPenalty)+(Math.random()-.5)*.036*d.randomness),plan=postflopPlan(index,legal,e,features);
     const potOdds=legal.callAmount/Math.max(1,game.pot+legal.callAmount),pressure=legal.callAmount/Math.max(1,p.stack+legal.callAmount),t=features.texture,bp=plan.bot;
     const madeBoost=features.cat>=2?.055:features.overpair?.035:features.topPair?.018:0,drawContinue=features.drawScore*(game.street===3?0:.72),rangeEdge=plan.rangeEdge;
+    // 新版：胜率已经是按对手范围算的，听牌、成牌不再重复加分；河牌下注只赢得到跟注的那部分，拿价值的门槛要高；诈唬只用摊牌赢不了的牌
+    const v2=aiV2(index),river=game.street===3,v2Tol=v2?.55:1,v2Value=v2&&river?.06:0,v2BluffTop=v2&&river?.26:.48;
     if(legal.toCall>0){
-      const tolerance=(a.loose-.5)*.050+(a.call-.5)*.082-(p.ai===AI_STYLES.nit?.026:0)+(game.lastAggressorSeat===0?xp.callWide-hr.respect*.060:0)+bp.callWide-bp.respect+drawContinue+madeBoost+Math.max(0,rangeEdge*.35);
+      const tolerance=((a.loose-.5)*.050+(a.call-.5)*.082-(p.ai===AI_STYLES.nit?.026:0)+(game.lastAggressorSeat===0?xp.callWide-hr.respect*.060:0)+bp.callWide-bp.respect+Math.max(0,rangeEdge*.35))*v2Tol+(v2?0:drawContinue+madeBoost);
       const foldLine=potOdds-tolerance+pressure*(t.wetness>.58?.045:.026);
       if(e<foldLine&&Math.random()>.045+a.call*.075)return{type:'fold'};
-      let valueCut=.66-a.aggr*.070-(game.street===3?.032:0)-xp.value-bp.value+(plan.multiway?.035:0)+(t.wetness>.68?.018:0)+hr.respect*.070+bp.respect*.5;
+      let valueCut=.66+v2Value-a.aggr*.070-(game.street===3?.032:0)-xp.value-bp.value+(plan.multiway?.035:0)+(t.wetness>.68?.018:0)+hr.respect*.070+bp.respect*.5;
       if(features.cat>=2)valueCut-=.035;if(plan.checkRaise)valueCut-=.035;
       let valueRaiseChance=(.20+a.aggr*.47)*(1+Math.max(-.15,xp.value*1.7)+bp.value)*Math.max(.48,1-hr.respect*.55-bp.respect);if(p.ai===AI_STYLES.station)valueRaiseChance*=.40;if(plan.checkRaise)valueRaiseChance*=1.22;
       const valueRaise=legal.canRaise&&e>valueCut&&Math.random()<valueRaiseChance;
       const semiRaise=legal.canRaise&&game.street<3&&features.hasStrongDraw&&e>Math.max(.20,potOdds-.08)&&Math.random()<Math.min(.72,plan.semi*(.55+a.aggr*.48)*hr.bluffScale*Math.max(.5,1+bp.bluff));
-      const riverBlockerBluff=legal.canRaise&&game.street===3&&features.blocker>0&&e<.43&&e>Math.max(.08,potOdds-.20)&&Math.random()<Math.min(.34,plan.blockerBluff*Math.max(.3,1+xp.bluff+bp.bluff)*hr.bluffScale);
-      const opportunistic=legal.canRaise&&!plan.multiway&&e<.45&&e>Math.max(.14,potOdds-.10)&&Math.random()<a.bluff*(game.street===3?.10:.075)*(1-t.wetness*.35)*Math.max(.28,1+xp.bluff+bp.bluff)*hr.bluffScale;
+      const riverBlockerBluff=legal.canRaise&&game.street===3&&features.blocker>0&&e<Math.min(.43,v2BluffTop)&&e>Math.max(.08,potOdds-.20)&&Math.random()<Math.min(.34,plan.blockerBluff*Math.max(.3,1+xp.bluff+bp.bluff)*hr.bluffScale);
+      const opportunistic=legal.canRaise&&!plan.multiway&&e<Math.min(.45,v2BluffTop)&&e>Math.max(.14,potOdds-.10)&&Math.random()<a.bluff*(game.street===3?.10:.075)*(1-t.wetness*.35)*Math.max(.28,1+xp.bluff+bp.bluff)*hr.bluffScale;
       if(valueRaise||semiRaise||riverBlockerBluff||opportunistic){const bluff=semiRaise||riverBlockerBluff||opportunistic;return{type:'raise',target:chooseRaiseTarget(index,legal,postflopBetSize(p,e,features,plan,bluff))}}
       return{type:'call'};
     }
     if(legal.canRaise){
-      let valueCut=.575-a.aggr*.058-xp.value-bp.value+(plan.multiway?.035:0);if(features.cat>=2)valueCut-=.040;if(t.wetness>.68)valueCut+=.012;
+      let valueCut=.575+v2Value-a.aggr*.058-xp.value-bp.value+(plan.multiway?.035:0);if(features.cat>=2)valueCut-=.040;if(t.wetness>.68)valueCut+=.012;
       let valueFreq=.27+a.aggr*.46;if(plan.cbet)valueFreq+=t.wetness<.35?.17:.04;if(plan.delayed)valueFreq+=.09;if(plan.barrel)valueFreq+=.055;if(plan.multiway)valueFreq-=.13;
       const valueBet=e>valueCut&&Math.random()<Math.min(.95,valueFreq*(1+Math.max(-.12,xp.value*1.5)+bp.value));
       let bluffFreq=plan.dryBluff*.35+plan.semi*.46+plan.blockerBluff*(game.street===3?.72:.10)+Math.max(0,rangeEdge)*.38;
       if(plan.cbet)bluffFreq+=t.wetness<.34?.16:.025;if(plan.delayed)bluffFreq+=.035;if(plan.barrel&&features.hasStrongDraw)bluffFreq+=.055;if(plan.multiway)bluffFreq*=.55;
-      const bluffBand=e>.10&&e<.48&&(features.hasStrongDraw||features.blocker>0||t.wetness<.46),bluffBet=bluffBand&&Math.random()<Math.min(.52,bluffFreq*Math.max(.25,1+xp.bluff+bp.bluff));
+      const bluffBand=e>(v2&&river?0:.10)&&e<v2BluffTop&&(features.hasStrongDraw||features.blocker>0||t.wetness<.46),bluffBet=bluffBand&&Math.random()<Math.min(.52,bluffFreq*Math.max(.25,1+xp.bluff+bp.bluff));
       if(valueBet||bluffBet)return{type:'raise',target:chooseRaiseTarget(index,legal,postflopBetSize(p,e,features,plan,bluffBet))};
     }
     return{type:'check'};
@@ -1770,20 +1781,21 @@
   const equityPending=new Map();
   function equityKey(index){return `${game.handToken}/${game.street}/${currentHistory?.events.length||0}/${index}`}
   function equitySnapshot(index,samples=400){
-    const hero=players[index],events=currentHistory?.events||[];
+    const hero=players[index],events=currentHistory?.events||[],v2=aiV2(index);
     const opponents=inHandPlayers().filter(p=>p.seat!==index).map(p=>{
       const style=p.ai||{loose:.5,bluff:.22},pos=tablePositionName(p.seat),base=POSITION_RANGES[pos]||POSITION_RANGES.CO;
       let cut=1,raises=0;const actions=[];
       for(const e of events){if(e.kind!=='action')continue;const street=e.state?.street||0;if(street===0&&e.action==='raise')raises++;
         if(e.seat!==p.seat)continue;
         if(street===0){if(e.action==='raise')cut=raises>=3?base.four:raises===2?base.three:base.open;else if(e.action==='call')cut=raises?base.call:Math.max(base.open,.32)}
-        if(street>0)actions.push({type:e.action,board:e.state.board,size:e.action==='raise'?e.target/Math.max(1,e.state.pot-e.target):0});
+        // 没人下注时的「跟注」其实是过牌（新版分开算）
+        if(street>0)actions.push({type:v2&&e.action==='call'&&!e.state.currentBet?'check':e.action,board:e.state.board,size:e.action==='raise'?e.target/Math.max(1,e.state.pot-e.target):0});
       }
       const read=index>0&&!p.isHero?botReadFor(index,p.seat):null,w=read?botReadWeight(index,p.seat):0;
       const rangeScale=Math.max(.82,Math.min(1.20,1+((read?.vpip??.36)-.36)*.55*w+((read?.pfr??.18)-.18)*.30*w));
       return{cut:Math.min(1,cut*(.75+style.loose*.7)*rangeScale),bluff:clamp01(style.bluff+((read?.aggression??.30)-.30)*.28*w),actions};
     });
-    return{hole:hero.hole.map(cloneCard),board:game.board.map(cloneCard),opponents,samples,seed:[...hero.hole,...game.board].reduce((n,c)=>Math.imul(n^c.r^c.s.charCodeAt(0),16777619),game.handNo^(index*1009))};
+    return{hole:hero.hole.map(cloneCard),board:game.board.map(cloneCard),opponents,samples,v2,seed:[...hero.hole,...game.board].reduce((n,c)=>Math.imul(n^c.r^c.s.charCodeAt(0),16777619),game.handNo^(index*1009))};
   }
   function requestEquity(input){
     if(typeof Worker==='undefined'||location.protocol==='file:')return Promise.resolve(PokerMath.equity(input));
