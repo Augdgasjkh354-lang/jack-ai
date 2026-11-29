@@ -493,7 +493,9 @@
   function updateEconomyUI(){const ids={walletValue:economy.wallet,debtValue:economy.debt,lobbyWallet:lifeNetWorth(),lobbyDebt:economy.debt,walletSide:economy.wallet,debtSide:economy.debt};for(const [id,v] of Object.entries(ids)){const el=$(id);if(el)el.textContent=fmtMoney(v)}if($('lobbyLoans'))$('lobbyLoans').textContent=`${economy.loans} 次`;if($('walletTop'))$('walletTop').textContent=fmtCompact(lifeNetWorth());if($('loanStatus'))$('loanStatus').textContent=economy.debt>0?`欠款 ${fmtMoney(economy.debt)}`:'无贷款';if($('applyLoan'))$('applyLoan').disabled=!loanEligible();for(const id of ['repay100k','repay1m','repayAll'])if($(id))$(id).disabled=economy.debt<=0||economy.wallet<=0;if($('loanNote'))$('loanNote').textContent=economy.debt>0?`所有贷款共欠 ${fmtMoney(economy.debt)}；每完成一手正式牌局，欠款 +1,000。已带债打了 ${economy.handsWithDebt} 手；还款按最早贷款顺序结清。`:`现金低于 ${fmtMoney(ROOMS.novice.minBuyin)}（新手场 20BB）时可申请 100万；每次破产都可以再次申请。`}
   function makeBlindLevels(sb){const mult=[1,1.5,2.5,4,6,10,15,20,30,50,75,100];return mult.map(m=>{const small=Math.max(5,Math.round(sb*m/5)*5);return[small,small*2]})}
   function aiDifficulty(){return AI_DIFFICULTIES[setup.difficulty]||AI_DIFFICULTIES.standard}
-  // 新版规则 AI（真实起手牌排名、过牌压低强牌权重……）只给高手、困难两档；新手、初级保持原样
+  // 新版规则 AI 只给高手、困难两档，新手、初级保持原样。改了两处，都在自对战评测（scripts/holdem-bench）里验过：
+  // 估对手范围时用模拟胜率排的起手牌表、过牌压低强牌权重；翻牌后不重复加分、河牌价值门槛更高、只拿摊牌赢不了的牌诈唬。
+  // 自己翻牌前怎么打仍用旧的牌力排名（新表配旧的位置范围，评测是亏的）
   function aiV2(index){return !!aiDifficulty().v2&&index>0}
   const STREET_NAMES=['PREFLOP · 翻牌前','FLOP · 翻牌','TURN · 转牌','RIVER · 河牌'];
   const STREET_CN=['翻牌前','翻牌','转牌','河牌'];
@@ -1304,7 +1306,7 @@
     const x=a.size+(plan.xp?.size||0)+(plan.bot?.value||0)*.45+(Math.random()-.5)*.14;return x>.88?1:x>.64?.75:.50;
   }
   function decidePreflop(index,legal){
-    const p=players[index],a=p.ai||AI_STYLES.tag,d=aiDifficulty(),xp=exploitFor(index),hr=heroConditionalRead(index,legal),ranges=preflopRangesFor(index),pct=aiV2(index)?PokerMath.pct2(p.hole):preflopPercentile(p.hole),raw=preflopStrength(p.hole),jitter=(Math.random()-.5)*.018*d.randomness;
+    const p=players[index],a=p.ai||AI_STYLES.tag,d=aiDifficulty(),xp=exploitFor(index),hr=heroConditionalRead(index,legal),ranges=preflopRangesFor(index),pct=preflopPercentile(p.hole),raw=preflopStrength(p.hole),jitter=(Math.random()-.5)*.018*d.randomness;
     const handPct=clamp01(pct+jitter),raises=game.preflopRaises||0,limpers=game.preflopLimpers||0,pressure=legal.toCall/Math.max(BIG_BLIND,p.stack+legal.callAmount),posLate=['CO','BTN','SB','BTN/SB'].includes(ranges.pos);
     // 尚无人加注：按位置开池。正常 AI 以 raise/fold 为主，跟注站与疯狗保留少量 limp。
     if(raises===0){
