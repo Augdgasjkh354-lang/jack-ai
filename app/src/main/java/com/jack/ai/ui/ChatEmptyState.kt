@@ -106,8 +106,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.onPlaced
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.platform.LocalDensity
@@ -309,13 +307,25 @@ private fun DanmakuLane(
             }
         }
     }
-    var laneW by remember { mutableFloatStateOf(0f) }
     // 弹幕之间的空隙每次随机（12～36dp）；两遍用同一组，接缝处才对得上
     val gaps = remember(items) { items.map { (12 + kotlin.random.Random.nextInt(4) * 8).dp } }
-    // 轨道比屏幕两边各宽 20dp（见 EmptyState）：按看得见的那段算淡出，离屏幕边 40dp 起慢慢变淡，碰到边时已经看不见
+    // 轨道比屏幕两边各宽 20dp（见 EmptyState）：两头盖一层渐变遮罩，屏幕边往里 36dp 内逐像素变淡。
+    // 弹幕照常一路飘到边上、从边上淡出去；以前整条按离边最近处一起变淡，中间以外几乎都是空的
     val inset = with(LocalDensity.current) { 20.dp.toPx() }
-    val edge = with(LocalDensity.current) { 40.dp.toPx() }
-    Box(Modifier.fillMaxWidth().clipToBounds().onSizeChanged { laneW = it.width.toFloat() }
+    val edge = with(LocalDensity.current) { 36.dp.toPx() }
+    Box(Modifier.fillMaxWidth().clipToBounds()
+        .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
+        .drawWithContent {
+            drawContent()
+            val w = size.width
+            if (w > 2 * (inset + edge)) drawRect(
+                Brush.horizontalGradient(
+                    0f to Color.Transparent, inset / w to Color.Transparent, (inset + edge) / w to Color.Black,
+                    (w - inset - edge) / w to Color.Black, (w - inset) / w to Color.Transparent, 1f to Color.Transparent,
+                ),
+                blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
+            )
+        }
         .pointerInput(Unit) {
             // 左右拖这一行：超过手指抖动的距离才算拖，没超过还是点击
             val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
@@ -334,29 +344,13 @@ private fun DanmakuLane(
                 .onSizeChanged { half = it.width / 2f }
                 .offset { IntOffset(-shift.roundToInt(), 0) },
         ) {
-            repeat(2) { items.forEachIndexed { k, b -> EdgeFaded({ shift }, { laneW }, inset, edge) { DanmakuChip(b, gaps[k], onPick) } } }
+            repeat(2) { items.forEachIndexed { k, b -> DanmakuChip(b, gaps[k], onPick) } }
         }
     }
 }
 
 /** 让偏移量落在 [0, half) 里：往哪边拖都能无缝接上。 */
 internal fun wrapShift(x: Float, half: Float): Float = if (half <= 0f) 0f else ((x % half) + half) % half
-
-/**
- * 弹幕飘到两头时慢慢变淡：按它离屏幕边最近的那条边算透明度（以前按中心算，长的一条中心还在里面、半截已经被切掉），
- * 只重画不重排。
- */
-@Composable
-private fun EdgeFaded(shift: () -> Float, laneW: () -> Float, inset: Float, edge: Float, content: @Composable () -> Unit) {
-    var x by remember { mutableFloatStateOf(0f) }
-    var w by remember { mutableFloatStateOf(0f) }
-    Box(Modifier.onPlaced { x = it.positionInParent().x; w = it.size.width.toFloat() }
-        .graphicsLayer { val left = x - shift(); alpha = edgeAlpha(left, left + w, laneW(), inset, edge) }) { content() }
-}
-
-/** [left]..[right] 是这条在轨道里的位置；轨道两头各有 [inset] 在屏幕外。离屏幕边 [edge] 以内线性变淡，碰到边就全透明。 */
-internal fun edgeAlpha(left: Float, right: Float, laneW: Float, inset: Float, edge: Float): Float =
-    if (laneW <= 0f || edge <= 0f) 1f else (minOf(left - inset, laneW - inset - right) / edge).coerceIn(0f, 1f)
 
 /**
  * 一条弹幕：统一的浅灰胶囊加一圈细边，不用一堆颜色抢眼；后面空多少由 [gap] 定（随机的），
