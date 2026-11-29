@@ -1367,7 +1367,9 @@
     panel.querySelectorAll('[data-persona]').forEach(t=>t.onchange=()=>{const i=Number(t.dataset.persona),v=t.value.trim();if(v)brains.persona[i]=v;else delete brains.persona[i];saveBrains()});
     $('brainBanter').onchange=e=>{brains.banter=e.target.checked;saveBrains()};
   }
-  function speak(i,text){const t=String(text||'').replace(/^["“「]+|["”」]+$/g,'').trim().slice(0,40);if(!t)return;const p=players[i];tableChat.push(`${p.name}：${t}`);if(tableChat.length>6)tableChat.shift();feedLine(`${p.name} 说：「${t}」`);p.say=t;p.sayAt=Date.now();updateUI();setTimeout(()=>{if(p.sayAt&&Date.now()-p.sayAt>=5000)updateUI()},5100)}
+  // 模型回的台词去杂质：只要第一行；去掉「名字：」「台词：」前缀、（动作）*动作*、外层引号
+  function cleanLine(text){let t=String(text||'').split('\n').map(x=>x.trim()).filter(Boolean)[0]||'';const names=['台词','回答','我说','说','Hero',...players.map(p=>p.name)];for(let k=0;k<2;k++){t=t.replace(/[（(][^）)]{0,12}[）)]/g,'').replace(/\*[^*]{0,12}\*/g,'').trim();const m=t.match(/^([^:：]{1,12})\s*[:：]\s*/);if(m&&names.includes(m[1].trim()))t=t.slice(m[0].length);t=t.replace(/^["“「『]+|["”」』]+$/g,'').trim()}return t.slice(0,40)}
+  function speak(i,text){const p=players[i];const t=p.isHero?String(text||'').trim().slice(0,40):cleanLine(text);if(!t)return;tableChat.push({h:game.handNo,t:`${p.isHero?'Hero':p.name}：${t}`});if(tableChat.length>6)tableChat.shift();feedLine(`${p.name} 说：「${t}」`);p.say=t;p.sayAt=Date.now();updateUI();setTimeout(()=>{if(p.sayAt&&Date.now()-p.sayAt>=5000)updateUI()},5100)}
   const MIND_GUIDE=`【牌桌】六人无限注德州扑克现金局，位置顺序 UTG、HJ、CO、BTN（庄）、SB、BB。下注额都是筹码数，大盲见每次的提示。
 【你知道什么】公开的动作、桌上的话、摊牌时亮出来的牌，和你自己的两张底牌。别人的底牌没亮就不知道。
 【怎么想】先看位置和有效筹码；再估自己这手牌对对手可能范围的胜率，和底池赔率比（要跟的钱 ÷ 跟完后的总底池）；胜率够就跟，明显领先就下注拿价值，落后又有听牌可以半诈唬，什么都没有就放弃。下注大小一般是底池的 1/3 到 1，全押要有理由。
@@ -1423,16 +1425,30 @@
   }
   function canTalk(){return KJ&&brains.banter&&!banterBusy&&!isTraining()&&Date.now()-lastTalkAt>2500}
   // 让 i 号座位按自己的性格说一句。what 是刚发生的事（从他的角度说）。
+  // 这手到现在的公开经过（日志里「—— 第 N 手」之后的），给说话的对手看，免得它不知道在说哪件事
+  function handSoFar(){let k=-1;game.log.forEach((x,n)=>{if(x.who==='系统'&&String(x.text).startsWith('—— 第'))k=n});return game.log.slice(k+1).slice(-12).map(x=>`${x.who==='你'?'Hero':x.who}：${heroAsHero(x.text)}`).join('\n')}
+  // 说话前给的牌桌现状：第几街、公共牌、谁还在、自己什么情况
+  function situation(i){
+    const p=players[i],inHand=players.filter(q=>!q.folded&&q.hole.length===2),nm=q=>q.isHero?'Hero':q.name;
+    let mine='';if(!p.folded&&p.hole.length===2){mine=`，你的底牌 ${cardsText(p.hole)}（只有你知道，别说出来）`;if(game.board.length>=3)try{mine+=`，现在是${handName(bestHand([...p.hole,...game.board]).score)}`}catch(e){}}
+    const story=handSoFar();
+    return `【牌桌现在】第 ${game.handNo} 手，${game.handOver?'这手刚打完':STREET_CN[game.street]}；公共牌 ${game.board.length?cardsText(game.board):'还没发'}；底池 ${game.pot||game.lastPot}，大盲 ${BIG_BLIND}。\n还在这手里的：${inHand.map(nm).join('、')||'没人了'}。你在 ${tablePositionName(i)} 位，还剩 ${p.stack} 筹码，${p.folded?'这手你已经弃牌了':'你还在这手里'}${mine}。\n${story?'【这手到现在】\n'+story+'\n':''}`;
+  }
   function talk(i,what,force=false){
     if(force?(!KJ||isTraining()):!canTalk())return Promise.resolve();const p=players[i];if(!p||p.isHero)return Promise.resolve();banterBusy=true;lastTalkAt=Date.now();
-    const chat=tableChat.length?`桌上刚才的对话：\n${tableChat.slice(-4).join('\n')}\n`:'';
+    const lines=tableChat.filter(x=>x.h===game.handNo).slice(-4).map(x=>x.t),chat=lines.length?`【这手里桌上说过的话】\n${lines.join('\n')}\n`:'';
+    const token=game.handToken,askedAt=Date.now();
+    // 回得晚了（已经下一手、或者过了好一阵）就不说了：牌局早变了，再说就是驴唇不对马嘴
+    const say=t=>{if(game.handToken!==token||Date.now()-askedAt>12000)return;speak(i,t)};
+    const rule='只针对眼前这件事说，让人一听就知道你在说什么；别编没发生的事（没出现的牌、没人说过的话），别重复这手里说过的话。只回台词本身，不加名字、引号、动作描写。';
     if(seatModel(i)&&!p.folded&&p.hole.length===2&&!game.handOver){
       const news=takeNews(i);
-      return KJ.ask(`${handIntro(i)}${news.length?'上次之后桌上：\n'+news.join('\n')+'\n\n':''}${what}（你的底牌 ${cardsText(p.hole)}，公共牌 ${game.board.length?cardsText(game.board):'还没发'}，底池 ${game.pot}）。现在不是轮到你行动，只说一句 15 字以内的台词：可以说真话，也可以演、骗、套话，看怎么对你这手牌有利。别直接报出底牌。只回台词本身。`,{seat:'p'+i,model:brains.seats[i],max:60,system:mindSystem(i),recap:mindRecap(i)})
-        .then(t=>speak(i,t)).catch(()=>{}).finally(()=>{banterBusy=false;lastTalkAt=Date.now()});
+      return KJ.ask(`${handIntro(i)}${news.length?'上次之后桌上：\n'+news.join('\n')+'\n\n':''}现在是${STREET_CN[game.street]}，还在这手里的：${players.filter(q=>!q.folded&&q.hole.length===2).map(q=>q.isHero?'Hero':q.name).join('、')}。${what}（你的底牌 ${cardsText(p.hole)}，公共牌 ${game.board.length?cardsText(game.board):'还没发'}，底池 ${game.pot}）。现在不是轮到你行动，只说一句 15 字以内的台词：可以说真话，也可以演、骗、套话，看怎么对你这手牌有利。别直接报出底牌。${rule}`,{seat:'p'+i,model:brains.seats[i],max:60,system:mindSystem(i),recap:mindRecap(i)})
+        .then(say).catch(()=>{}).finally(()=>{banterBusy=false;lastTalkAt=Date.now()});
     }
-    return KJ.ask(`${chat}${what}（底池 ${game.pot||game.lastPot}，大盲 ${BIG_BLIND}）。说一句 15 字以内的口语台词；可以接别人的话、损人、自嘲。别说出底牌。只回台词本身。`,{keep:false,max:40,system:`你是德州扑克牌桌上的「${p.name}」。性格：${personaOf(i)}。说话要有这个人的味道，每次说法别重样。`})
-      .then(t=>speak(i,t)).catch(()=>{}).finally(()=>{banterBusy=false;lastTalkAt=Date.now()});
+    const others=players.filter(q=>q.seat!==i&&q.stack+q.totalBet>0).map(q=>q.isHero?'Hero（真人玩家）':q.name).join('、');
+    return KJ.ask(`${situation(i)}${chat}\n【刚发生的事】${what}\n\n说一句 15 字以内的口语台词，像真人在牌桌上随口说的。${rule}`,{keep:false,max:60,system:`你在一桌六人无限注德州扑克（现金局）里扮演「${p.name}」。同桌还有：${others}。性格：${personaOf(i)}。说话要有这个人的味道，每次说法别重样，但一定要贴着牌桌上正在发生的事说。`})
+      .then(say).catch(()=>{}).finally(()=>{banterBusy=false;lastTalkAt=Date.now()});
   }
   // 你在牌桌上打字：气泡出在你的座位上，点了名的人回你；没点名就挑一个（偶尔两个）还在桌上的人回
   function heroSay(text){
@@ -1470,7 +1486,7 @@
   function handEndBanter(winners,showdown,pot){
     if(!canTalk()||pot<BIG_BLIND*8)return;const ws=winners.filter(i=>!players[i].isHero),ls=showdown.filter(i=>!winners.includes(i)&&!players[i].isHero);
     const heroWon=winners.includes(0);
-    if(ws.length&&Math.random()<.6)talk(ws[0],`你刚${showdown.length>1?'摊牌':'不用摊牌'}赢下了 ${pot} 的底池${showdown.includes(0)&&!heroWon?'，赢的是 Hero':''}。`);
+    if(ws.length&&Math.random()<.6)talk(ws[0],`你刚${showdown.length>1?'摊牌':'不用摊牌'}赢下了 ${pot} 的底池${showdown.includes(0)&&!heroWon?'，摊牌输家里有 Hero':''}。`);
     else if(ls.length&&Math.random()<.5)talk(ls[0],`你刚摊牌输了 ${pot} 的底池，赢家是 ${winners.map(i=>players[i].isHero?'Hero':players[i].name).join('、')}。`);
     else if(heroWon){const left=players.filter(p=>!p.isHero&&p.totalBet>0);if(left.length&&Math.random()<.5)talk(left[Math.floor(Math.random()*left.length)].seat,`Hero 刚赢了 ${pot} 的底池，你在这手里输了筹码。`)}
   }
