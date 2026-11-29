@@ -182,7 +182,7 @@ Output only one JSON object: {"send": true or false, "kind": "a two-or-three-wor
         val raw = DeepSeekClient(store.usage("主动找你")).complete(
             ep,
             listOf(
-                buildJsonObject { put("role", "system"); put("content", Persona.fill(KaviSelf.text() + Persona.nameLine(s).let { if (it.isEmpty()) "" else "\n\n$it" } + "\n\n" + CONFIDENTIAL_PROMPT + "\n\n" + RULES, s)) },
+                buildJsonObject { put("role", "system"); put("content", Persona.fill(KaviSelf.text(s) + Persona.nameLine(s).let { if (it.isEmpty()) "" else "\n\n$it" } + "\n\n" + CONFIDENTIAL_PROMPT + "\n\n" + RULES, s)) },
                 buildJsonObject { put("role", "user"); put("content", "It is now $time (the ${if (slot == "evening") "evening" else "morning"} look-back).\n\n" + material(ctx, store, now)) },
             ),
             maxTokens = 1024,

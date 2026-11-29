@@ -173,11 +173,12 @@ class ResponsesApiTest {
         assertEquals(listOf("Checking the prices", "核对两家的报价"), com.jack.ai.chat.ThinkSummary.gptHeadings(r))
     }
 
-    @Test fun gptStyleNotesOnlyForChatGpt() {
+    @Test fun chatGptGetsNoStyleOrVoicePrompts() {
         val conv = com.jack.ai.data.Conversation()
         fun prompt(s: Settings) = com.jack.ai.chat.PromptBuilder.systemPrompt(s, conv, null, null, emptyList(), emptyList())
-        assertTrue("Style notes for this model" in prompt(settings.copy(model = customModelKey("g", "gpt-6.1-sol"))))
-        assertFalse("Style notes for this model" in prompt(settings.copy(model = com.jack.ai.data.MODEL_FLASH)))
+        val gpt = prompt(settings.copy(model = customModelKey("g", "gpt-6.1-sol")))
+        assertFalse("Style notes for this model" in gpt || "Default way of talking" in gpt)
+        assertTrue("Default way of talking" in prompt(settings.copy(model = com.jack.ai.data.MODEL_FLASH)))
     }
 
     @Test fun gptCompressesBeforeTheLongContextPriceLine() {

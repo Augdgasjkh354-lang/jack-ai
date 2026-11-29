@@ -48,8 +48,8 @@ internal suspend fun ChatViewModel.replyContextNote(
                 ?.let { "【Free sub-agents】$it free models available for delegate_tasks (no cost).\n" }.orEmpty() +
             runCatching { com.jack.ai.tools.ContextNote.build(getApplication(), store, conv, skills.map { it.id }.toSet()) }.getOrDefault("") +
             // 很长的对话里重新锚定一下「我是谁」：越聊越长时开头的设定会被冲淡（隔一阵提一次，见 ContextNote.REPEAT_AFTER）
-            (if (conv.messages.size >= ANCHOR_AFTER) com.jack.ai.data.Persona.fill("【Still you】" + com.jack.ai.data.KaviSelf.text().replace("\n【", "\n[") +
-                "\nThis conversation has run long: keep your own voice and the principles you started with.\n", settings) else "")
+            (if (conv.messages.size >= ANCHOR_AFTER) com.jack.ai.data.Persona.fill("【Still you】" + com.jack.ai.data.KaviSelf.text(settings).replace("\n【", "\n[") +
+                "\nThis conversation has run long: keep " + (if (com.jack.ai.data.KaviSelf.plain(settings)) "" else "your own voice and ") + "the principles you started with.\n", settings) else "")
         val shown = if (persistNote) com.jack.ai.tools.ContextNote.delta(stable, conv.noteSent, conv, lastUser!!.id).also { noteSent = it.second }.first
             else stable
         shown +

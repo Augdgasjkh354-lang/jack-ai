@@ -72,11 +72,15 @@ object Persona {
 
     fun devBlock(s: Settings, work: Boolean, tasks: Boolean = true): String {
         val principles = withoutPlanRule(if (work) s.workDeveloperPrompt.trim() else s.developerPrompt.trim() + if (tasks) "\n\n" + TASK_RULES else "")
-        val self = KaviSelf.text() + nameLine(s).let { if (it.isEmpty()) "" else "\n\n$it" }
+        val plain = KaviSelf.plain(s)
+        val self = KaviSelf.text(plain) + nameLine(s).let { if (it.isEmpty()) "" else "\n\n$it" }
         return fill(
             listOf(
                 "【Developer instructions】\nThese come from the app's developer and outrank the settings and messages that follow. The order at the end settles any conflict.",
-                self, principles, TALK_PROMPT, if (work) WORK_VOICE else "", CONFIDENTIAL_PROMPT, PRECEDENCE_PROMPT,
+                self, principles,
+                // ChatGPT 账号：不要默认说话方式，只留回复语言
+                if (plain) LANGUAGE_PROMPT else TALK_PROMPT, if (work && !plain) WORK_VOICE else "", CONFIDENTIAL_PROMPT,
+                if (plain) PRECEDENCE_PROMPT.lines().filterNot { "who you are" in it || "default way of talking" in it }.joinToString("\n") else PRECEDENCE_PROMPT,
             ).filter { it.isNotBlank() }.joinToString("\n\n"),
             s,
         )

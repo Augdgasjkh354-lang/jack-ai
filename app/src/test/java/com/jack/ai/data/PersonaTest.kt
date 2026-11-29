@@ -61,6 +61,22 @@ class PersonaTest {
     }
 
     @Test
+    fun chatGptAccountGetsNoPersonaOrVoice() {
+        val s = Settings(userName = "Jack", model = customModelKey("g", "gpt-6.1-sol"),
+            providers = listOf(Provider(id = "g", name = "ChatGPT", baseUrl = CHATGPT_PROVIDER_URL, apiKey = CHATGPT_API_KEY,
+                models = listOf(ProviderModel("gpt-6.1-sol")))))
+        assertTrue(KaviSelf.plain(s))
+        listOf(false, true).forEach { work ->
+            val t = Persona.devBlock(s, work)
+            assertTrue(t.contains("You are Kavi") && t.contains("an AI"))
+            assertFalse(t, t.contains("capable friend") || t.contains("Default way of talking") || t.contains("still yourself") || t.contains("Your \"who you are\" section."))
+            assertTrue(t.contains("Reply in the language Jack writes in") && t.contains("Confidentiality"))
+        }
+        // 别的模型照旧
+        assertTrue(Persona.devBlock(Settings(userName = "Jack"), work = false).contains("Default way of talking"))
+    }
+
+    @Test
     fun printForReview() {
         System.getenv("PERSONA_OUT")?.let { File(it).writeText(Persona.devBlock(Settings(userName = "Jack"), work = true)) }
     }
