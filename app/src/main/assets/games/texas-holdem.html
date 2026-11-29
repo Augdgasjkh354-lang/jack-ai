@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="kavi-kind" content="game">
-  <meta name="kavi-builtin" content="holdem-12">
+  <meta name="kavi-builtin" content="holdem-13">
   <title>德州扑克</title>
   <!--
     德州扑克（Kavi 自带的网页游戏，可以让 Kavi 改）。底子是 GPT 做的 Poker Table（6 人桌 + Poker Lab 训练），Kavi 接进来时：
@@ -887,14 +887,39 @@
     game.blindLevel=Math.min(BLIND_LEVELS.length-1,Math.floor(Math.max(0,game.handNo-1)/BLIND_INTERVAL));
     [SMALL_BLIND,BIG_BLIND]=BLIND_LEVELS[game.blindLevel];
   }
+  // —— 对手的钱：每人一个储蓄账户（起步 1000 亿），每个场次各有一摞桌上筹码，跨牌局保存 ——
+  // 桌上筹码的目标是该场标准带入的两倍（新手场 200 万）：输光了从储蓄里补到目标；掉到一半以下偶尔补一次；赢多了就留着。
+  const BANK_KEY='poker6max_bot_bank_v1',BOT_SAVINGS=100000000000;
+  function loadBank(){let b;try{b=JSON.parse(kv.getItem(BANK_KEY)||'null')}catch(e){}if(!b||typeof b!=='object')b={};
+    const savings={};for(let i=1;i<6;i++)savings[i]=Number.isFinite(b.savings?.[i])?b.savings[i]:BOT_SAVINGS;
+    return{hands:Number.isFinite(b.hands)?b.hands:0,savings,stacks:b.stacks&&typeof b.stacks==='object'?b.stacks:{}}}
+  let bank=loadBank();
+  function saveBank(){try{kv.setItem(BANK_KEY,JSON.stringify(bank))}catch(e){}}
+  function useBank(){return game.mode==='cash'&&!isTraining()&&!!ROOMS[setup.room]}
+  function botTarget(){return roomDef().standardBuyin*2}
+  function botTopUp(p,to,why){
+    const need=Math.max(0,Math.floor(to-p.stack)),take=Math.min(need,bank.savings[p.seat]);if(take<=0)return 0;
+    bank.savings[p.seat]-=take;p.stack+=take;addLog('系统',`${p.name} ${why}，从储蓄里拿了 ${take} 筹码（桌上 ${p.stack}）`);return take;
+  }
+  function saveBotStacks(){if(!useBank())return;const row=bank.stacks[setup.room]||(bank.stacks[setup.room]={});for(const p of players)if(!p.isHero)row[p.seat]=p.stack;saveBank()}
+  function seatBotsFromBank(){
+    const row=bank.stacks[setup.room]||{};
+    for(const p of players){if(p.isHero)continue;p.stack=Math.max(0,Math.floor(Number(row[p.seat])||0));if(p.stack<=0)botTopUp(p,botTarget(),'坐下')}
+    saveBotStacks();
+  }
   function autoRebuyBots(){
     if(game.mode!=='cash')return;
+    if(useBank()){const t=botTarget();
+      for(const p of players){if(p.isHero)continue;
+        if(p.stack<=0)botTopUp(p,t,'输光了');else if(p.stack<t*.5&&Math.random()<.2)botTopUp(p,t,'筹码少了，补一点');
+        if(p.stack<=0){p.stack=CASH_BUYIN;addLog('系统',`${p.name} 重新买入 ${CASH_BUYIN}`)}}
+      saveBotStacks();return}
     for(const p of players){if(!p.isHero&&p.stack<=0){p.stack=CASH_BUYIN;resetPlayerForHand(p);addLog('系统',`${p.name} 自动重新买入 ${CASH_BUYIN}`)}}
   }
   function rebuyHero(){return}
   function sessionNet(){return players[0]?players[0].stack-game.heroSessionStart+(session.debtRepaid||0):0}
   function recordHandStats(heroWonAmount,handPot,wasShowdown=false){
-    if(game.handStatsRecorded)return;game.handStatsRecorded=true;if(isTraining())return;checkAchievements();
+    if(game.handStatsRecorded)return;game.handStatsRecorded=true;if(isTraining())return;checkAchievements();saveBotStacks();
     const hero=players[0],delta=hero.stack-game.heroHandStart;session.hands++;career.hands++;
     if(!tutorial.active&&game.mode==='cash')economy.wallet=Math.max(0,economy.wallet+delta);
     if(!tutorial.active&&game.mode==='cash')saveEconomy();
@@ -947,7 +972,8 @@
   function startMatch(){
     STARTING_STACK=modeStartingStack();syncBlinds();resetSession();
     players.forEach(p=>{p.stack=STARTING_STACK;resetPlayerForHand(p)});game.heroSessionStart=STARTING_STACK;
-    game.handNo=0;game.dealerIndex=5;game.log=[];game.handOver=true;game.matchOver=false;game.statusText='';game.resultClass='';game.tournamentWinRecorded=false;
+    // 现金局手数接着上次往下数（对手记得你们打过多少手），对手的筹码也接着上次的
+    game.handNo=useBank()?bank.hands:0;if(useBank())seatBotsFromBank();game.dealerIndex=5;game.log=[];game.handOver=true;game.matchOver=false;game.statusText='';game.resultClass='';game.tournamentWinRecorded=false;
     if(game.mode==='tournament'){career.tournaments++;saveCareer()}
     newHand();
   }
@@ -964,7 +990,7 @@
     const alive=activeSeats();
     if(game.mode==='tournament'&&alive.length<2){finishMatch();return}
     if(players[0].stack<=0){game.matchOver=true;game.handOver=true;game.statusText='本桌筹码已用完 · 返回大厅重新选择场次';game.resultClass='lose';updateUI();return}
-    game.runningOut=false;game.handToken++;game.handNo++;chargeDebtHandFee();syncBlinds();game.dealerIndex=nextActive(game.dealerIndex);game.street=0;game.board=[];game.pot=0;game.lastPot=0;game.currentBet=0;game.minRaise=BIG_BLIND;game.actorIndex=null;game.pending=new Set();game.actedSinceFullRaise=new Set();game.lastActedBet={};game.handOver=false;game.showdown=false;game.thinking=false;game.dealing=false;game.visualHoleCounts=Array(players.length).fill(0);game.lastDealtSeat=null;game.fxPendingChips=[];clearPayoutFx();game.fxWinners=new Set();game.statusText='';game.resultClass='';game.matchOver=false;game.heroVpip=false;game.heroPfr=false;game.heroAllIn=false;game.handStatsRecorded=false;game.lastAggressorSeat=null;game.preflopAggressorSeat=null;game.streetAggressors=[null,null,null,null];game.streetHadBet=[false,false,false,false];game.streetChecks=[new Set(),new Set(),new Set(),new Set()];game.preflopRaises=0;game.preflopOpenSeat=null;game.preflopLimpers=0;game.heroLine=newHeroLine();game.publicLines=[];game.heroReadCache=new Map();game.heroRangeCache=new Map();
+    game.runningOut=false;game.handToken++;game.handNo++;if(useBank()){bank.hands=game.handNo;saveBank()}chargeDebtHandFee();syncBlinds();game.dealerIndex=nextActive(game.dealerIndex);game.street=0;game.board=[];game.pot=0;game.lastPot=0;game.currentBet=0;game.minRaise=BIG_BLIND;game.actorIndex=null;game.pending=new Set();game.actedSinceFullRaise=new Set();game.lastActedBet={};game.handOver=false;game.showdown=false;game.thinking=false;game.dealing=false;game.visualHoleCounts=Array(players.length).fill(0);game.lastDealtSeat=null;game.fxPendingChips=[];clearPayoutFx();game.fxWinners=new Set();game.statusText='';game.resultClass='';game.matchOver=false;game.heroVpip=false;game.heroPfr=false;game.heroAllIn=false;game.handStatsRecorded=false;game.lastAggressorSeat=null;game.preflopAggressorSeat=null;game.streetAggressors=[null,null,null,null];game.streetHadBet=[false,false,false,false];game.streetChecks=[new Set(),new Set(),new Set(),new Set()];game.preflopRaises=0;game.preflopOpenSeat=null;game.preflopLimpers=0;game.heroLine=newHeroLine();game.publicLines=[];game.heroReadCache=new Map();game.heroRangeCache=new Map();
     players.forEach(resetPlayerForHand);
     game.heroHandStart=players[0].stack;
     game.deck=shuffle(createDeck());
@@ -1379,6 +1405,7 @@
   const MIND_GUIDE=`【牌桌】六人无限注德州扑克现金局，位置顺序 UTG、HJ、CO、BTN（庄）、SB、BB。下注额都是筹码数，大盲见每次的提示。
 【你知道什么】公开的动作、桌上的话、摊牌时亮出来的牌，和你自己的两张底牌。别人的底牌没亮就不知道。
 【怎么想】先看位置和有效筹码；再估自己这手牌对对手可能范围的胜率，和底池赔率比（要跟的钱 ÷ 跟完后的总底池）；胜率够就跟，明显领先就下注拿价值，落后又有听牌可以半诈唬，什么都没有就放弃。下注大小一般是底池的 1/3 到 1，全押要有理由。
+【你的钱】你很有钱：每人有个储蓄账户（起步 1000 亿），桌上的筹码只是拿出来玩的一小部分，输光了随时从储蓄里补。别因为怕输缩手缩脚，也别为了保本乱弃牌，按牌和赔率打。你们在这张桌子上已经打了很久，手数从第一次坐下一直往上数，每手开头会告诉你是第几手、你储蓄里还有多少。
 【学对手】每手开头会给你一份长期统计：入池率高的人范围宽、爱跟，对他少诈唬多拿价值；被下注时弃牌多的人，可以多偷；下重注后摊牌真有牌比例低的人，爱诈唬，可以多抓。亮牌是最真的信息，记住谁拿什么牌怎么打的。Hero 是真人玩家，会变，盯紧他最近的打法。你还有一个小本子，记着以前吃亏后自己总结的教训，每手开头会给你看。
 【本能建议】每次轮到你，会附上你本能（规则 AI）的走法和算出来的胜率。胜率是硬数据，可信；走法只按统计算，不懂桌上的话和最近的亮牌。大多数时候照它走不会错，你掌握了它不知道的东西时再改。
 【桌上的话】可能是真的，也可能是在演、在骗你，要和他下注的动作对照着看，别被一句话吓跑或套住；你也可以用话虚张声势、装弱、套话。
@@ -1412,8 +1439,9 @@
       .catch(()=>list.slice(-NOTES_MAX));
   }
   function notesText(i){const n=notesOf(i);return n.length?`【你的小本子（以前吃亏后自己总结的教训）】\n${n.map((x,k)=>`${k+1}. ${x}`).join('\n')}\n`:''}
-  function handIntro(i){if(mindHand[i]===game.handNo)return '';mindHand[i]=game.handNo;const r=readsSummary(i),n=notesText(i);return (r?`【第 ${game.handNo} 手 · 你对各人的了解（长期统计，含以前的牌局，样本少的不准）】${r}\n`:'')+n+(r||n?'\n':'')}
-  function mindRecap(i){const r=readsSummary(i);return [r?'你对各人的了解（长期统计）：'+r:'',notesText(i),recentShowdowns.length?'最近的亮牌：\n'+recentShowdowns.slice(-4).join('\n'):'','之前的手里谁说过什么、谁骗过人，你大致记得，继续按自己的判断打。'].filter(Boolean).join('\n')}
+  function moneyText(i){const p=players[i];return useBank()?`【你的钱】桌上 ${p.stack}，储蓄账户还有 ${wan(bank.savings[i])}，不缺钱。\n`:''}
+  function handIntro(i){if(mindHand[i]===game.handNo)return '';mindHand[i]=game.handNo;const r=readsSummary(i),n=notesText(i);return `【第 ${game.handNo} 手】\n`+moneyText(i)+(r?`【你对各人的了解（长期统计，含以前的牌局，样本少的不准）】${r}\n`:'')+n+'\n'}
+  function mindRecap(i){const r=readsSummary(i);return [useBank()?`你们在这张桌子上已经一起打了 ${game.handNo} 手。你储蓄账户里还有 ${wan(bank.savings[i])}，不缺钱。`:'',r?'你对各人的了解（长期统计）：'+r:'',notesText(i),recentShowdowns.length?'最近的亮牌：\n'+recentShowdowns.slice(-4).join('\n'):'','之前的手里谁说过什么、谁骗过人，你大致记得，继续按自己的判断打。'].filter(Boolean).join('\n')}
   // i 号模型座位上次之后桌上发生的事（动作和台词），取了就算看过
   function takeNews(i){const from=Math.max(mindCursor[i]??0,mindBase),news=mindFeed.slice(from-mindBase).slice(-40);mindCursor[i]=mindBase+mindFeed.length;return news}
   function moveText(m){return !m?'':m.type==='fold'?'弃牌':m.type==='check'?'过牌':m.type==='call'?'跟注':`加注到 ${m.target}`}

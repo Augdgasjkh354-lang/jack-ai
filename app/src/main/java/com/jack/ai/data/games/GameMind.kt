@@ -14,7 +14,8 @@ import kotlinx.coroutines.sync.withLock
  * 省钱的做法：
  * - 上下文只往后加、不改前面的，每次只发「上次之后新发生的事」，前面整段都能命中缓存；
  * - 不开思考、输出限得很短（一个 JSON 动作加一句台词）；
- * - 太长了才整段换新（带上游戏给的前情：对各人的长期统计、最近的亮牌），换新那一次缓存接不上，之后又接上。
+ * - 太长了才整段换新（带上游戏给的前情：对各人的长期统计、最近的亮牌），换新那一次缓存接不上，之后又接上；
+ *   刚建的上下文第一问也先放前情，每次打开游戏不至于从零开始。
  */
 class GameMind(
     private val ctx: Context,
@@ -25,6 +26,8 @@ class GameMind(
     private val maxTurns: Int = 40,
 ) {
     private val messages = mutableListOf(sys(system))
+    /** 刚建的上下文（每次打开游戏都是新的）：第一问也带上前情，不然模型每次开局都当成第一次见面。 */
+    private var fresh = true
     private val lock = kotlinx.coroutines.sync.Mutex()
     private val client by lazy { DeepSeekClient(Store(ctx).usage(label)) }
 
@@ -33,7 +36,8 @@ class GameMind(
 
     /** 问一次；失败抛异常（调用方退回规则走法）。[recap] 是上下文太长要换新时留下的前情。 */
     suspend fun ask(user: String, maxTokens: Int = 160, json: Boolean = true, recap: () -> String = { "" }): String = lock.withLock {
-        if (messages.size > maxTurns * 2) {
+        if (fresh || messages.size > maxTurns * 2) {
+            fresh = false
             val r = recap()
             messages.clear(); messages += sys(system)
             if (r.isNotBlank()) { messages += msg("user", "（前情）$r"); messages += msg("assistant", "好的。") }
