@@ -191,6 +191,43 @@ fun Modifier.hairline(shape: Shape): Modifier = composed {
     if (isDarkSurface) border(1.dp, Color.White.copy(alpha = 0.07f), shape) else this
 }
 
+/**
+ * 全 App 统一的卡片：浅色是白底加一道细边，深色是比底色亮一档的灰加很淡的亮边（和设置页、提醒卡一个样子）。
+ * ui 包里直接写 Card(...) 就是这个，别 import material3 的 Card，否则会盖掉。
+ * 传了 [colors] 的（比如记忆页的夜空卡）按传的颜色画、不加边。
+ */
+@Composable
+fun Card(
+    modifier: Modifier = Modifier,
+    shape: Shape = Radii.l,
+    colors: androidx.compose.material3.CardColors? = null,
+    border: androidx.compose.foundation.BorderStroke? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) = androidx.compose.material3.Card(modifier, shape, colors ?: cardColors(), border = border ?: if (colors == null) cardEdge() else null, content = content)
+
+@Composable
+fun Card(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    shape: Shape = Radii.l,
+    colors: androidx.compose.material3.CardColors? = null,
+    border: androidx.compose.foundation.BorderStroke? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+    androidx.compose.material3.Card(onClick, modifier.pressScale(press, 0.98f), enabled, shape, colors ?: cardColors(),
+        border = border ?: if (colors == null) cardEdge() else null, interactionSource = press, content = content)
+}
+
+@Composable
+private fun cardColors() = androidx.compose.material3.CardDefaults.cardColors(containerColor = plainCard, contentColor = MaterialTheme.colorScheme.onSurface)
+
+/** 卡片的边：浅色用分隔线的颜色，深色用很淡的白。 */
+@Composable
+fun cardEdge(): androidx.compose.foundation.BorderStroke =
+    androidx.compose.foundation.BorderStroke(1.dp, if (isDarkSurface) Color.White.copy(alpha = 0.07f) else MaterialTheme.colorScheme.outlineVariant)
+
 /** 展开 / 收起的小箭头：转过去，不是换一个图标。 */
 @Composable
 fun Chevron(expanded: Boolean, modifier: Modifier = Modifier, tint: Color = MaterialTheme.colorScheme.onSurfaceVariant) {

@@ -1,5 +1,6 @@
 package com.jack.ai.ui
 
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,7 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -98,9 +98,13 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
         ChatFocus.prefill = start
         onOpenChat()
     }
+    // 和设置、提醒这些页一样用大标题，往上滑收成小标题
+    val bigBar = androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(bigBar.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            androidx.compose.material3.LargeTopAppBar(
+                scrollBehavior = bigBar,
                 title = { Text("游戏") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
             )

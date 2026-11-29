@@ -1,5 +1,6 @@
 package com.jack.ai.ui
 
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,9 +51,13 @@ fun FileLibraryScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -
     val all by produceState<List<FileLibrary.Entry>?>(null, state.conversations.size, state.projects.size) {
         value = withContext(Dispatchers.IO) { FileLibrary.scan(Workspace.root(ctx), state.conversations, state.projects) }
     }
+    // 和设置、提醒这些页一样用大标题，往上滑收成小标题
+    val bigBar = androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(bigBar.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            androidx.compose.material3.LargeTopAppBar(
+                scrollBehavior = bigBar,
                 title = { Text("文件库") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
             )

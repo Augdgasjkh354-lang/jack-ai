@@ -389,7 +389,7 @@ fun FreePoolCard(settings: com.jack.ai.data.Settings) {
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { error = "探测失败：${e.message ?: "请稍后再试"}" }
     }
-    androidx.compose.material3.Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+    Card(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("免费额度池", style = MaterialTheme.typography.titleMedium)
             Text("百炼模型请开启「免费额度用完即停」，否则会扣费；硅基流动只选价格页标为免费的模型。", style = MaterialTheme.typography.bodySmall)

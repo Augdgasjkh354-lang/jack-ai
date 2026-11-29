@@ -354,7 +354,7 @@ fun ChatScreen(
                     // 放哪几个、什么顺序，在侧边栏里长按拖动改（见 TabArranger）
                     tabs = {
                         LiquidTabBar(KaviTab.bar(state.settings.tabBar).map { t ->
-                            TabItem(t.icon, t.label, selected = t == KaviTab.CHAT) {
+                            TabItem(t.icon, t.barLabel, selected = t == KaviTab.CHAT) {
                                 if (t != KaviTab.CHAT && onOpenTab != null) onOpenTab(t) else when (t) {
                                     KaviTab.CHAT -> focusInput++
                                     KaviTab.BROWSER -> BrowserTabActivity.open(ctx)

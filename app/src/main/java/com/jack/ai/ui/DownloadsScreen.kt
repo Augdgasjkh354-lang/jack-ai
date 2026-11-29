@@ -1,5 +1,6 @@
 package com.jack.ai.ui
 
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -108,9 +109,13 @@ fun DownloadsScreen(onBack: () -> Unit) {
         }
     }
 
+    // 和设置、提醒这些页一样用大标题，往上滑收成小标题
+    val bigBar = androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(bigBar.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            androidx.compose.material3.LargeTopAppBar(
+                scrollBehavior = bigBar,
                 title = { Text("下载") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
             )

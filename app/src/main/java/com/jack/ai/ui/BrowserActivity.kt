@@ -651,7 +651,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
             val tabs = KaviTab.bar(settings.tabBar)
             if (inKaviTabs && KaviTab.BROWSER in tabs) AnimatedVisibility(bars && !typing) {
                 Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp)) {
-                    LiquidTabBar(tabs.map { t -> TabItem(t.icon, t.label, selected = t == KaviTab.BROWSER) { goTab(t) } }, tabs.indexOf(KaviTab.BROWSER))
+                    LiquidTabBar(tabs.map { t -> TabItem(t.icon, t.barLabel, selected = t == KaviTab.BROWSER) { goTab(t) } }, tabs.indexOf(KaviTab.BROWSER))
                 }
             }
         }

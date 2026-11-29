@@ -1,5 +1,6 @@
 package com.jack.ai.ui
 
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -13,7 +14,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material3.Card
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -64,9 +64,13 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
         return if (key.startsWith("p_")) state.project(key.removePrefix("p_"))?.let { "项目「${it.name}」" } ?: ""
         else state.conversations.firstOrNull { it.id == key }?.let { "「${it.title}」" } ?: ""
     }
+    // 和设置、提醒这些页一样用大标题，往上滑收成小标题
+    val bigBar = androidx.compose.material3.TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     Scaffold(
+        modifier = Modifier.nestedScroll(bigBar.nestedScrollConnection),
         topBar = {
-            TopAppBar(
+            androidx.compose.material3.LargeTopAppBar(
+                scrollBehavior = bigBar,
                 title = { Text("小工具") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
             )

@@ -26,6 +26,8 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -66,6 +68,9 @@ enum class KaviTab(val id: String, val label: String, val icon: ImageVector) {
     BROWSER("browser", "浏览器", AppIcons.Globe),
     ROUTINES("routines", "提醒和任务", Icons.Default.Notifications),
     TOOLS("tools", "工具箱", Icons.Default.Build);
+
+    /** 底栏图标下面那行小字：太长的缩短，免得挤。 */
+    val barLabel: String get() = if (this == ROUTINES) "提醒" else label
 
     /** 这个分组里有哪几页；只有一页（或者不是页面，比如浏览器）的是空的。 */
     val pages: List<SubPage> get() = SubPage.entries.filter { it.group == this }
@@ -119,6 +124,9 @@ enum class SubPage(val id: String, val label: String, val group: KaviTab) {
         fun remember(p: SubPage) { last[p.group] = p }
     }
 }
+
+/** 底栏一格的高：图标加一行小字。 */
+private val BAR_CELL_H = 52.dp
 
 /** 记住上一次底栏选中的是第几格：换页时新页面的底栏从那里「流」过来，而不是凭空出现在新位置。 */
 internal object TabMemory { var last = 0 }
@@ -187,7 +195,7 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
             Box(
                 Modifier
                     .offset { androidx.compose.ui.unit.IntOffset((x.value - (lensW.toPx() - cellPx) / 2f).roundToInt(), 0) }
-                    .width(lensW).height(46.dp)
+                    .width(lensW).height(BAR_CELL_H)
                     .graphicsLayer {
                         scaleY = (1f - 0.14f * stretch) * (1f + 0.14f * lift)
                         scaleX = 1f + 0.14f * lift
@@ -205,14 +213,23 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                     val ink by androidx.compose.animation.animateColorAsState(if (on) colors.onSurface else colors.onSurfaceVariant,
                         Springs.defaultEffects(), label = "tabInk")
                     Box(
-                        Modifier.width(cell).height(46.dp).pressScale(press, 0.86f).clip(CircleShape)
+                        Modifier.width(cell).height(BAR_CELL_H).pressScale(press, 0.86f).clip(CircleShape)
                             .clickable(interactionSource = press, indication = null, onClickLabel = t.label) {
                                 // 长按滑动松手时这里也会收到一次「点」：那次交给滑动处理，不重复打开
                                 if (scrubbing) return@clickable
                                 if (i == selected) t.onClick() else { haptics.select(); t.onClick() }
                             },
                         contentAlignment = Alignment.Center,
-                    ) { Icon(t.icon, t.label, Modifier.size(22.dp), tint = ink) }
+                    ) {
+                        // 图标下面一行小字：光看月亮、地球猜不出是「记忆」「浏览器」
+                        androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(t.icon, t.label, Modifier.size(20.dp), tint = ink)
+                            Text(t.label, color = ink, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1,
+                                fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
+                                // 读屏只读图标的描述，这行字别再读一遍
+                                modifier = Modifier.padding(top = 1.dp).clearAndSetSemantics {})
+                        }
+                    }
                 }
             }
         }

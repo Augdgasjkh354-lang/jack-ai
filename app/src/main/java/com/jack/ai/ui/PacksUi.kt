@@ -130,7 +130,7 @@ fun PackCard(p: InstalledPack, onOpen: () -> Unit, onToggle: (Boolean) -> Unit) 
     val ctx = LocalContext.current
     val m = p.manifest
     val colors = MaterialTheme.colorScheme
-    androidx.compose.material3.Card(Modifier.fillMaxWidth().clickable(onClick = onOpen), shape = Radii.l) {
+    Card(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
         Row(Modifier.padding(start = 14.dp, top = 14.dp, bottom = 14.dp, end = 12.dp), verticalAlignment = Alignment.Top) {
             PackAvatar(remember(p.updatedAt) { Packs.icon(ctx, p.id) }, m.name)
             Spacer(Modifier.width(12.dp))

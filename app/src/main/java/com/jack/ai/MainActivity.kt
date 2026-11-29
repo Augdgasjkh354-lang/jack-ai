@@ -488,7 +488,7 @@ class MainActivity : FragmentActivity() {
                                 if (p == com.jack.ai.ui.SubPage.REVIEW) state.cards.count { it.due <= System.currentTimeMillis() }.takeIf { it > 0 }?.toString() else null
                             }) { p -> tabJump[0] = true; stack[stack.lastIndex] = screenOf(p) }
                             if (withBar) androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp)) {
-                                com.jack.ai.ui.LiquidTabBar(tabs.map { t -> com.jack.ai.ui.TabItem(t.icon, t.label, selected = t == tab) { openTab(t) } }, tabs.indexOf(tab))
+                                com.jack.ai.ui.LiquidTabBar(tabs.map { t -> com.jack.ai.ui.TabItem(t.icon, t.barLabel, selected = t == tab) { openTab(t) } }, tabs.indexOf(tab))
                             }
                         }
                     } else page(screen)

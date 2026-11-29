@@ -22,7 +22,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -58,11 +57,15 @@ import java.util.Locale
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MemoryScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
-    // 这一页始终是夜晚：深蓝夜色、星点、月亮色的强调，不跟着浅色 / 深色模式变
-    MaterialTheme(colorScheme = NightColors, shapes = MaterialTheme.shapes, typography = MaterialTheme.typography) {
-        androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().background(NIGHT_SKY)) {
-            NightStars(Modifier.fillMaxWidth().height(320.dp))
-            MemoryPage(vm, state, onBack)
+    // 这一页是天空：深色模式是夜晚（深蓝夜色、星点、月亮色的强调）；浅色模式是黎明（淡蓝紫的天、淡星、晨光），
+    // 从别的白色页面点进来不会一下子变黑
+    val light = !isDarkSurface
+    MaterialTheme(colorScheme = if (light) DawnColors else NightColors, shapes = MaterialTheme.shapes, typography = MaterialTheme.typography) {
+        androidx.compose.runtime.CompositionLocalProvider(LocalSkyCard provides if (light) DAWN_CARD else NIGHT_CARD) {
+            androidx.compose.foundation.layout.Box(Modifier.fillMaxSize().background(if (light) DAWN_SKY else NIGHT_SKY)) {
+                NightStars(Modifier.fillMaxWidth().height(320.dp), light)
+                MemoryPage(vm, state, onBack)
+            }
         }
     }
 }
@@ -70,6 +73,35 @@ fun MemoryScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
 /** 夜空：上面深蓝，往下慢慢透出一点紫。 */
 private val NIGHT_SKY = androidx.compose.ui.graphics.Brush.verticalGradient(
     listOf(androidx.compose.ui.graphics.Color(0xFF0A0F24), androidx.compose.ui.graphics.Color(0xFF141A3A), androidx.compose.ui.graphics.Color(0xFF0D1229)),
+)
+
+/** 黎明：上面淡淡的蓝紫，往下透出一点晨光的暖。 */
+private val DAWN_SKY = androidx.compose.ui.graphics.Brush.verticalGradient(
+    listOf(androidx.compose.ui.graphics.Color(0xFFE9ECFA), androidx.compose.ui.graphics.Color(0xFFF2F1FA), androidx.compose.ui.graphics.Color(0xFFF8F4F0)),
+)
+
+private val DawnColors = androidx.compose.material3.lightColorScheme(
+    primary = androidx.compose.ui.graphics.Color(0xFF3F4597),
+    onPrimary = androidx.compose.ui.graphics.Color.White,
+    primaryContainer = androidx.compose.ui.graphics.Color(0xFFDDE0F7),
+    onPrimaryContainer = androidx.compose.ui.graphics.Color(0xFF1D2160),
+    secondary = androidx.compose.ui.graphics.Color(0xFF5A6090),
+    secondaryContainer = androidx.compose.ui.graphics.Color(0xFFE3E5F5),
+    onSecondaryContainer = androidx.compose.ui.graphics.Color(0xFF1B1F45),
+    background = androidx.compose.ui.graphics.Color.Transparent,
+    surface = androidx.compose.ui.graphics.Color(0xFFF7F7FD),
+    onSurface = androidx.compose.ui.graphics.Color(0xFF1B1E33),
+    onBackground = androidx.compose.ui.graphics.Color(0xFF1B1E33),
+    surfaceVariant = androidx.compose.ui.graphics.Color(0xFFE6E8F5),
+    onSurfaceVariant = androidx.compose.ui.graphics.Color(0xFF555B80),
+    surfaceContainerLowest = androidx.compose.ui.graphics.Color.White,
+    surfaceContainerLow = androidx.compose.ui.graphics.Color(0xFFF6F6FC),
+    surfaceContainer = androidx.compose.ui.graphics.Color(0xFFEFF0F9),
+    surfaceContainerHigh = androidx.compose.ui.graphics.Color(0xFFE9EAF6),
+    surfaceContainerHighest = androidx.compose.ui.graphics.Color(0xFFE3E5F3),
+    outline = androidx.compose.ui.graphics.Color(0xFF8A90B5),
+    outlineVariant = androidx.compose.ui.graphics.Color(0xFFD6D9EE),
+    error = androidx.compose.ui.graphics.Color(0xFFC62828),
 )
 
 private val NightColors = androidx.compose.material3.darkColorScheme(
@@ -152,7 +184,7 @@ private fun MemoryPage(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 4.dp, bottom = 8.dp))
             }
             item {
-                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = NIGHT_CARD)) {
+                Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = LocalSkyCard.current)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text("记忆", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
@@ -204,7 +236,7 @@ private fun MemoryPage(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
                 if (MemoryGraphHas(hot + deepHere)) {
                     TextButton(onClick = { showGraph = !showGraph }) { Text(if (showGraph) "收起关系图" else "看关系图") }
                     AnimatedVisibility(showGraph) {
-                        androidx.compose.material3.Surface(color = NIGHT_CARD, shape = Radii.m,
+                        androidx.compose.material3.Surface(color = LocalSkyCard.current, shape = Radii.m,
                             border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)) {
                             MemoryGraphView(hot + deepHere, aboutPick, { aboutPick = it })
                         }
@@ -227,7 +259,7 @@ private fun MemoryPage(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
             }
             items(shown, key = { it.id }) { m ->
                 // 一条一张半透明的小卡
-                androidx.compose.material3.Surface(color = NIGHT_CARD, shape = Radii.m,
+                androidx.compose.material3.Surface(color = LocalSkyCard.current, shape = Radii.m,
                     // 删掉的那条淡出、下面的补上来；撤销时淡回来
                     // 整张点开就是修改，不用去瞄右边的小铅笔
                     border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), modifier = Modifier.animateItem().fillMaxWidth(),
@@ -335,6 +367,9 @@ private fun MemoryPage(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
 
 /** 夜色页上的卡片：半透明的深蓝，下面的星空隐约透出来。 */
 private val NIGHT_CARD = androidx.compose.ui.graphics.Color(0xB3182046)
+/** 黎明页上的卡片：半透明的白，天色隐约透出来。 */
+private val DAWN_CARD = androidx.compose.ui.graphics.Color(0xCCFFFFFF)
+private val LocalSkyCard = androidx.compose.runtime.staticCompositionLocalOf { NIGHT_CARD }
 
 private val dreamDate = SimpleDateFormat("M月d日 EEEE", Locale.CHINA)
 
@@ -369,7 +404,7 @@ internal fun FactsCard(vm: ChatViewModel) {
             com.jack.ai.data.memory.Facts.load(ctx).filter { it.status != "retired" }.sortedByDescending { it.updatedAt }
         }
     }
-    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = NIGHT_CARD, contentColor = colors.onSurface)) {
+    Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = LocalSkyCard.current, contentColor = colors.onSurface)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("事实库 ${facts.size} 条" + (if (facts.isNotEmpty()) "（已核对 ${facts.count { it.status == "verified" }}）" else ""),

@@ -204,7 +204,7 @@ private fun WorkflowCard(w: Workflow, running: Boolean, onOpen: () -> Unit, onRu
     val colors = MaterialTheme.colorScheme
     val last by produceState<WfRun?>(null, w.id, running) { value = withContext(Dispatchers.IO) { Workflows.runs(ctx, w.id).firstOrNull() } }
     val scheduled = w.trigger.type == "schedule"
-    androidx.compose.material3.Card(Modifier.fillMaxWidth().clickable(onClick = onOpen), shape = Radii.l) {
+    Card(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 triggerLook(w.trigger).let { (g, h) -> Glyph(g, h, 42) }

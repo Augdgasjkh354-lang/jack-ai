@@ -42,10 +42,11 @@ internal fun DrawScope.drawHalo(color: Color, alpha: Float) {
 
 /** 记忆页的星空和月光。 */
 @Composable
-fun NightStars(modifier: Modifier) {
+fun NightStars(modifier: Modifier, light: Boolean = false) {
     Canvas(modifier) {
-        drawStars()
-        drawHalo(Color(0xFFF2D38A), 0.2f)
+        // 浅色模式是黎明的天：星点换成淡淡的靛蓝，月光换成晨光的暖金
+        if (light) { drawStars(Color(0xFF5B62B8), 0.45f); drawHalo(Color(0xFFF2C46A), 0.28f) }
+        else { drawStars(); drawHalo(Color(0xFFF2D38A), 0.2f) }
     }
 }
 
