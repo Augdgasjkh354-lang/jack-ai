@@ -165,7 +165,7 @@
         <div class="bankroll-guide" id="bankrollGuide"><b>资金管理：</b>20BB 只是最低准入；50BB 属于推荐资金，100BB 才比较稳健。够门槛 ≠ 适合立刻升级。</div>
       <div class="loan-panel" id="loanPanel">
         <div class="loan-head"><strong>贷款管理</strong><span id="loanStatus">无贷款</span></div>
-        <div class="loan-note" id="loanNote">现金低于新手场最低带入时可申请 1,000,000；已购店铺也可按资产卡片申请抵押贷款。每完成一手正式牌局，贷款余额 +1,000。</div>
+        <div class="loan-note" id="loanNote">现金低于新手场最低带入时可申请 100万；已购店铺也可按资产卡片申请抵押贷款。每完成一手正式牌局，贷款余额 +1,000。</div>
         <div class="loan-actions">
           <button class="primary" id="applyLoan">申请 100 万贷款</button>
           <button id="repay100k">偿还 10 万</button>
@@ -461,8 +461,10 @@
   function saveEconomy(){try{kv.setItem(ECONOMY_KEY,JSON.stringify(economy))}catch(e){}}
   function lifeNetWorth(){return economy.wallet-economy.debt}
   function openLoan(amount,type,assetId=null){amount=Math.max(0,Math.floor(Number(amount)||0));if(!amount)return false;economy.loanLedger=normalizeLoanLedger(economy.loanLedger,economy.debt);economy.loanLedger.push({id:`${type}-${Date.now()}-${Math.random().toString(36).slice(2,8)}`,type,...(assetId?{assetId}:{}),principal:amount,balance:amount});economy.wallet+=amount;economy.loans=(economy.loans||0)+1;economy.debt=loanLedgerTotal(economy.loanLedger);checkAchievements();saveEconomy();saveProgression();updateEconomyUI();return true}
-  function grp(s){return String(s).replace(/\d{4,}/g,n=>Number(n).toLocaleString('zh-CN'))}
-  function fmtMoney(v){return Math.max(0,Math.floor(Number(v)||0)).toLocaleString('zh-CN')}
+  // 金额按「万」「亿」显示：28750 → 2.875万、1000000 → 100万。万以内照原样；到万为止都是准数（筹码是整数，最多 4 位小数）
+  function wan(v){const n=Math.floor(Number(v)||0),a=Math.abs(n),t=x=>String(Number(x.toFixed(4)));return a<10000?String(n):a<1e8?`${n<0?'-':''}${t(a/1e4)}万`:`${n<0?'-':''}${t(a/1e8)}亿`}
+  function grp(s){return String(s).replace(/(?<![\d.,])\d{5,}(?![\d.])/g,n=>wan(n))}
+  function fmtMoney(v){return wan(Math.max(0,Math.floor(Number(v)||0)))}
   function fmtSignedMoney(v){const n=Math.trunc(Number(v)||0);return`${n>0?'+':n<0?'−':''}${Math.abs(n).toLocaleString('zh-CN')}`}
   function fmtCompact(v){v=Math.max(0,Number(v)||0);if(v>=1e9)return (v/1e9).toFixed(v>=1e10?0:1)+'B';if(v>=1e6)return (v/1e6).toFixed(v>=1e7?0:1)+'M';if(v>=1e3)return (v/1e3).toFixed(v>=1e4?0:1)+'K';return String(Math.floor(v))}
   function roomDef(){return ROOMS[setup.room]||ROOMS.novice}
@@ -481,7 +483,7 @@
   function applyBankruptcyLoan(){if(!loanEligible())return;openLoan(1000000,'bankruptcy');initLobby()}
   function repayDebt(amount){if(practice.active)return;if(economy.debt<=0||economy.wallet<=0)return;const inTable=!$('appShell').classList.contains('hidden');if(inTable&&!game.handOver){game.statusText='本手结束后才能还款';updateUI();return}economy.loanLedger=normalizeLoanLedger(economy.loanLedger,economy.debt);const maxPay=Math.min(economy.wallet,economy.debt);const pay=Math.min(maxPay,amount==='all'?maxPay:Number(amount)||0);if(pay<=0)return;economy.wallet-=pay;let remaining=pay;for(const row of economy.loanLedger){const applied=Math.min(row.balance,remaining);row.balance-=applied;remaining-=applied;if(!remaining)break}economy.loanLedger=economy.loanLedger.filter(row=>row.balance>0);economy.debt=loanLedgerTotal(economy.loanLedger);if(inTable&&players[0]){const tablePay=Math.min(pay,players[0].stack);players[0].stack-=tablePay;session.debtRepaid=(session.debtRepaid||0)+tablePay}checkAchievements();saveEconomy();saveProgression();updateEconomyUI();updateUI();initLobby();checkpoint()}
   function chargeDebtHandFee(){if(isTraining()||economy.debt<=0)return;economy.loanLedger=normalizeLoanLedger(economy.loanLedger,economy.debt);economy.loanLedger[0].balance+=1000;economy.debt=loanLedgerTotal(economy.loanLedger);economy.handsWithDebt++;saveEconomy()}
-  function updateEconomyUI(){const ids={walletValue:economy.wallet,debtValue:economy.debt,lobbyWallet:lifeNetWorth(),lobbyDebt:economy.debt,walletSide:economy.wallet,debtSide:economy.debt};for(const [id,v] of Object.entries(ids)){const el=$(id);if(el)el.textContent=fmtMoney(v)}if($('lobbyLoans'))$('lobbyLoans').textContent=`${economy.loans} 次`;if($('walletTop'))$('walletTop').textContent=fmtCompact(lifeNetWorth());if($('loanStatus'))$('loanStatus').textContent=economy.debt>0?`欠款 ${fmtMoney(economy.debt)}`:'无贷款';if($('applyLoan'))$('applyLoan').disabled=!loanEligible();for(const id of ['repay100k','repay1m','repayAll'])if($(id))$(id).disabled=economy.debt<=0||economy.wallet<=0;if($('loanNote'))$('loanNote').textContent=economy.debt>0?`所有贷款共欠 ${fmtMoney(economy.debt)}；每完成一手正式牌局，欠款 +1,000。已带债打了 ${economy.handsWithDebt} 手；还款按最早贷款顺序结清。`:`现金低于 ${fmtMoney(ROOMS.novice.minBuyin)}（新手场 20BB）时可申请 1,000,000；每次破产都可以再次申请。`}
+  function updateEconomyUI(){const ids={walletValue:economy.wallet,debtValue:economy.debt,lobbyWallet:lifeNetWorth(),lobbyDebt:economy.debt,walletSide:economy.wallet,debtSide:economy.debt};for(const [id,v] of Object.entries(ids)){const el=$(id);if(el)el.textContent=fmtMoney(v)}if($('lobbyLoans'))$('lobbyLoans').textContent=`${economy.loans} 次`;if($('walletTop'))$('walletTop').textContent=fmtCompact(lifeNetWorth());if($('loanStatus'))$('loanStatus').textContent=economy.debt>0?`欠款 ${fmtMoney(economy.debt)}`:'无贷款';if($('applyLoan'))$('applyLoan').disabled=!loanEligible();for(const id of ['repay100k','repay1m','repayAll'])if($(id))$(id).disabled=economy.debt<=0||economy.wallet<=0;if($('loanNote'))$('loanNote').textContent=economy.debt>0?`所有贷款共欠 ${fmtMoney(economy.debt)}；每完成一手正式牌局，欠款 +1,000。已带债打了 ${economy.handsWithDebt} 手；还款按最早贷款顺序结清。`:`现金低于 ${fmtMoney(ROOMS.novice.minBuyin)}（新手场 20BB）时可申请 100万；每次破产都可以再次申请。`}
   function makeBlindLevels(sb){const mult=[1,1.5,2.5,4,6,10,15,20,30,50,75,100];return mult.map(m=>{const small=Math.max(5,Math.round(sb*m/5)*5);return[small,small*2]})}
   function aiDifficulty(){return AI_DIFFICULTIES[setup.difficulty]||AI_DIFFICULTIES.standard}
   const STREET_NAMES=['PREFLOP · 翻牌前','FLOP · 翻牌','TURN · 转牌','RIVER · 河牌'];
@@ -878,7 +880,7 @@
       size:Math.max(-.08,Math.min(.16,((.42-r.foldToBet)*.30+(r.vpip-.32)*.18)*c))};
   }
   function resetSession(){session={hands:0,potsWon:0,vpip:0,pfr:0,showdowns:0,rebuys:0,biggestPot:0,heroBuyIns:1,debtRepaid:0}}
-  function formatSigned(v){return `${v>0?'+':''}${v}`}
+  function formatSigned(v){return `${v>0?'+':''}${grp(v)}`}
   function modeStartingStack(){return game.mode==='cash'?CASH_BUYIN:TOURNAMENT_STACK}
   function syncBlinds(){
     if(game.mode==='cash'){game.blindLevel=0;SMALL_BLIND=CASH_SB;BIG_BLIND=CASH_BB;return}
@@ -934,7 +936,7 @@
   function feedLine(t){mindFeed.push(t);if(mindFeed.length>240){mindFeed.shift();mindBase++}}
   function heroAsHero(t){return String(t).replace(/(^|[\s·→/、])你(?=[\s：:]|$)/g,'$1Hero')}
   function addLog(who,text){game.log.push({who,text});feedLine(`${who==='你'?'Hero':who}：${heroAsHero(text)}`);if(game.log.length>110)game.log.shift();renderLog()}
-  function renderLog(){$('log').innerHTML=game.log.slice(-15).map(x=>`<div class="log-item"><b>${x.who}</b><span>${x.text}</span></div>`).join('');$('log').scrollTop=$('log').scrollHeight}
+  function renderLog(){$('log').innerHTML=game.log.slice(-15).map(x=>`<div class="log-item"><b>${x.who}</b><span>${grp(x.text)}</span></div>`).join('');$('log').scrollTop=$('log').scrollHeight}
   function cardHTML(c,extra='',delay=0){const red=c&&(c.s==='♥'||c.s==='♦'),style=delay?` style="animation-delay:${delay}ms"`:'';return c?`<div class="card ${red?'red':''} ${extra}"${style}><span>${rankText(c.r)}</span><small>${c.s}</small></div>`:`<div class="card placeholder"></div>`}
   function backHTML(extra=''){return `<div class="card back ${extra}"></div>`}
 
@@ -1364,10 +1366,12 @@
     const opts=sel=>`<option value="">规则 AI（快、不花钱）</option>`+m.list.map(x=>`<option value="${escHtml(x.key)}" ${x.key===sel?'selected':''}>${escHtml(x.label)}</option>`).join('');
     panel.innerHTML=`<div class="brain-note">选模型的对手各想各的，只看得到公开的动作和自己的底牌；每步花一点钱，回得慢或出错时这一步由规则 AI 代打。</div>`+
       players.filter(p=>!p.isHero).map(p=>`<div class="brain-row"><b>${p.name}<small>${p.ai?.name||''}</small></b><select data-brain="${p.seat}">${opts(brains.seats[p.seat]||'')}</select></div><input class="brain-persona" data-persona="${p.seat}" maxlength="120" placeholder="性格：${escHtml(PERSONAS[p.id]||'')}" value="${escHtml(brains.persona?.[p.seat]||'')}">${notesOf(p.seat).length?`<div class="brain-notes"><b>${p.name} 的小本子</b>${notesOf(p.seat).map(n=>`<div>· ${escHtml(n)}</div>`).join('')}</div>`:''}`).join('')+
+      `<label class="brain-banter"><input type="checkbox" id="brainPreflop" ${brains.preflop!==false?'checked':''}><span>翻牌前也让模型自己想（更像真人，但每手会多等几秒）。关掉就由规则 AI 打翻牌前</span></label>`+
       `<label class="brain-banter"><input type="checkbox" id="brainBanter" ${brains.banter?'checked':''}><span>对手会说话：按各自的性格，加注、全押、赢了输了、你下重注时冒一句，彼此还会接话（用默认模型，花一点钱）</span></label>`;
     panel.querySelectorAll('[data-brain]').forEach(s=>s.onchange=()=>{const i=Number(s.dataset.brain);if(s.value)brains.seats[i]=s.value;else delete brains.seats[i];saveBrains();updateUI()});
     panel.querySelectorAll('[data-persona]').forEach(t=>t.onchange=()=>{const i=Number(t.dataset.persona),v=t.value.trim();if(v)brains.persona[i]=v;else delete brains.persona[i];saveBrains()});
     $('brainBanter').onchange=e=>{brains.banter=e.target.checked;saveBrains()};
+    $('brainPreflop').onchange=e=>{brains.preflop=e.target.checked;saveBrains()};
   }
   // 模型回的台词去杂质：只要第一行；去掉「名字：」「台词：」前缀、（动作）*动作*、外层引号
   function cleanLine(text){let t=String(text||'').split('\n').map(x=>x.trim()).filter(Boolean)[0]||'';const names=['台词','回答','我说','说','Hero',...players.map(p=>p.name)];for(let k=0;k<2;k++){t=t.replace(/[（(][^）)]{0,12}[）)]/g,'').replace(/\*[^*]{0,12}\*/g,'').trim();const m=t.match(/^([^:：]{1,12})\s*[:：]\s*/);if(m&&names.includes(m[1].trim()))t=t.slice(m[0].length);t=t.replace(/^["“「『]+|["”」』]+$/g,'').trim()}return t.slice(0,40)}
@@ -1378,8 +1382,8 @@
 【学对手】每手开头会给你一份长期统计：入池率高的人范围宽、爱跟，对他少诈唬多拿价值；被下注时弃牌多的人，可以多偷；下重注后摊牌真有牌比例低的人，爱诈唬，可以多抓。亮牌是最真的信息，记住谁拿什么牌怎么打的。Hero 是真人玩家，会变，盯紧他最近的打法。你还有一个小本子，记着以前吃亏后自己总结的教训，每手开头会给你看。
 【本能建议】每次轮到你，会附上你本能（规则 AI）的走法和算出来的胜率。胜率是硬数据，可信；走法只按统计算，不懂桌上的话和最近的亮牌。大多数时候照它走不会错，你掌握了它不知道的东西时再改。
 【桌上的话】可能是真的，也可能是在演、在骗你，要和他下注的动作对照着看，别被一句话吓跑或套住；你也可以用话虚张声势、装弱、套话。
-【回答格式】轮到你行动时只回一个 JSON：{"a":"fold|check|call|raise","to":加注后你这一轮的下注总额（只有 raise 要填）,"say":"一句台词，可以空"}。不是轮到你、只让你说话时，只回台词本身。台词口语、15 字以内、合你的性格，别直接报出底牌，不用每次都说。`;
-  function mindSystem(i){const p=players[i];return`你在一桌六人无限注德州扑克里扮演「${p.name}」，牌风：${p.ai?.name||'紧凶'}，照这个牌风打；性格：${personaOf(i)}。翻牌前由你的本能（规则）自动打，你从翻牌开始做决定。\n\n`+MIND_GUIDE}
+【回答格式】轮到你行动时只回一个 JSON：{"think":"先用两三句话想清楚：对手可能拿什么、你的胜率和赔率、这一步想达到什么","a":"fold|check|call|raise","to":加注后你这一轮的下注总额（只有 raise 要填）,"say":"一句台词，可以空"}。不是轮到你、只让你说话时，只回台词本身。台词口语、15 字以内、合你的性格，别直接报出底牌，不用每次都说。`;
+  function mindSystem(i){const p=players[i];return`你在一桌六人无限注德州扑克里扮演「${p.name}」，牌风：${p.ai?.name||'紧凶'}，照这个牌风打；性格：${personaOf(i)}。${brains.preflop!==false?'每一步都由你自己决定，翻牌前也是。':'翻牌前由你的本能（规则）自动打，你从翻牌开始做决定。'}\n\n`+MIND_GUIDE}
   function parseModelMove(raw,legal){
     let o;try{const s=String(raw);o=JSON.parse(s.slice(s.indexOf('{'),s.lastIndexOf('}')+1))}catch(e){return null}
     const a=String(o.a||o.action||'').toLowerCase(),say=String(o.say||'');
@@ -1418,11 +1422,46 @@
     if(!rule)return '';const eq=aiEquityCache?.key===equityKey(i)?aiEquityCache.value:null;
     const odds=legal.toCall>0?legal.callAmount/Math.max(1,game.pot+legal.callAmount):null;
     return `【你的本能（规则 AI，按牌风和对各人的统计算的）】建议：${moveText(rule)}`+(eq!=null?`；估算胜率（对还在牌里的人）约 ${pct(eq)}`:'')+(odds!=null?`；跟注至少要 ${pct(odds)} 的胜率才划算`:'')+`。可以照做，也可以按你对桌上的判断（话、亮过的牌、谁在演）改。\n`}
+  // —— 给模型对手的牌桌事实：都是公开信息或它自己的牌，算好了直接给，省得它自己数错 ——
+  const RANK_CN=r=>rankText(r);
+  // 牌面结构：对子面、同花面、连张
+  function boardTexture(board){
+    if(board.length<3)return '';const out=[],rs=board.map(c=>c.r),ss={};board.forEach(c=>ss[c.s]=(ss[c.s]||0)+1);
+    const maxS=Math.max(...Object.values(ss)),cnt={};rs.forEach(r=>cnt[r]=(cnt[r]||0)+1);const maxR=Math.max(...Object.values(cnt));
+    out.push(maxR>=3?'公共牌有三条':maxR===2?(Object.values(cnt).filter(x=>x===2).length>=2?'公共牌两对':'公共牌有对子'):'公共牌没对子');
+    out.push(maxS>=5?'公共牌五张同花':maxS===4?'公共牌四张同花（一张就成同花）':maxS===3?'公共牌三张同花（有人可能有同花或同花听牌）':maxS===2&&board.length<5?'两张同花（有同花听牌的可能）':'花色散');
+    const u=[...new Set(rs.flatMap(r=>r===14?[14,1]:[r]))];let best=0;for(let lo=1;lo<=10;lo++){const k=u.filter(r=>r>=lo&&r<=lo+4).length;best=Math.max(best,k)}
+    out.push(best>=4?'很连（四张在一个顺子范围里）':best===3?'有点连（顺子可能）':'不连');
+    const hi=Math.max(...rs);out.push(`最大的是 ${RANK_CN(hi)}`);return out.join('，');
+  }
+  function hasStraight(set){for(let lo=1;lo<=10;lo++){let ok=true;for(let r=lo;r<lo+5;r++)if(!set.has(r)){ok=false;break}if(ok)return true}return false}
+  // 自己现在的成牌，和还在听什么（只在翻牌、转牌算）
+  function handFacts(hole,board){
+    if(board.length<3)return '';const out=[];try{out.push(`你现在是${handName(bestHand([...hole,...board]).score)}`)}catch(e){}
+    if(board.length<5){
+      const all=[...hole,...board],ss={};all.forEach(c=>ss[c.s]=(ss[c.s]||0)+1);
+      const fs=Object.keys(ss).find(k=>ss[k]===4&&hole.some(c=>c.s===k));if(fs&&!Object.values(ss).some(x=>x>=5))out.push(`同花听牌（差一张 ${fs}，约 9 张出牌）`);
+      const set=new Set(all.flatMap(c=>c.r===14?[14,1]:[c.r])),bset=new Set(board.flatMap(c=>c.r===14?[14,1]:[c.r]));
+      if(!hasStraight(set)){let outs=0;for(let r=2;r<=14;r++){if(set.has(r))continue;const a=new Set(set);a.add(r);if(r===14)a.add(1);const b=new Set(bset);b.add(r);if(r===14)b.add(1);if(hasStraight(a)&&!hasStraight(b))outs++}
+        if(outs>=2)out.push('两头顺子听牌（约 8 张出牌）');else if(outs===1)out.push('卡顺听牌（约 4 张出牌）')}
+    }
+    return out.join('，');
+  }
+  function tableFacts(i,legal){
+    const p=players[i],nm=q=>q.isHero?'Hero':q.name;
+    const live=players.filter(q=>q.seat!==i&&!q.folded&&q.hole.length===2);
+    const seats=live.map(q=>`${nm(q)}（${tablePositionName(q.seat)}${q.ai&&!q.isHero?' · '+q.ai.label:''}）剩 ${q.stack}${q.roundBet?`，这轮已下 ${q.roundBet}`:''}${q.allIn?'，已全押':''}`).join('；');
+    const mine=p.stack+p.roundBet,eff=Math.min(mine,Math.max(0,...live.map(q=>q.stack+q.roundBet)))-p.roundBet;
+    const spr=game.pot>0?(Math.max(0,eff)/game.pot).toFixed(1):'—',odds=legal.toCall>0?`跟注 ${legal.callAmount} 进 ${game.pot+legal.callAmount} 的池，至少要 ${pct(legal.callAmount/(game.pot+legal.callAmount))} 胜率才划算`:'没人下注，可以免费过牌';
+    const hf=handFacts(p.hole,game.board),tx=boardTexture(game.board);
+    return `【牌桌现在】还在这手里的对手 ${live.length} 个：${seats||'没有'}。\n有效筹码（你和对手里能输赢的最多）约 ${Math.max(0,eff)}，筹码底池比 SPR ${spr}。${odds}。\n`+
+      (hf?`【你的牌】${hf}。\n`:'')+(tx?`【牌面】${tx}。\n`:'');
+  }
   async function askModelMove(i,legal,rule=null){
     const p=players[i],news=takeNews(i);
     const can=[legal.canFold?'fold':'',legal.canCheck?'check':'',legal.toCall>0?`call（跟 ${legal.callAmount}）`:'',legal.canRaise?`raise（to 在 ${legal.minTarget} 到 ${legal.maxTarget} 之间，${legal.maxTarget} 就是全押）`:''].filter(Boolean).join('、');
-    const prompt=handIntro(i)+(news.length?'上次之后桌上：\n'+news.join('\n')+'\n\n':'')+`轮到你。第 ${game.handNo} 手，${STREET_CN[game.street]}，你在 ${tablePositionName(i)} 位，底牌 ${cardsText(p.hole)}，公共牌 ${game.board.length?cardsText(game.board):'还没发'}。底池 ${game.pot}，你还剩 ${p.stack}，这一轮你已下 ${p.roundBet}，最高的是 ${game.currentBet}，大盲 ${BIG_BLIND}。能做：${can}。\n`+ruleAdvice(i,legal,rule);
-    const raw=await Promise.race([KJ.ask(prompt,{seat:'p'+i,model:brains.seats[i],json:true,max:120,system:mindSystem(i),recap:mindRecap(i)}),new Promise((_,no)=>setTimeout(()=>no(new Error('超时')),45000))]);
+    const prompt=handIntro(i)+(news.length?'上次之后桌上：\n'+news.join('\n')+'\n\n':'')+`轮到你。第 ${game.handNo} 手，${STREET_CN[game.street]}，你在 ${tablePositionName(i)} 位，底牌 ${cardsText(p.hole)}，公共牌 ${game.board.length?cardsText(game.board):'还没发'}。底池 ${game.pot}，你还剩 ${p.stack}，这一轮你已下 ${p.roundBet}，最高的是 ${game.currentBet}，大盲 ${BIG_BLIND}。能做：${can}。\n`+tableFacts(i,legal)+ruleAdvice(i,legal,rule);
+    const raw=await Promise.race([KJ.ask(prompt,{seat:'p'+i,model:brains.seats[i],json:true,max:400,system:mindSystem(i),recap:mindRecap(i)}),new Promise((_,no)=>setTimeout(()=>no(new Error('超时')),45000))]);
     return parseModelMove(raw,legal);
   }
   function canTalk(){return KJ&&brains.banter&&!banterBusy&&!isTraining()&&Date.now()-lastTalkAt>2500}
@@ -1507,7 +1546,7 @@
   }
   function takeAiTurn(){
     if(game.handOver||game.actorIndex===null||players[game.actorIndex].isHero||game.thinking)return;game.thinking=true;updateUI();const token=game.handToken,index=game.actorIndex;
-    setTimeout(async()=>{if(token!==game.handToken||game.handOver||game.actorIndex!==index)return;if(game.street>0){const value=await requestEquity(equitySnapshot(index,Math.round(220*aiDifficulty().samples)));if(token!==game.handToken||game.handOver||game.actorIndex!==index)return;aiEquityCache={key:equityKey(index),value}}let move=null,rule=null;if(!practice.active&&seatModel(index)&&game.street>0){rule=decideAI(index);try{move=await askModelMove(index,getLegal(index),rule)}catch(e){}if(token!==game.handToken||game.handOver||game.actorIndex!==index){game.thinking=false;return}}game.thinking=false;if(!move)move=rule||(practice.active?decidePracticeAI(index):decideAI(index));if(move.say)speak(index,move.say);else maybeBanter(index,move);applyAction(index,move.type,move.target)},360+Math.random()*280)
+    setTimeout(async()=>{if(token!==game.handToken||game.handOver||game.actorIndex!==index)return;const askModel=!practice.active&&seatModel(index)&&(game.street>0||brains.preflop!==false);if(game.street>0||askModel){const value=await requestEquity(equitySnapshot(index,Math.round(220*aiDifficulty().samples)));if(token!==game.handToken||game.handOver||game.actorIndex!==index)return;aiEquityCache={key:equityKey(index),value}}let move=null,rule=null;if(askModel){rule=decideAI(index);try{move=await askModelMove(index,getLegal(index),rule)}catch(e){}if(token!==game.handToken||game.handOver||game.actorIndex!==index){game.thinking=false;return}}game.thinking=false;if(!move)move=rule||(practice.active?decidePracticeAI(index):decideAI(index));if(move.say)speak(index,move.say);else maybeBanter(index,move);applyAction(index,move.type,move.target)},360+Math.random()*280)
   }
 
   function seatCardsHTML(p,showdownOrder=0){
@@ -1554,15 +1593,18 @@
   function currentReplayHand(){return handHistory[replayHandIndex]||null}
   function renderHistoryList(){const box=$('historyItems');if(!box)return;if(!handHistory.length){box.innerHTML='<div class="replay-empty">还没有已结束的手牌。</div>';return}box.innerHTML=handHistory.map((h,i)=>`<button class="history-row ${i===replayHandIndex?'active':''}" data-history-index="${i}"><b>#${h.handNo} · ${h.resultClass==='win'?'赢':'牌局'} · ${h.lastPot}</b><span>${h.mode==='cash'?'现金桌':'锦标赛'} · ${h.sb}/${h.bb} · ${h.events.filter(e=>e.kind==='action').length} 次行动</span></button>`).join('');box.querySelectorAll('[data-history-index]').forEach(b=>b.addEventListener('click',()=>{replayHandIndex=Number(b.dataset.historyIndex);replayStepIndex=0;renderReplay()}))}
   function openReplay(index=0){if(!handHistory.length)return;replayHandIndex=Math.max(0,Math.min(index,handHistory.length-1));replayStepIndex=0;$('replayModal').classList.add('show');$('replayModal').setAttribute('aria-hidden','false');renderReplay()}
-  function closeReplay(){$('replayModal').classList.remove('show');$('replayModal').setAttribute('aria-hidden','true')}
+  function closeReplay(){$('replayModal').classList.remove('show');$('replayModal').setAttribute('aria-hidden','true');if(game.handOver)updateUI()}
   function renderReplay(){renderHistoryList();const h=currentReplayHand();if(!h)return;$('askKavi').classList.toggle('hidden',!KJ);$('kaviReview').classList.toggle('hidden',!reviewCache[h.id]);$('kaviReview').textContent=reviewCache[h.id]||'';const events=h.events||[],i=Math.max(0,Math.min(replayStepIndex,Math.max(0,events.length-1)));replayStepIndex=i;const ev=events[i],st=ev?.state||{street:0,board:[],pot:0,players:[]};$('replaySubtitle').textContent=`第 ${h.handNo} 手 · ${h.result||'已结束'}`;$('replayMeta').innerHTML=[h.mode==='cash'?'现金桌':'锦标赛',`${h.sb}/${h.bb}`,`BTN ${players[h.dealerIndex]?.name||h.dealerIndex}`,`Hero ${h.positions?.[0]||'—'}`,`最终底池 ${h.lastPot}`].map(x=>`<span class="replay-chip">${x}</span>`).join('');$('replayPot').textContent=st.pot||0;$('replayBoard').innerHTML=[0,1,2,3,4].map(k=>replayCardHTML(st.board?.[k]||null)).join('');
     const showdownVisible=!!st.showdown||ev?.kind==='result';$('replaySeats').innerHTML=(st.players||[]).map(ps=>{const hole=ps.seat===0?h.heroHole:(showdownVisible?h.reveals?.[ps.seat]:null),hidden=ps.seat!==0&&!hole,name=players[ps.seat]?.isHero?'你':(players[ps.seat]?.name||`Seat ${ps.seat+1}`),pos=h.positions?.[ps.seat]||'',winner=(h.winners||[]).includes(ps.seat)&&ev?.kind==='result';return`<div class="replay-seat ${ps.folded?'folded':''} ${winner?'winner':''}"><div class="replay-seat-head"><b>${name} · ${pos}</b><span>${ps.stack} 筹码</span></div><div class="replay-hole">${hidden?backHTML()+backHTML():(hole||[]).map(c=>replayCardHTML(c)).join('')}</div><div style="margin-top:4px;color:#91a79e;font-size:8px">${ps.folded?'弃牌':ps.allIn?'ALL IN':ps.roundBet?`本轮 ${ps.roundBet}`:'—'}</div></div>`}).join('');
     $('replayStreet').textContent=STREET_CN[st.street]||'翻牌前';$('replayEventText').textContent=ev?`${ev.who} · ${ev.text}`:'—';$('replayStep').textContent=events.length?`${i+1} / ${events.length}`:'0 / 0';$('replayPrev').disabled=i<=0;$('replayNext').disabled=i>=events.length-1;renderReplayAnalysis(ev?.analysis||null)}
+  // 把一块区域里的文字金额都换成「万」（回放、复盘这些地方的文字是拼出来的，逐处改容易漏）
+  function wanText(root){if(!root)return;const w=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);let n;while(n=w.nextNode()){const t=n.textContent,g=grp(t);if(g!==t)n.textContent=g}}
+  {const r0=renderReplay;renderReplay=function(...a){const out=r0.apply(this,a);wanText($('replayModal'));return out}}
   function renderReplayAnalysis(a){const box=$('analysisBox');if(!a){box.classList.add('hidden');return}box.classList.remove('hidden');$('analysisVerdict').textContent=a.verdict||'待评估';$('analysisHand').textContent=a.hand||'—';$('analysisEquity').textContent=a.equity===null||a.equity===undefined?'—':`${Math.round(a.equity*100)}%`;$('analysisOdds').textContent=a.toCall>0?`${Math.round((a.odds||0)*100)}%`:'无需跟注';$('analysisAction').textContent=a.recLabel||'—';$('analysisNote').innerHTML=`你当时：<strong>${a.actualLabel||'—'}</strong>。${a.detail||''}`}
   function updateStatsUI(){
     const net=sessionNet(),hands=Math.max(1,session.hands),vpip=session.hands?Math.round(session.vpip/session.hands*100):0,pfr=session.hands?Math.round(session.pfr/session.hands*100):0;
     $('sessionNet').textContent=formatSigned(net);$('sessionNet').className=net>0?'cash-positive':net<0?'cash-negative':'';
-    $('sessionRates').textContent=`${vpip}% / ${pfr}%`;$('careerHands').textContent=`${career.hands} / ${career.potsWon}`;$('careerBiggest').textContent=career.biggestPot;
+    $('sessionRates').textContent=`${vpip}% / ${pfr}%`;$('careerHands').textContent=`${career.hands} / ${career.potsWon}`;$('careerBiggest').textContent=fmtMoney(career.biggestPot);
     $('careerNote').textContent=`长期现金盈亏 ${formatSigned(career.cashNet)} · 可用现金 ${fmtMoney(economy.wallet)} · 净资产 ${fmtMoney(lifeNetWorth())}`;updateEconomyUI();
   }
 
@@ -1584,6 +1626,19 @@
     updateEconomyUI();
   }
 
+  // 一手打完 3.5 秒后自动发下一手（Jack 要的）。教学、练习、输光了、看回放、回到大厅时不自动
+  const AUTO_NEXT_MS=3500;let autoNext={token:-1,at:0,timer:0,tick:0};
+  function autoNextOk(){return game.handOver&&!game.matchOver&&!practice.active&&!tutorial.active&&players[0].stack>0&&!$('replayModal').classList.contains('show')&&$('lobbyScreen').classList.contains('hidden')&&!document.hidden}
+  function autoNextLeft(){return autoNext.token===game.handToken&&autoNext.at?Math.max(0,Math.ceil((autoNext.at-Date.now())/1000)):0}
+  function scheduleAutoNext(){
+    if(!autoNextOk()){if(autoNext.token===game.handToken&&autoNext.at){clearTimeout(autoNext.timer);clearInterval(autoNext.tick);autoNext.at=0;autoNext.token=-1}return}
+    if(autoNext.token===game.handToken)return;
+    clearTimeout(autoNext.timer);clearInterval(autoNext.tick);const token=game.handToken;autoNext={token,at:Date.now()+AUTO_NEXT_MS,timer:0,tick:0};
+    const btn=()=>{const b=$('nextHand');if(b&&autoNext.token===token)b.textContent=`下一手牌 → · ${autoNextLeft()} 秒后自动`};
+    autoNext.tick=setInterval(()=>{if(game.handToken!==token){clearInterval(autoNext.tick);return}btn()},250);
+    autoNext.timer=setTimeout(()=>{clearInterval(autoNext.tick);if(game.handToken!==token)return;autoNext.at=0;if(autoNextOk())newHand();else{autoNext.token=-1;updateUI()}},AUTO_NEXT_MS);
+  }
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&game.handOver)updateUI()});
   function updateUI(){
     $('handCount').textContent=game.handNo;$('aliveCount').textContent=activeSeats().length;$('handTitle').textContent=`第 ${Math.max(1,game.handNo)} 手`;$('street').textContent=STREET_NAMES[game.street]||STREET_NAMES[0];renderSeats();renderBoard();updatePotDisplay();$('table').classList.toggle('dealing',!!game.dealing);
     const hero=players[0],legal=getLegal(0);$('mobileHand').innerHTML=hero.hole.map(c=>cardHTML(c)).join('')+`<span>${STREET_CN[game.street]} · 底池 ${grp(game.handOver&&!game.pot?game.lastPot:game.pot)}</span>`;$('toCall').textContent=grp(legal.toCall);$('heroBet').textContent=grp(hero.roundBet);
@@ -1594,7 +1649,7 @@
     const showRaise=heroTurn&&legal.canRaise;$('raiseBox').className=`raise-box ${showRaise?'show':''}`;
     if(showRaise){const slider=$('raiseSlider');slider.min=legal.minTarget;slider.max=legal.maxTarget;let val=Number(slider.value);if(!Number.isFinite(val)||val<legal.minTarget||val>legal.maxTarget)val=chooseRaiseTarget(0,legal,.5);slider.value=Math.round(val);$('raiseValue').textContent=grp(slider.value);$('raiseLabel').textContent=game.currentBet===0?'下注到':'加注到';const all=Number(slider.value)===legal.maxTarget&&legal.maxTarget===hero.roundBet+hero.stack;$('raiseBtn').textContent=all?`全押到 ${grp(slider.value)}`:`${game.currentBet===0?'下注':'加注到'} ${grp(slider.value)}`}
     $('nextHand').className=`next-hand ${game.handOver?'show':''}`;
-    if(practice.active)$('nextHand').textContent='换个训练场景 →';else if(!tutorial.active&&hero.stack<=0)$('nextHand').textContent='返回大厅 →';else $('nextHand').textContent='下一手牌 →';
+    if(practice.active)$('nextHand').textContent='换个训练场景 →';else if(!tutorial.active&&hero.stack<=0)$('nextHand').textContent='返回大厅 →';else $('nextHand').textContent=autoNextLeft()>0?`下一手牌 → · ${autoNextLeft()} 秒后自动`:'下一手牌 →';scheduleAutoNext();
     $('quickLobby').textContent=practice.active?'退出训练':'返回大厅';
     const alive=activeSeats().length,heroPos=tablePositionName(0);$('positionText').textContent=game.handOver?`${alive} 人仍在桌`:`你：${heroPos||'—'} · 按钮：${players[game.dealerIndex].isHero?'你':players[game.dealerIndex].name}`;
     updateModeUI();updateStatsUI();updateReadUI();updateSoundButton();updateHistoryButton();flushChipFx();flushPayoutFx();updateTutorialUI();if(practice.active)renderPracticePanel();
