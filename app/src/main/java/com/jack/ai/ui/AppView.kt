@@ -293,39 +293,18 @@ fun AppCard(f: GeneratedFile, onFix: ((String) -> Unit)?) {
     if (full) AppViewer(file) { full = false; reload++ }
 }
 
-/** 全屏用小工具。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * 全屏用小工具：开一个独立的页面（和放到桌面打开的是同一个），关掉后回调 [onDismiss]。
+ * 以前用对话框，新版安卓上对话框窗口量不准高度，德州扑克底部的操作栏总被挡住一截。
+ */
 @Composable
 fun AppViewer(file: File, onDismiss: () -> Unit) {
     val ctx = LocalContext.current
-    // 对话框窗口默认按内容定高、自己躲系统栏：新版安卓上网页会比看得见的区域高一截，底部（游戏的操作栏）被挡住。
-    // 改成整屏铺满、系统栏的留白交给 Scaffold 算，和放到桌面打开的那个页面一样
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
-        val dialogView = androidx.compose.ui.platform.LocalView.current
-        androidx.compose.runtime.SideEffect {
-            (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window?.let { w ->
-                w.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT)
-                androidx.core.view.WindowCompat.setDecorFitsSystemWindows(w, false)
-            }
-        }
-        Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { Text(file.name.removeSuffix(".html"), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    navigationIcon = { IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭") } },
-                    actions = {
-                        // 放到桌面：以后点桌面图标直接打开这个小工具
-                        TextButton(onClick = {
-                            if (!MiniAppActivity.pin(ctx, file)) android.widget.Toast.makeText(ctx, "这个桌面不支持放快捷方式", android.widget.Toast.LENGTH_SHORT).show()
-                        }) { Text("放到桌面") }
-                        TextButton(onClick = {
-                            shareFile(ctx, GeneratedFile(file.name, file.absolutePath, "text/html", file.length()))
-                        }) { Text("分享") }
-                    },
-                )
-            },
-        ) { padding ->
-            AppWebView(file, Modifier.padding(padding), inline = false)
-        }
+    val dismiss by androidx.compose.runtime.rememberUpdatedState(onDismiss)
+    val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
+    ) { dismiss() }
+    androidx.compose.runtime.LaunchedEffect(file.absolutePath) {
+        runCatching { launcher.launch(MiniAppActivity.viewIntent(ctx, file)) }.onFailure { dismiss() }
     }
 }

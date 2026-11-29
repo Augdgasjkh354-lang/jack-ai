@@ -81,9 +81,9 @@
     .bet-tag.action-raise{color:#f5d784;border-color:#c9a94a88}.bet-tag.action-call{color:#c5f1d8;border-color:#78c39c88}.bet-tag.action-check{color:#b8cbc4;border-color:#87ac9d4a}.chip-flight.payout-flight i{border-color:#e4f79c;background:#85bd45;box-shadow:inset 0 0 0 2px #355920}.chip-flight.payout-flight span{border-color:#c9f36a88;color:#e6ffb7}
 
     /* Kavi：对手说的话、对手用什么想、问 Kavi */
-    .say{position:absolute;bottom:100%;left:50%;transform:translate(-50%,-4px);width:max-content;max-width:160px;padding:5px 9px;border-radius:12px;background:#fffbe9;color:#1d241f;font-size:11px;font-weight:700;line-height:1.35;box-shadow:0 4px 14px #0008;z-index:8;pointer-events:none;animation:sayIn .18s ease-out}
-    .say:after{content:'';position:absolute;top:100%;left:50%;margin-left:-5px;border:5px solid transparent;border-top-color:#fffbe9}
-    @keyframes sayIn{from{opacity:0;transform:translate(-50%,4px)}}
+    .say-layer{position:absolute;inset:0;z-index:10;pointer-events:none}.say{position:absolute;left:0;top:0;width:max-content;max-width:160px;padding:5px 9px;border-radius:12px;background:#fffbe9;color:#1d241f;font-size:11px;font-weight:700;line-height:1.35;box-shadow:0 4px 14px #0008;z-index:8;pointer-events:none}.say.pop{animation:sayIn .18s ease-out}.say.below:after{top:auto;bottom:100%;border-top-color:transparent;border-bottom-color:#fffbe9}
+    .say:after{content:'';position:absolute;top:100%;left:var(--tail,50%);margin-left:-5px;border:5px solid transparent;border-top-color:#fffbe9}
+    @keyframes sayIn{from{opacity:0}}
     .model-tag{margin-left:4px;padding:1px 5px;border-radius:6px;background:#2b2350;color:#cfc4ff;font-size:9px;font-weight:800}
     .brain-panel{display:grid;gap:8px;padding:12px 12px 14px}.brain-row{display:flex;align-items:center;gap:8px}.brain-row b{min-width:76px;font-size:13px}.brain-row small{color:var(--muted);font-size:11px;display:block;font-weight:600}
     .brain-row select{flex:1;min-width:0;padding:8px;border-radius:10px;border:1px solid #355248;background:#081914;color:inherit;font-size:13px}
@@ -238,6 +238,7 @@
         <div id="seats"></div>
         <div class="fx-layer" id="fxLayer" aria-hidden="true"></div>
         <div class="result-fx" id="resultFx" aria-hidden="true"></div>
+        <div class="say-layer" id="sayLayer" aria-hidden="true"></div>
       </div>
     </section>
 
@@ -1500,11 +1501,36 @@
   function seatTag(p){if(p.stack===0&&p.hole.length===0)return '<div class="bet-tag fold">出局</div>';if(p.folded)return '<div class="bet-tag fold">弃牌</div>';if(p.allIn)return `<div class="bet-tag allin">ALL IN · ${grp(p.roundBet)}</div>`;if(p.lastActionLabel)return `<div class="bet-tag action-${p.lastActionType||'call'}">${grp(p.lastActionLabel)}</div>`;if(p.roundBet>0)return `<div class="bet-tag">本轮 ${grp(p.roundBet)}</div>`;return '<div class="bet-tag empty">-</div>'}
 
   function renderSeats(){
-    $('seats').innerHTML=players.map(p=>{
+    const html=players.map(p=>{
       const cls=['seat',`pos${p.seat}`,p.isHero?'hero':'',game.actorIndex===p.seat&&!game.handOver?'current':'',p.folded?'folded':'',(p.stack===0&&p.hole.length===0)?'busted':'',game.fxWinners?.has(p.seat)?'winner':'',(game.showdown&&!p.folded)?'showdown':''].filter(Boolean).join(' '),showdownOrder=(p.seat+players.length-game.dealerIndex)%players.length;
-      return `<div class="${cls}" data-seat="${p.seat}">${p.seat===0?`<div class="cards">${seatCardsHTML(p,showdownOrder)}</div>`:''}<div class="seat-line"><div class="avatar">${p.isHero?'你':p.short}</div><div><div class="name">${tutorial.active&&p.isHero?'你':p.name}<span class="position-tag">${tablePositionName(p.seat)}</span>${p.ai?`<span class="style-tag" title="${p.ai.name}">${p.ai.label}</span>`:''}${seatModel(p.seat)?'<span class="model-tag">模型</span>':''}</div><div class="stack">${grp(p.stack)}<span class="stack-unit"> 筹码</span></div></div><div class="dealer ${game.dealerIndex===p.seat?'show':''}">D</div><div class="blind ${p.blind?'show':''}">${p.blind}</div></div>${p.seat!==0?`<div class="cards">${seatCardsHTML(p,showdownOrder)}</div>`:''}${seatTag(p)}${p.say&&Date.now()-(p.sayAt||0)<5000?`<div class="say">${escHtml(p.say)}</div>`:''}</div>`
-    }).join('')
+      return `<div class="${cls}" data-seat="${p.seat}">${p.seat===0?`<div class="cards">${seatCardsHTML(p,showdownOrder)}</div>`:''}<div class="seat-line"><div class="avatar">${p.isHero?'你':p.short}</div><div><div class="name">${tutorial.active&&p.isHero?'你':p.name}<span class="position-tag">${tablePositionName(p.seat)}</span>${p.ai?`<span class="style-tag" title="${p.ai.name}">${p.ai.label}</span>`:''}${seatModel(p.seat)?'<span class="model-tag">模型</span>':''}</div><div class="stack">${grp(p.stack)}<span class="stack-unit"> 筹码</span></div></div><div class="dealer ${game.dealerIndex===p.seat?'show':''}">D</div><div class="blind ${p.blind?'show':''}">${p.blind}</div></div>${p.seat!==0?`<div class="cards">${seatCardsHTML(p,showdownOrder)}</div>`:''}${seatTag(p)}</div>`
+    });
+    // 只换内容变了的座位：整片重画会让轮到谁的光圈、摊牌翻牌这些动画从头再放一遍，看着一闪一闪
+    const box=$('seats');
+    if(box.children.length!==html.length){box.innerHTML=html.join('');seatHTMLCache=html.slice()}
+    else html.forEach((h,i)=>{if(seatHTMLCache[i]!==h){box.children[i].outerHTML=h;seatHTMLCache[i]=h}});
+    renderSays()
   }
+  let seatHTMLCache=[];const sayEls={};
+  // 对手说的话：单独一层盖在牌桌最上面，不会被别的座位、筹码动画挡住；同一句话不重放弹出动画
+  function renderSays(){
+    const layer=$('sayLayer'),table=$('table');if(!layer||!table)return;
+    const tr=layer.getBoundingClientRect();
+    players.forEach(p=>{
+      let el=sayEls[p.seat];const on=p.say&&Date.now()-(p.sayAt||0)<5000;
+      if(!on){if(el){el.remove();delete sayEls[p.seat]}return}
+      if(!el){el=document.createElement('div');el.className='say';layer.appendChild(el);sayEls[p.seat]=el}
+      if(el.dataset.at!==String(p.sayAt)){layer.appendChild(el);el.textContent=p.say;el.dataset.at=String(p.sayAt);el.classList.remove('pop');void el.offsetWidth;el.classList.add('pop')}
+      const seat=table.querySelector(`.seat[data-seat="${p.seat}"] .seat-line`);if(!seat)return;
+      const r=seat.getBoundingClientRect(),w=el.offsetWidth,h=el.offsetHeight,cx=r.left+r.width/2-tr.left;
+      const x=Math.max(4,Math.min(tr.width-w-4,cx-w/2)),above=r.top-tr.top-h-8;
+      const below=above<6;el.classList.toggle('below',below);
+      el.style.transform=`translate(${Math.round(x)}px,${Math.round(below?r.bottom-tr.top+8:above)}px)`;
+      // 小尾巴对准说话的人
+      el.style.setProperty('--tail',`${Math.round(cx-x)}px`)
+    })
+  }
+  window.addEventListener('resize',()=>renderSays())
 
   function replayCardHTML(c,hidden=false){if(hidden)return backHTML();return c?cardHTML(c):'<div class="card placeholder"></div>'}
   function currentReplayHand(){return handHistory[replayHandIndex]||null}
