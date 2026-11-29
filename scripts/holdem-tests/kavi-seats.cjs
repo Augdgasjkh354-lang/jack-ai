@@ -45,11 +45,13 @@ await check('rule seats and training never ask a model',async()=>{
   setupTurn();run("brains.seats={};brains.banter=false;");const n=asked.length;await turn();assert.equal(asked.length,n);
   setupTurn();run("brains.seats={1:'m1'};tutorial.active=true;");await turn();assert.equal(asked.length,n);run('tutorial.active=false');
 });
-await check('preflop is played by the rule AI, the model only from the flop',async()=>{
-  setupTurn();run("brains.seats={1:'m1'};brains.banter=false;game.street=0;game.board=[];addLog('Mika','加注到 30000');");const n=asked.length;
+await check('preflop goes to the model by default, to the rule AI when switched off',async()=>{
+  setupTurn();run("brains.seats={1:'m1'};brains.banter=false;brains.preflop=false;game.street=0;game.board=[];addLog('Mika','加注到 30000');");const n=asked.length;
   await turn();assert.equal(asked.length,n);assert.equal(run('moves.length'),1);
   setupTurn();run("brains.seats={1:'m1'};");nextAnswer=()=>Promise.resolve('{"a":"check"}');await turn();
   assert.equal(asked.length,n+1);assert.match(asked[asked.length-1][0],/Mika：加注到 30000/);
+  setupTurn();run("brains.seats={1:'m1'};delete brains.preflop;game.street=0;game.board=[];");nextAnswer=()=>Promise.resolve('{"a":"call"}');await turn();
+  assert.equal(asked.length,n+2);assert.equal(run('moves.length'),1);
 });
 await check('opponents talk in their own persona and hear the table chat',async()=>{
   run("brains.banter=true;brains.persona={5:'说话像海盗'};tableChat=[];lastTalkAt=0;banterBusy=false;game.pot=50000;");
