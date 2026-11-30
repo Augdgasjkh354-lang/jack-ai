@@ -371,6 +371,15 @@ fun SettingsScreen(
                     hint = "分头做事时每个分身用它，出错也不换别的模型。自动：有 GPT-6 Luna 就用它，没有先用免费模型池，再用后台模型",
                     auto = "自动", current = settings.subagentModel, choices = settings.modelChoices(),
                 ) { k -> vm.updateSettings { it.copy(subagentModel = k) } }
+                // ChatGPT 账号：Chat 像 ChatGPT 一样聊（Settings.lightChat）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("像 ChatGPT 一样聊天")
+                        Text("用 ChatGPT 账号时，Chat 里只带聊天要用的：联网、记忆、你的设定，不带一大堆做事规矩和工具，聊起来更自然。要干活时它会自己打开技能，或者切到 Work",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    Switch(checked = settings.gptLightChat, onCheckedChange = { on -> vm.updateSettings { it.copy(gptLightChat = on) } })
+                }
                 // 思考摘要：思考时一行行小标题；回答出来后展开还是折叠
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {

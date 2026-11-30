@@ -69,7 +69,7 @@ class PersonaTest {
         listOf(false, true).forEach { work ->
             val t = Persona.devBlock(s, work)
             assertTrue(t.contains("You are Kavi") && t.contains("an AI"))
-            assertFalse(t, t.contains("capable friend") || t.contains("Default way of talking") || t.contains("still yourself") || t.contains("Your \"who you are\" section."))
+            assertFalse(t, t.contains("capable friend") || t.contains("Default way of talking") || t.contains("still yourself") || t.contains("Your \"who you are\" section.") || t.contains("low-key"))
             assertTrue(t.contains("Reply in the language Jack writes in") && t.contains("Confidentiality"))
         }
         // 别的模型照旧

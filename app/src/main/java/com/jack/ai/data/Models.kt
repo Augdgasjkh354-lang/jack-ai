@@ -226,13 +226,25 @@ val GPT_STARTER = setOf(SkillIds.WEB, SkillIds.CHATS, SkillIds.RESEARCH, SkillId
 fun Settings.slimTools(): Boolean = endpoint()?.chatgpt == true
 
 /**
+ * 「像 ChatGPT 一样聊天」：ChatGPT 账号、开了开关、普通 Chat（不是 Work，不在代码、写作项目里）。
+ * 平常一句「你好」也带着 28 个工具、上万 token 的做事规矩，GPT 读完就当自己是干活的 agent，聊不起来。
+ * 这时只留身份、个人设定、记忆、联网和存记忆；要干活时它自己 use_skill 打开，或者切到 Work。
+ */
+fun Settings.lightChat(conv: Conversation?, project: Project?): Boolean =
+    gptLightChat && conv != null && !conv.work && endpoint()?.chatgpt == true && ProjectKind.of(project?.kind).starter == null
+
+/** 轻量聊天开局只带联网。 */
+val LIGHT_STARTER = setOf(SkillIds.WEB)
+
+/**
  * 这个项目里开局不带、要先 use_skill 打开工具的技能（项目类型限定的，加上全局按需的）。
  * 用 GPT 时，普通对话和通用创作项目也只带 [GPT_STARTER]（代码、写作项目本来就有自己的精简开局）。
  */
-fun lazySkills(project: Project?, settings: Settings? = null): Set<String> {
+fun lazySkills(project: Project?, settings: Settings? = null, conv: Conversation? = null): Set<String> {
     val kind = ProjectKind.of(project?.kind)
     val slim = settings?.slimTools() == true && kind.starter == null
-    return SkillIds.ON_DEMAND + kind.locked() + if (slim) BUILTIN_SKILLS.map { it.id }.toSet() - GPT_STARTER else emptySet()
+    val starter = if (settings?.lightChat(conv, project) == true) LIGHT_STARTER else GPT_STARTER
+    return SkillIds.ON_DEMAND + kind.locked() + if (slim) BUILTIN_SKILLS.map { it.id }.toSet() - starter else emptySet()
 }
 
 /** 这个项目里能不能操作手机（代码、写作项目不带手机工具）。 */
@@ -381,6 +393,8 @@ data class Settings(
     val quotaWeek: Long = 20_000_000,
     /** 思考时把一段段思考压成小标题显示出来（另请后台模型，每段花一点点钱）。 */
     val thinkSummary: Boolean = true,
+    /** 用 ChatGPT 账号时，Chat 像 ChatGPT 一样聊天：提示词和工具精简成聊天用的，见 [lightChat]。 */
+    val gptLightChat: Boolean = false,
     /** 回答出来后思考摘要折叠起来；默认展开着。 */
     val summaryCollapsed: Boolean = false,
     /** 新对话空白页上显示「做生意」入口（发朋友圈、写小红书、回客户……）。 */

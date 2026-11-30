@@ -4,6 +4,7 @@ import com.jack.ai.data.inSpace
 import com.jack.ai.data.spaceOf
 import com.jack.ai.data.spaceName
 import com.jack.ai.data.slimTools
+import com.jack.ai.data.lightChat
 import com.jack.ai.data.allowsPhone
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.Attachments
@@ -183,7 +184,9 @@ object PromptBuilder {
     fun toolSet(settings: Settings, skills: List<Skill>, conv: Conversation, project: Project?, unlocked: Set<String> = conv.skillTools): JsonArray? {
         val all = skills.map { it.id }.toSet()
         // 代码、写作项目开局只带相关的（见 ProjectKind），其余读过做法才带
-        val lazy = com.jack.ai.data.lazySkills(project, settings)
+        val lazy = com.jack.ai.data.lazySkills(project, settings, conv)
+        // 轻量聊天（见 Settings.lightChat）：一直带着的那些做事工具都不带，只留存记忆、翻记录、读对话里的文件、打开技能
+        val light = settings.lightChat(conv, project)
         // 打开的技能要用到的插件一起算打开（见 SkillIds.COMPANIONS）
         val skillIds = SkillIds.withCompanions(all.filter { it !in lazy || it in unlocked }.toSet(), all)
         val web = SkillIds.WEB in skillIds
@@ -193,12 +196,14 @@ object PromptBuilder {
         val drafts = listOf(SkillIds.XHS, SkillIds.DOUYIN, SkillIds.XIANYU, SkillIds.REPURPOSE, SkillIds.XHS_VISUAL).any { it in skillIds }
         return buildJsonArray {
             // 文件、表格、提醒的清单直接写在最后一条用户消息前面（见 Input.contextNote），不用专门调工具去列
-            add(SkillTools.READ_FILE); add(SkillTools.WRITE_FILE); add(SkillTools.EDIT_FILE)
-            add(SkillTools.DELETE_FILE)
+            if (light) add(SkillTools.READ_FILE) else { add(SkillTools.READ_FILE); add(SkillTools.WRITE_FILE); add(SkillTools.EDIT_FILE) }
+            if (!light) add(SkillTools.DELETE_FILE)
             if (skills.isNotEmpty()) add(SkillTools.USE_SKILL)
-            SkillTools.GOAL_TOOLS.forEach { add(it) } // 思路来自 deepseek-ai/deepseek-harness packages/goal/tool-goal/，MIT。
-            add(SkillTools.RUN_CODE) // 思路来自 deepseek-ai/deepseek-harness packages/ptc-runtime/，MIT。
-            add(SkillTools.DELEGATE_TASKS)
+            if (!light) {
+                SkillTools.GOAL_TOOLS.forEach { add(it) } // 思路来自 deepseek-ai/deepseek-harness packages/goal/tool-goal/，MIT。
+                add(SkillTools.RUN_CODE) // 思路来自 deepseek-ai/deepseek-harness packages/ptc-runtime/，MIT。
+                add(SkillTools.DELEGATE_TASKS)
+            }
             if (web) { add(SkillTools.WEB_SEARCH); add(SkillTools.READ_WEBPAGE) }
             val word = SkillIds.WORD in skillIds
             val pdf = SkillIds.PDF in skillIds
@@ -208,13 +213,15 @@ object PromptBuilder {
             if (word || SkillIds.PPT in skillIds || SkillIds.EXCEL in skillIds) { add(SkillTools.REVISE_FILE); add(SkillTools.MY_TEMPLATES) }
             // 一直带着、选项写全：工具说明不随对话变，缓存才能跨对话命中；眼下搜不了的地方由工具自己回话
             add(SkillTools.SEARCH_MY_DATA)
-            add(SkillTools.FACTS)
-            add(SkillTools.SETTINGS)
+            if (!light) {
+                add(SkillTools.FACTS)
+                add(SkillTools.SETTINGS)
+            }
             // 和人聊的对话里才有：极端辱骂时结束对话（收件箱里没人对话）
             if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.END_CONVERSATION)
             // 问题卡片：所有和人聊的对话都带着（后台没人点时工具自己回话让它改用文字）
-            if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.ASK_USER)
-            add(SkillTools.SELF_CHECK)
+            if (!light && conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.ASK_USER)
+            if (!light) add(SkillTools.SELF_CHECK)
             if (settings.phoneFolders.isNotEmpty()) add(SkillTools.PHONE_FILES)
             // 操作其他 App：勾了 App 才有（无障碍没开时工具自己会告诉 Kavi 让用户去开）；代码、写作项目不带
             if (settings.phoneDataOn && project.allowsPhone()) add(SkillTools.PHONE_DATA)
@@ -239,7 +246,7 @@ object PromptBuilder {
             if (SkillIds.NOTION in skillIds) { add(SkillTools.NOTION_SEARCH); add(SkillTools.NOTION_READ); add(SkillTools.NOTION_WRITE) }
             // 本对话记忆随时能存，所以记忆工具一直带着
             add(SkillTools.SAVE_MEMORY)
-            add(SkillTools.SAVE_SKILL)
+            if (!light) add(SkillTools.SAVE_SKILL)
             if (conv.id == com.jack.ai.data.INBOX_ID) add(SkillTools.SAVE_NOTE)
             // —— 常改的工具放在后面 ——
             // DeepSeek 的缓存从开头逐字比，改了哪个工具，从它往后才算新的。新版本改工具时只丢最后一截，前面照样命中：
@@ -258,7 +265,7 @@ object PromptBuilder {
             // 「设计」插件被关掉时，打开了「动画短片」也要有（出片用的是同一套引擎，和开关无关）
             if (SkillIds.DESIGN in skillIds || SkillIds.ANIMATION in skillIds) add(SkillTools.MAKE_ANIMATION)
             // 长任务的工作笔记（思路来自 planning-with-files，MIT）
-            add(SkillTools.WORK_NOTE)
+            if (!light) add(SkillTools.WORK_NOTE)
             // 做工具包：试跑、交给用户装
             if (SkillIds.PACK_DEV in skillIds) { add(SkillTools.PACK_TEST); add(SkillTools.PACK_INSTALL) }
             // 工作流：跟着「定时任务」插件
@@ -357,13 +364,15 @@ object PromptBuilder {
         val globalOn = settings.memoryEnabled && conv.globalAllowed(project)
         fun f(t: String) = com.jack.ai.data.Persona.fill(t, settings)
         // 开发者指令：「你是谁」（Chat、Work、后台、做梦共用）+ 这个模式的做事原则 + 说话方式 + 保密 + 先后
-        parts += "固定说明" to com.jack.ai.data.Persona.devBlock(settings, conv.work)
+        // 轻量聊天（见 Settings.lightChat）：不带大任务的做法、能力清单和进度说明，其余按带着的工具走
+        val light = settings.lightChat(conv, project)
+        parts += "固定说明" to com.jack.ai.data.Persona.devBlock(settings, conv.work, tasks = !light)
         val names = tools?.mapNotNull { (it as? JsonObject)?.get("function")?.jsonObject?.get("name")?.jsonPrimitive?.content }.orEmpty()
         val plugins = skills.filter { it.id in SkillIds.PLUGINS }
-        val lazyIds = com.jack.ai.data.lazySkills(project, settings)
+        val lazyIds = com.jack.ai.data.lazySkills(project, settings, conv)
         val playbooks = skills.filter { it.id !in SkillIds.PLUGINS }
-        parts += "固定说明" to f(Capabilities.text(settings, skills, names))
-        if (names.isNotEmpty()) {
+        if (!light) parts += "固定说明" to f(Capabilities.text(settings, skills, names))
+        if (names.isNotEmpty() && !light) {
             // 像 GPT 的工具前说明：调工具那几轮说的短话会显示成回答上面的进度，不算进回答
             parts += "固定说明" to f("【Progress notes】When a request takes several tool steps, open with one short line on what {user} wants and how you'll go about it. " +
                 "Before a tool call {user} would want to follow (searching, reading pages or files, running code, browsing, creating or changing files), write one short sentence on what you're doing and why, " +
@@ -426,14 +435,20 @@ object PromptBuilder {
         }.trim()
         if (profile.isNotEmpty()) parts += "个人设定" to f("【{User}'s personal settings】\n") + profile
         // 插件、技能清单放在固定说明的最后（个人设定后面，它几乎不变）：加技能、改描述是常事，改了只丢这之后的缓存
-        if ("use_skill" in names && plugins.isNotEmpty()) {
+        if (light && "use_skill" in names) {
+            // 轻量聊天：清单只列名字（带说明要上万字），够它知道要干活时去打开哪个
+            parts += "固定说明" to f("【When it's more than a chat】For real work (documents, slides, spreadsheets, design, video, email, calendar, reminders, coding, browsing and so on), " +
+                "open the fitting one with use_skill first; its tools and method come with it, usable from the next step. Don't say you can't do something just because you don't see a tool yet.\n" +
+                (if (plugins.isNotEmpty()) "Plugins: " + plugins.joinToString("、") { it.name } + "\n" else "") +
+                (if (playbooks.isNotEmpty()) "Skills: " + playbooks.joinToString("、") { it.name } else ""))
+        } else if ("use_skill" in names && plugins.isNotEmpty()) {
             // 插件：带工具的能力。一直带着的直接调，用法第一次调时附上；工具要先打开的标出来
             parts += "固定说明" to "【Plugins】\nYour tools, grouped by plugin. Just call their tools; the plugin's usage notes come back with its first tool call in a conversation, follow them. " +
                 (if (plugins.any { it.id in lazyIds }) "Plugins marked (open first) have their tools added only after use_skill with the plugin name (usable from the next step); don't say you can't do something just because you don't see the tool yet. " else "") +
                 "You can also read any plugin's notes with use_skill.\n" +
                 plugins.joinToString("\n") { "- ${it.name}" + (if (it.id in lazyIds) " (open first)" else "") + ": ${it.description}" }
         }
-        if ("use_skill" in names && playbooks.isNotEmpty()) {
+        if (!light && "use_skill" in names && playbooks.isNotEmpty()) {
             parts += "固定说明" to "【Skills】\nSkills are worked-out methods for a kind of job (not tools). You have these:\n" + playbooks.joinToString("\n") { "- ${it.name}: ${it.description}" } +
                 f("\n\nWhen a request from {user} is this kind of job, first read the skill's instructions with use_skill, then follow them (no need to re-read one already read in this conversation). A message may carry a 【Matching skills】 hint picked by meaning; use it if it fits.") +
                 onDemandNote(playbooks, lazyIds) +

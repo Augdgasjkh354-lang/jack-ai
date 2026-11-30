@@ -564,6 +564,7 @@ class Store(context: Context) {
             quotaFiveHours = prefs.getLong("quotaFiveHours", 2_000_000),
             quotaWeek = prefs.getLong("quotaWeek", 20_000_000),
             thinkSummary = prefs.getBoolean("thinkSummary", true),
+            gptLightChat = prefs.getBoolean("gptLightChat", false),
             summaryCollapsed = prefs.getBoolean("summaryCollapsed", false),
             // 压缩门槛：200k 到 1M（换了个键，以前误拖到 50k 存下的旧值不再读）
             compressTokens = prefs.getInt("compressTokens2", COMPRESS_MIN).coerceIn(COMPRESS_MIN, COMPRESS_MAX),
@@ -689,6 +690,7 @@ class Store(context: Context) {
             .putLong("quotaFiveHours", s.quotaFiveHours)
             .putLong("quotaWeek", s.quotaWeek)
             .putBoolean("thinkSummary", s.thinkSummary)
+            .putBoolean("gptLightChat", s.gptLightChat)
             .putBoolean("summaryCollapsed", s.summaryCollapsed)
             .putInt("compressTokens2", s.compressTokens.coerceIn(COMPRESS_MIN, COMPRESS_MAX))
             .putBoolean("memoryEnabled", s.memoryEnabled)

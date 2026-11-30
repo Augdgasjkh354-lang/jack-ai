@@ -9,6 +9,7 @@ import com.jack.ai.data.ThinkLevel
 import com.jack.ai.data.customModelKey
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.compressLimit
+import com.jack.ai.data.lightChat
 import com.jack.ai.data.integrations.ChatGptAuth
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -179,6 +180,28 @@ class ResponsesApiTest {
         val gpt = prompt(settings.copy(model = customModelKey("g", "gpt-6.1-sol")))
         assertFalse("Style notes for this model" in gpt || "Default way of talking" in gpt)
         assertTrue("Default way of talking" in prompt(settings.copy(model = com.jack.ai.data.MODEL_FLASH)))
+    }
+
+    @Test fun lightChatOnlyWhenSwitchedOnInChat() {
+        val gpt = settings.copy(model = customModelKey("g", "gpt-6.1-sol"))
+        val conv = com.jack.ai.data.Conversation()
+        val skills = com.jack.ai.data.BUILTIN_SKILLS
+        fun names(s: Settings, c: com.jack.ai.data.Conversation) = com.jack.ai.chat.PromptBuilder.toolSet(s, skills, c, null)!!
+            .map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }
+        val light = gpt.copy(gptLightChat = true)
+        assertTrue(light.lightChat(conv, null))
+        assertFalse(gpt.lightChat(conv, null))
+        assertFalse(light.lightChat(conv.copy(work = true), null))
+        assertFalse(light.copy(model = com.jack.ai.data.MODEL_FLASH).lightChat(conv, null))
+        val few = names(light, conv)
+        assertTrue("web_search" in few && "save_memory" in few && "use_skill" in few)
+        assertFalse("run_code" in few || "ask_user" in few || "create_goal" in few || "schedule" in few)
+        assertTrue("run_code" in names(gpt, conv))
+        // 打开技能后工具照常带上
+        assertTrue("schedule" in names(light, conv.copy(skillTools = setOf(com.jack.ai.data.SkillIds.ROUTINE))))
+        val p = com.jack.ai.chat.PromptBuilder.systemPrompt(light, conv, null, com.jack.ai.chat.PromptBuilder.toolSet(light, skills, conv, null), emptyList(), skills)
+        assertFalse("Progress notes" in p || "Tasks: most messages" in p || "【Skills】" in p)
+        assertTrue("When it's more than a chat" in p)
     }
 
     @Test fun gptCompressesBeforeTheLongContextPriceLine() {
