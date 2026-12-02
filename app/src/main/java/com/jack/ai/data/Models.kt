@@ -206,9 +206,9 @@ data class Project(
  * 工具少，模型不容易选错，上下文也省。通用创作全部带着，和以前一样。
  */
 enum class ProjectKind(val id: String, val label: String, val desc: String, val icon: String, val starter: Set<String>?) {
-    CODE("code", "代码项目", "写代码、改 bug、做小工具。开局只带联网、写代码、Python、计算、GitHub 这几样，要别的再打开。", "💻",
+    CODE("code", "代码项目", "写代码、改 bug、做小工具。Work 里开局只带联网、写代码、Python、计算、GitHub 这几样，要别的再打开。", "💻",
         setOf(SkillIds.WEB, SkillIds.CODE, SkillIds.PYTHON, SkillIds.CALC, SkillIds.GITHUB, SkillIds.APP, SkillIds.CHATS)),
-    WRITING("writing", "写作项目", "小说、文章、文案。开局只带联网、Word、PDF、小说创作、去 AI 味、深度研究这几样，要别的再打开。", "✍️",
+    WRITING("writing", "写作项目", "小说、文章、文案。Work 里开局只带联网、Word、PDF、小说创作、去 AI 味、深度研究这几样，要别的再打开。", "✍️",
         setOf(SkillIds.WEB, SkillIds.WORD, SkillIds.PDF, SkillIds.NOVEL, SkillIds.TONE, SkillIds.REPURPOSE, SkillIds.RESEARCH, SkillIds.CHATS, SkillIds.LIBRARY)),
     GENERAL("general", "通用创作", "什么都能做：设计、视频、文档、操作手机……所有工具都带着。", "🎨", null);
 
@@ -235,11 +235,12 @@ fun Conversation.isChat(): Boolean = !work && id != INBOX_ID && !id.startsWith("
 
 /**
  * Chat 用轻量的提示词和工具：只留身份、个人设定、记忆、联网、文件读写、问题卡片和存记忆，技能清单只列名字；
- * 要干活时它自己 use_skill 打开，大活用 start_work 交给 Work。代码、写作项目有自己的开局，不受影响。
+ * 要干活时它自己 use_skill 打开，大活用 start_work 交给 Work。项目里的 Chat 也一样（Jack 定的：Chat 就是 Chat），
+ * 代码、写作项目的精简开局只给 Work。
  */
 @Suppress("UnusedReceiverParameter")
 fun Settings.lightChat(conv: Conversation?, project: Project?): Boolean =
-    conv != null && conv.isChat() && ProjectKind.of(project?.kind).starter == null
+    conv != null && conv.isChat()
 
 /** 能不能替用户操作其他 App：Chat 里不能（Jack 定的），Work、后台任务、远程（另有开关）里能；代码、写作项目都不能。 */
 fun Conversation.allowsPhoneControl(project: Project?): Boolean = !isChat() && project.allowsPhone()
@@ -249,13 +250,13 @@ val LIGHT_STARTER = setOf(SkillIds.WEB)
 
 /**
  * 这个项目里开局不带、要先 use_skill 打开工具的技能（项目类型限定的，加上全局按需的）。
- * Chat 只带 [LIGHT_STARTER]；用 GPT 时，Work 和通用创作项目也只带 [GPT_STARTER]（代码、写作项目本来就有自己的精简开局）。
+ * Chat（项目里的也是）只带 [LIGHT_STARTER]；用 GPT 时，Work 在通用创作项目和项目外也只带 [GPT_STARTER]（代码、写作项目的 Work 有自己的精简开局）。
  */
 fun lazySkills(project: Project?, settings: Settings? = null, conv: Conversation? = null): Set<String> {
     val kind = ProjectKind.of(project?.kind)
     // Chat（不管哪个模型）开局只带联网，别的技能 use_skill 打开才带工具
     val light = settings?.lightChat(conv, project) == true
-    val slim = (light || settings?.slimTools() == true) && kind.starter == null
+    val slim = light || (settings?.slimTools() == true && kind.starter == null)
     val starter = if (light) LIGHT_STARTER else GPT_STARTER
     return SkillIds.ON_DEMAND + kind.locked() + if (slim) BUILTIN_SKILLS.map { it.id }.toSet() - starter else emptySet()
 }

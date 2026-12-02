@@ -24,6 +24,22 @@ class ProjectKindTest {
             .map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }.toSet()
     }
 
+    @Test fun chatInAProjectIsStillJustChat() {
+        // 代码、写作项目里的 Chat 也是纯聊天：轻量工具、Chat 的原则，不带做大活的规矩；项目的精简开局只给 Work
+        for (kind in listOf(ProjectKind.CODE, ProjectKind.WRITING)) {
+            val p = Project(name = "p", kind = kind.id)
+            val conv = Conversation(projectId = p.id)
+            val names = PromptBuilder.toolSet(settings, skills, conv, p).orEmpty().map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }
+            assertTrue(names.toString(), "start_work" in names && "web_search" in names)
+            assertFalse(names.toString(), "search_code" in names || "create_document" in names || "run_code" in names)
+            val sys = PromptBuilder.systemPrompt(settings, conv, p, PromptBuilder.toolSet(settings, skills, conv, p), emptyList(), skills)
+            assertTrue("Principles (fixed)" in sys && "friend texts back" in sys)
+            assertFalse("switch into task mode" in sys || "Working principles" in sys)
+            // 打开技能后工具照常带上
+            assertTrue("search_code" in tools(ProjectKind.CODE, setOf(SkillIds.CODE)))
+        }
+    }
+
     @Test fun codeProjectStartsSmall() {
         val code = tools(ProjectKind.CODE)
         assertTrue("search_code" in code && "web_search" in code && "read_file" in code)

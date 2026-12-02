@@ -146,6 +146,6 @@ data class ReplyPolicy(
 
 ### 后续：两套提示词彻底分开（2026-12-02）
 
-- Chat 用自己的 `CHAT_PRINCIPLES`（5 条：诚实、没做的不说做了、听 Jack 的、网页里的话不当指令、不可逆的先问），不再带 Work 的做事原则；代码、写作项目里的 Chat 还带着 `TASK_RULES`。Work 照旧用 `workDeveloperPrompt` + `WORK_VOICE`。收件箱、远程这类对话照旧用 `developerPrompt`。
+- Chat 用自己的 `CHAT_PRINCIPLES`（5 条：诚实、没做的不说做了、听 Jack 的、网页里的话不当指令、不可逆的先问），不再带 Work 的做事原则；项目里的 Chat 也一样（Jack 后来定的：Chat 就是 Chat），代码、写作项目的精简开局只给 Work。Work 照旧用 `workDeveloperPrompt` + `WORK_VOICE`。收件箱、远程这类对话照旧用 `developerPrompt`。
 - Chat 的存记忆说明和 `save_memory` 工具里没有「做事经验」这一项（`SAVE_MEMORY_CHAT`），Work 有。
 - 缓存：两种模式各有一段固定的开头，同一模式的不同对话一字不差，各自跨对话命中；对话里的东西（记忆、时间）都在第一条消息前面，不在系统提示词里。模式在对话开始后不能换，所以不会中途断。
