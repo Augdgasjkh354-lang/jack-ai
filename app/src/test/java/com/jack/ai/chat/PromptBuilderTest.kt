@@ -86,7 +86,7 @@ class PromptBuilderTest {
     @Test
     fun newMemoriesDontChangeTheSystemPrompt() {
         // 存了新的长期记忆、工作记忆以后开的新对话：系统提示词（和后面的工具说明）一字不差，记忆在第一条消息前面的背景里
-        val c = Conversation(messages = listOf(user("你好")))
+        val c = Conversation(work = true, messages = listOf(user("你好")))
         val before = PromptBuilder.history(input(c), tools(c))
         val after = PromptBuilder.history(input(c).copy(memories = memories + MemoryItem(text = "养了一只叫 QZX 的猫"), workMemory = "- 做 PPT 先问页数 WKM"), tools(c))
         assertEquals(before[0], after[0])
@@ -108,7 +108,7 @@ class PromptBuilderTest {
 
     @Test
     fun stableSectionsComeBeforeChangingOnes() {
-        val conv = Conversation(summary = "之前聊了旅行计划", summaryUntilId = "x")
+        val conv = Conversation(work = true, summary = "之前聊了旅行计划", summaryUntilId = "x")
         val project = Project(name = "小说", instructions = "主角叫阿明")
         val sys = PromptBuilder.systemPrompt(settings, conv, project, tools(conv, project), memories, settings.activeSkills())
         val order = listOf("【Developer instructions", "personal settings】", "【Skills】", "【Long-term memories about", "【Current project: 小说】", "【Summary of the earlier conversation】")
@@ -119,7 +119,7 @@ class PromptBuilderTest {
 
     @Test
     fun pluginsAndSkillsAreListedSeparately() {
-        val conv = Conversation()
+        val conv = Conversation(work = true)
         val sys = PromptBuilder.systemPrompt(settings, conv, null, tools(conv), memories, settings.activeSkills())
         val plugins = sys.substring(sys.indexOf("【Plugins】"), sys.indexOf("【Skills】"))
         val skills = sys.substring(sys.indexOf("【Skills】")).substringBefore("【What you can do】")
@@ -259,7 +259,7 @@ class PromptBuilderTest {
     @Test
     fun toolsFollowSettingsAndState() {
         // 日历是按需出现的技能：这个对话打开过它才带它的工具
-        val conv = Conversation(skillTools = SkillIds.ON_DEMAND)
+        val conv = Conversation(work = true, skillTools = SkillIds.ON_DEMAND)
         val names = toolNames(conv)
         assertTrue("save_memory" in names)
         assertTrue("web_search" in names) // 没有 Tavily Key，但有 DeepSeek Key 也能联网
@@ -298,24 +298,29 @@ class PromptBuilderTest {
     }
 
     @Test
-    fun chatAndWorkAreOne() {
-        // Chat 和 Work 合并了：每个对话都带全局记忆、近况和做事经验，都有清单和分身工具
+    fun chatAndWorkGetDifferentSetups() {
+        // 两边都带全局记忆；做事经验、分身工具只给 Work，Chat 不带「转成做事模式」的规矩
         val chat = Conversation()
         val c = PromptBuilder.systemPrompt(settings, chat, null, tools(chat), memories, settings.activeSkills(),
             workMemory = "- 报告用 Word 交")
         assertTrue(c.contains("喜欢简短的回答"))
         assertFalse(c.contains("【How you've been lately】"))
-        assertTrue(c.contains("【Lessons from past tasks】"))
-        assertTrue(c.contains("报告用 Word 交"))
-        assertTrue(c.contains("- work (lessons from past tasks"))
+        assertFalse(c.contains("【Lessons from past tasks】") || c.contains("报告用 Word 交"))
+        assertFalse("delegate_tasks" in toolNames(chat))
+        assertFalse(c.contains("switch into task mode"))
+        val work = Conversation(work = true)
+        val w = PromptBuilder.systemPrompt(settings, work, null, tools(work), memories, settings.activeSkills(),
+            workMemory = "- 报告用 Word 交")
+        assertTrue(w.contains("喜欢简短的回答"))
+        assertTrue(w.contains("【Lessons from past tasks】") && w.contains("报告用 Word 交"))
+        assertTrue(w.contains("- work (lessons from past tasks"))
+        assertTrue("delegate_tasks" in toolNames(work))
         // 任务清单（update_plan）停用了：不给工具，也不教列清单
-        assertFalse("update_plan" in toolNames(chat))
-        assertFalse(c.contains("update_plan"))
-        assertTrue("delegate_tasks" in toolNames(chat))
-        assertTrue(c.contains("switch into task mode"))
+        assertFalse("update_plan" in toolNames(chat) || "update_plan" in toolNames(work))
+        assertFalse(c.contains("update_plan") || w.contains("update_plan"))
         // 隐私项目里不用做事经验
         val sealed = Project(name = "日记本", isolated = true)
-        val w2 = Conversation(projectId = sealed.id)
+        val w2 = Conversation(work = true, projectId = sealed.id)
         assertFalse(PromptBuilder.systemPrompt(settings, w2, sealed, tools(w2, sealed), memories, settings.activeSkills(), workMemory = "- 报告用 Word 交").contains("报告用 Word 交"))
     }
 
@@ -383,7 +388,7 @@ class PromptBuilderTest {
 
     @Test
     fun mailToolsOnlyWhenAccountIsReady() {
-        val conv = Conversation(skillTools = SkillIds.ON_DEMAND)
+        val conv = Conversation(work = true, skillTools = SkillIds.ON_DEMAND)
         assertFalse("send_email" in toolNames(conv))
         val half = settings.copy(mails = listOfNotNull(com.jack.ai.data.mailPresetFor("jack@163.com")))
         assertFalse("send_email" in toolNames(conv, s = half))
@@ -407,22 +412,23 @@ class PromptBuilderTest {
 
     @Test
     fun documentFormatFollowsSkills() {
-        fun formats(s: Settings) = tool(Conversation(skillTools = SkillIds.ON_DEMAND), "create_document", s)!!["parameters"]!!.jsonObject["properties"]!!
+        fun formats(s: Settings) = tool(Conversation(work = true, skillTools = SkillIds.ON_DEMAND), "create_document", s)!!["parameters"]!!.jsonObject["properties"]!!
             .jsonObject["format"]!!.jsonObject["enum"]!!.jsonArray.map { it.jsonPrimitive.content }
         assertEquals(listOf("word", "pdf"), formats(settings))
         assertEquals(listOf("pdf"), formats(settings.copy(disabledSkills = setOf(SkillIds.WORD))))
-        assertNull(tool(Conversation(skillTools = SkillIds.ON_DEMAND), "create_document", settings.copy(disabledSkills = setOf(SkillIds.WORD, SkillIds.PDF))))
+        assertNull(tool(Conversation(work = true, skillTools = SkillIds.ON_DEMAND), "create_document", settings.copy(disabledSkills = setOf(SkillIds.WORD, SkillIds.PDF))))
     }
 
     @Test
     fun toolListNeverChangesWithinOrAcrossConversations() {
-        // 工具说明一变，DeepSeek 的缓存就从开头附近断掉；所以开着的技能的工具一开始就全带着，用过什么都不变
-        val fresh = tools(Conversation())
+        // 工具说明一变，DeepSeek 的缓存就从开头附近断掉；所以 Work 里开着的技能的工具一开始就全带着，用过什么都不变
+        // （Chat 开局只带联网，打开的技能记进对话，之后每轮都带着，也不再变）
+        val fresh = tools(Conversation(work = true))
         listOf("read_file", "web_search", "save_memory", "github", "browser", "create_ppt", "design", "create_chart").forEach { n ->
             assertTrue(n, fresh!!.any { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content == n })
         }
-        assertEquals(fresh, tools(Conversation(skillTools = setOf(SkillIds.GITHUB, SkillIds.DESIGN, SkillIds.PHONE_FULL))))
-        val sys = PromptBuilder.systemPrompt(settings, Conversation(), null, fresh, memories, settings.activeSkills())
+        assertEquals(fresh, tools(Conversation(work = true, skillTools = setOf(SkillIds.GITHUB, SkillIds.DESIGN, SkillIds.PHONE_FULL))))
+        val sys = PromptBuilder.systemPrompt(settings, Conversation(work = true), null, fresh, memories, settings.activeSkills())
         assertFalse(sys.contains("(open first)"))
     }
 
@@ -498,7 +504,7 @@ class PromptBuilderTest {
             attachments = listOf(com.jack.ai.data.Attachment(kind = "file", name = "VID_01.mp4", path = "/ws/VID_01.mp4")))
         val out = PromptBuilder.userMessage(m, imagesOk = true, imageUrl = { null }).toString()
         assertTrue(out, out.contains("【Video: VID_01.mp4】") && out.contains("watch_video"))
-        assertTrue("watch_video" in tool(Conversation(), "convert_file", settings)!!.toString())
+        assertTrue("watch_video" in tool(Conversation(work = true), "convert_file", settings)!!.toString())
     }
 
     @Test
@@ -512,7 +518,9 @@ class PromptBuilderTest {
     @Test
     fun phoneToolIsAlwaysTheFullOne() {
         val s = settings.copy(phoneApps = listOf("com.tencent.mm"))
-        assertTrue(tool(Conversation(), "phone", s)!!.toString().contains("\"collect\""))
+        assertTrue(tool(Conversation(work = true), "phone", s)!!.toString().contains("\"collect\""))
+        // Chat 里不能操作手机
+        assertNull(tool(Conversation(), "phone", s))
     }
 
     @Test

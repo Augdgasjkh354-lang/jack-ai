@@ -18,7 +18,8 @@ class ProjectKindTest {
     private val skills = settings.activeSkills()
     private fun tools(kind: ProjectKind, unlocked: Set<String> = emptySet()): Set<String> {
         val p = Project(name = "p", kind = kind.id)
-        val conv = Conversation(projectId = p.id)
+        // Work 里比（Chat 在通用项目里本来就只带联网）
+        val conv = Conversation(projectId = p.id, work = true)
         return PromptBuilder.toolSet(settings, skills, conv, p, unlocked).orEmpty()
             .map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }.toSet()
     }
@@ -39,7 +40,7 @@ class ProjectKindTest {
     }
 
     @Test fun generalProjectMatchesNoProject() {
-        val conv = Conversation()
+        val conv = Conversation(work = true)
         val none = PromptBuilder.toolSet(settings, skills, conv, null).orEmpty().size
         assertTrue(tools(ProjectKind.GENERAL).size >= none - 1)
     }
@@ -49,7 +50,8 @@ class ProjectKindTest {
             baseUrl = com.jack.ai.data.CHATGPT_PROVIDER_URL, apiKey = com.jack.ai.data.CHATGPT_API_KEY,
             models = listOf(com.jack.ai.data.ProviderModel("gpt-6.1-sol", vision = true, reasoning = true)))),
             model = com.jack.ai.data.customModelKey("g", "gpt-6.1-sol"))
-        fun names(s: Settings, unlocked: Set<String> = emptySet()) = PromptBuilder.toolSet(s, s.activeSkills(), Conversation(), null, unlocked).orEmpty()
+        // Work 里看 GPT 的精简（Chat 本来就只带联网）
+        fun names(s: Settings, unlocked: Set<String> = emptySet()) = PromptBuilder.toolSet(s, s.activeSkills(), Conversation(work = true), null, unlocked).orEmpty()
         val slim = names(gpt)
         val full = names(gpt.copy(model = ""))
         val slimNames = slim.map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }.toSet()

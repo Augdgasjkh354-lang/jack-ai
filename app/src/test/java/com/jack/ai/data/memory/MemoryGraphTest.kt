@@ -46,11 +46,13 @@ class MemoryGraphTest {
         assertEquals(listOf("小王", "体检"), MemoryGraph.cleanAbout(listOf(" 小王", "「体检」", "小王 ", "")))
     }
 
-    private val wang = MemoryItem(id = "w1", text = "小王是 Jack 的同事，做设计", about = listOf("小王"))
+    // 没标时间的记忆按记下的时间算：写死在测试的「今天」之前，别用真实的当前时间（到了 12 月「12月」就会把它们也算进去）
+    private val old = ms("2026-11-01")
+    private val wang = MemoryItem(id = "w1", text = "小王是 Jack 的同事，做设计", about = listOf("小王"), createdAt = old)
     private val bday = MemoryItem(id = "w2", text = "小王的生日在 12 月 3 日", about = listOf("小王"), at = "2026-12-03")
     private val trip = MemoryItem(id = "t1", text = "Jack 国庆和小王去了杭州", about = listOf("小王", "杭州"), at = "2025-10")
-    private val cat = MemoryItem(id = "cat1", text = "Jack 养了一只橘猫叫团子", about = listOf("团子"))
-    private val hz = MemoryItem(id = "hz01", text = "Jack 觉得杭州的龙井虾仁一般", about = listOf("杭州"))
+    private val cat = MemoryItem(id = "cat1", text = "Jack 养了一只橘猫叫团子", about = listOf("团子"), createdAt = old)
+    private val hz = MemoryItem(id = "hz01", text = "Jack 觉得杭州的龙井虾仁一般", about = listOf("杭州"), createdAt = old)
 
     @Test fun mentionedNamesAndNeighbors() {
         val names = MemoryGraph.entities(listOf(wang, bday, trip, cat, hz)).keys

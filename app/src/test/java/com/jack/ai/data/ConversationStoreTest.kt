@@ -146,10 +146,16 @@ class ConversationStoreTest {
         assertEquals("对话文件都在对话目录里", 3, convDir.walkTopDown().count { it.isFile })
     }
 
-    @Test fun oldWorkConversationsLoadAsNormalOnes() {
+    @Test fun workConversationsStayWork() {
         writeLegacy(listOf(conv("旧 Work", 1).copy(work = true)))
-        assertFalse(Store(app).loadConversations().single().work)
-        assertFalse(Store(app).loadConversations().single().work)
+        assertTrue(Store(app).loadConversations().single().work)
+    }
+
+    @Test fun conversationsWithAnActiveGoalLoadAsWork() {
+        writeLegacy(listOf(conv("长任务", 2).copy(goal = com.jack.ai.data.Goal("做完报告", listOf("有文件"))), conv("聊天", 1)))
+        val loaded = Store(app).loadConversations()
+        assertTrue(loaded.first { it.title == "长任务" }.work)
+        assertFalse(loaded.first { it.title == "聊天" }.work)
     }
 
     @Test fun keptOldFileIsRemovedAfterAWeek() {
