@@ -72,7 +72,13 @@ object Persona {
 
     /** chat：用户的 Chat 对话，加上 [CHAT_STYLE]（ChatGPT 账号用它自己的说话方式，不加）。 */
     fun devBlock(s: Settings, work: Boolean, tasks: Boolean = true, chat: Boolean = false): String {
-        val principles = withoutPlanRule(if (work) s.workDeveloperPrompt.trim() else s.developerPrompt.trim() + if (tasks) "\n\n" + TASK_RULES else "")
+        // Chat 用自己的原则（代码、写作项目里的 Chat 还带着做大活的规矩）；Work 用 Work 的；收件箱、远程这些照旧
+        val base = when {
+            work -> s.workDeveloperPrompt.trim()
+            chat -> CHAT_PRINCIPLES
+            else -> s.developerPrompt.trim()
+        }
+        val principles = withoutPlanRule(if (work) base else base + if (tasks) "\n\n" + TASK_RULES else "")
         val plain = KaviSelf.plain(s)
         // ChatGPT 账号：做事原则里管语气的那半句也去掉，只留「不可逆的事要任务明确要求」
         val rules = if (plain) principles.replace("While on a task, stay on it: keep the voice low-key, skip the jokes and tangents. ", "") else principles

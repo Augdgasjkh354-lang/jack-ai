@@ -348,14 +348,35 @@ class PromptBuilderTest {
 
     @Test
     fun backgroundTasksUseTheWorkPrompt() {
-        val s2 = settings.copy(developerPrompt = "CHAT规则", workDeveloperPrompt = "WORK规则")
+        val s2 = settings.copy(developerPrompt = "其他规则", workDeveloperPrompt = "WORK规则")
         val chat = Conversation()
         val bg = Conversation(work = true, ownLife = true)
+        val inbox = Conversation(id = com.jack.ai.data.INBOX_ID)
         val chatSys = PromptBuilder.systemPrompt(s2, chat, null, tools(chat), memories, s2.activeSkills())
         val bgSys = PromptBuilder.systemPrompt(s2, bg, null, tools(bg), memories, s2.activeSkills())
-        assertTrue("CHAT规则" in chatSys && "WORK规则" !in chatSys)
-        assertTrue("WORK规则" in bgSys && "CHAT规则" !in bgSys)
+        val inboxSys = PromptBuilder.systemPrompt(s2, inbox, null, tools(inbox), memories, s2.activeSkills())
+        // Chat 用自己的原则，Work（和后台任务）用 Work 的，收件箱这类照旧用 developerPrompt
+        assertTrue(com.jack.ai.data.CHAT_PRINCIPLES.lines().first() in chatSys && "WORK规则" !in chatSys && "其他规则" !in chatSys)
+        assertTrue("WORK规则" in bgSys && "其他规则" !in bgSys && "Principles (fixed)" !in bgSys)
+        assertTrue("其他规则" in inboxSys && "WORK规则" !in inboxSys)
         assertFalse("update_plan" in bgSys || "update_plan" in chatSys)
+    }
+
+    @Test
+    fun chatAndWorkHaveTheirOwnPrompts() {
+        val chat = Conversation()
+        val work = Conversation(work = true)
+        val c = PromptBuilder.systemPrompt(settings, chat, null, tools(chat), memories, settings.activeSkills())
+        val w = PromptBuilder.systemPrompt(settings, work, null, tools(work), memories, settings.activeSkills())
+        // Chat：没有做事的原则、大活规矩和做事经验；Work 都有
+        assertFalse(c, "Working principles" in c || "Work mode" in c || "switch into task mode" in c || "- work (lessons" in c)
+        assertTrue("Principles (fixed)" in c)
+        assertTrue("Working principles" in w && "Work mode" in w && "- work (lessons" in w)
+        assertFalse("\"work\"" in tool(chat, "save_memory").toString())
+        assertTrue("\"work\"" in tool(work, "save_memory").toString())
+        // 两种模式的开头各自固定：同一模式不同对话一字不差（缓存跨对话命中）
+        val chat2 = Conversation(messages = listOf(user("别的对话")))
+        assertEquals(c, PromptBuilder.systemPrompt(settings, chat2, null, tools(chat2), memories, settings.activeSkills()))
     }
 
     @Test

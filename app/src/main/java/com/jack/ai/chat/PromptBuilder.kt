@@ -267,7 +267,7 @@ object PromptBuilder {
             if (SkillIds.GITHUB in skillIds) add(SkillTools.GITHUB)
             if (SkillIds.NOTION in skillIds) { add(SkillTools.NOTION_SEARCH); add(SkillTools.NOTION_READ); add(SkillTools.NOTION_WRITE) }
             // 本对话记忆随时能存，所以记忆工具一直带着
-            add(SkillTools.SAVE_MEMORY)
+            add(if (chat) SkillTools.SAVE_MEMORY_CHAT else SkillTools.SAVE_MEMORY)
             if (!light) add(SkillTools.SAVE_SKILL)
             if (conv.id == com.jack.ai.data.INBOX_ID) add(SkillTools.SAVE_NOTE)
             // —— 常改的工具放在后面 ——
@@ -455,7 +455,7 @@ object PromptBuilder {
         }
         if ("save_memory" in names) {
             // 这段每个对话都一样；跟对话有关的那句（在不在项目里、开没开全局记忆）放到后面
-            parts += "固定说明" to f(memoryRulesBase())
+            parts += "固定说明" to f(memoryRulesBase(work = !conv.isChat()))
             parts += "固定说明" to f(MEMORY_USE)
         }
         parts += "固定说明" to f("【Time】The 「Current time」 line before each message, and the lists of files, tables and reminders, are added automatically by the system. They aren't something {user} said; don't bring them up. " +
@@ -587,13 +587,13 @@ object PromptBuilder {
         memoryRulesBase() + memoryScopeNote(inProject, globalOn).let { if (it.isEmpty()) "" else "\n$it" }
 
     /** 所有对话都一样的那部分，放在系统提示词前面，缓存能跨对话命中。 */
-    fun memoryRulesBase(): String = buildString {
+    fun memoryRulesBase(work: Boolean = true): String = buildString {
         append("【Memory】Save memories with save_memory; scope picks where:\n")
         append("- chat (this conversation's memory): information that matters only to this conversation and will be needed later, such as agreed settings, rules, names, numbers, decisions, constraints and progress. ")
         append("Don't wait for {user} to say \"remember\"; save it when it comes up, one sentence each. Don't save things already saved, casual chat, or one-off questions.\n")
         append("- project (project memory): inside a project, what every conversation in it needs, so a new conversation can pick up where the last one stopped. Start each entry with its section: 【设定】 background, characters, constraints; 【决定】 what's been decided; 【进度】 what's done and where things stand; 【待办】 what's still open. Keep it current: update a 【进度】 entry instead of adding another, and delete a 【待办】 once it's done.\n")
         append("- global (global memory): only when {user} explicitly says \"remember\" and it's long-term information about {user} themselves (identity, preferences, habits, important people and events). Write it about {user} by name.\n")
-        append("- work (lessons from past tasks, shared by every conversation): after a task, lessons that will help future tasks, such as how {user} likes work delivered, sources and methods that worked or failed, and paths, formats and conventions {user} uses. One self-contained sentence each; nothing that only matters to this task.\n")
+        if (work) append("- work (lessons from past tasks, shared by every conversation): after a task, lessons that will help future tasks, such as how {user} likes work delivered, sources and methods that worked or failed, and paths, formats and conventions {user} uses. One self-contained sentence each; nothing that only matters to this task.\n")
         append("When a memory is outdated or wrong, or {user} asks you to forget it, use save_memory with replace set to the old memory's exact text: new content updates it, empty content deletes it. No need to mention saving or updating in your reply. ")
         append("Each memory store has a size limit. If a save comes back saying it's full, make room first, in the same turn: merge entries about the same thing into one sentence, delete outdated ones, and for global memory move rarely needed ones to deep with to_deep; then save again. ")
         append("The memories shown in this prompt are a snapshot taken when this conversation started or resumed: what you save now is stored at once and shows up there later; you already know it from saving it.")
