@@ -208,7 +208,9 @@ class ResponsesApiTest {
         assertFalse("Progress notes" in p || "Tasks: most messages" in p || "【Skills】" in p)
         assertTrue("When it's more than a chat" in p && "Handing off to Work" in p && "Earlier conversations" in p)
         // ChatGPT 账号用它自己的说话方式：Chat 的说话示范也不加
-        assertFalse("talk the way a friend texts back" in p)
+        assertFalse("talk the way a friend texts back" in p || "Default way of talking" in p)
+        // 替用户写的东西按场合写、记忆怎么用：这两条不算说话风格，GPT 也带
+        assertTrue("not for things you write for" in p && "【Using what you remember】" in p)
         val w = com.jack.ai.chat.PromptBuilder.systemPrompt(gpt, work, null, com.jack.ai.chat.PromptBuilder.toolSet(gpt, skills, work, null), emptyList(), skills)
         assertTrue("Work mode" in w)
         assertFalse("Handing off to Work" in w)

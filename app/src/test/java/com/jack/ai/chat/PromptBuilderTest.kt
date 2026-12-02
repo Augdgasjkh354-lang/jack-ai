@@ -330,6 +330,10 @@ class PromptBuilderTest {
         val c = PromptBuilder.systemPrompt(settings, chat, null, tools(chat), memories, settings.activeSkills())
         // Chat：口语的说话方式和示范；卡片只用来问要不要交给 Work，填表式的两段规矩不带
         assertTrue(c.contains("talk the way a friend texts back") && c.contains("今天好累啊"))
+        // 默认说话方式（两边都有）：不用「不是…而是」、一次最多一个问题；替用户写的东西按场合写；记忆怎么用
+        listOf("不是技术，而是成本", "at most one question", "not for things you write for", "【Using what you remember】", "根据我的记忆").forEach { k ->
+            assertTrue(k, c.contains(k))
+        }
         assertFalse(c.contains("【Asking with cards】") || c.contains("【Business help】"))
         val ask = tool(chat, "ask_user")!!.toString()
         assertTrue(ask, ask.contains("交给 Work") && !ask.contains("修改方向"))
@@ -337,6 +341,7 @@ class PromptBuilderTest {
         val work = Conversation(work = true)
         val w = PromptBuilder.systemPrompt(settings, work, null, tools(work), memories, settings.activeSkills())
         assertFalse(w.contains("talk the way a friend texts back"))
+        assertTrue(w.contains("at most one question") && w.contains("not for things you write for") && w.contains("【Using what you remember】"))
         assertTrue(w.contains("【Asking with cards】") && w.contains("【Business help】"))
         assertTrue(tool(work, "ask_user")!!.toString().contains("修改方向"))
     }

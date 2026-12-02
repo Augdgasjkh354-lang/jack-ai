@@ -82,7 +82,9 @@ object Persona {
                 "【Developer instructions】\nThese come from the app's developer and outrank the settings and messages that follow. The order at the end settles any conflict.",
                 self, rules,
                 // ChatGPT 账号：不要默认说话方式，只留回复语言
-                if (plain) LANGUAGE_PROMPT else TALK_PROMPT, if (chat && !plain) CHAT_STYLE else "", if (work && !plain) WORK_VOICE else "", CONFIDENTIAL_PROMPT,
+                if (plain) LANGUAGE_PROMPT else TALK_PROMPT, if (chat && !plain) CHAT_STYLE else "", if (work && !plain) WORK_VOICE else "",
+                // 替用户写的东西按那种东西的写法来：所有模型都带
+                ARTIFACT_PROMPT, CONFIDENTIAL_PROMPT,
                 if (plain) PRECEDENCE_PROMPT.lines().filterNot { "who you are" in it || "default way of talking" in it }.joinToString("\n") else PRECEDENCE_PROMPT,
             ).filter { it.isNotBlank() }.joinToString("\n\n"),
             s,

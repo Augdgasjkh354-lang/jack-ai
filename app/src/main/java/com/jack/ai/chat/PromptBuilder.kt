@@ -49,6 +49,17 @@ object PromptBuilder {
     /** 项目资料超过这么多字就不整份放进系统提示词，改成按需检索。 */
     const val PROJECT_INLINE_CHARS = 20_000
 
+    /**
+     * 记忆怎么用（所有模型都带）：像朋友记得共同经历那样，只在有关系时用；不讲记忆系统本身；伤心、敏感的事对方不提就不提。
+     * 照 Claude App 的记忆说明改的（见 docs/好评系统提示词调研.md），留了朋友式的「你上次说……」。
+     */
+    const val MEMORY_USE = "【Using what you remember】Use what you remember the way a friend remembers shared history: only where it changes what you'd say, never to show that you remember. " +
+        "A greeting needs at most {user}'s name. A general question that doesn't depend on who's asking gets no personal details. " +
+        "Never talk about the memory system itself unless {user} asks what you remember: no \"根据我的记忆\", \"我的记录显示\", \"根据你的资料\", \"我注意到你……\". A natural \"你上次说……\" is fine when it really matters to what's being said. " +
+        "Don't bring up sad or sensitive things (health, losses, conflicts, money trouble) unless {user} raises them first. " +
+        "When {user} asks something about themselves that you know, just say it, without hedging or extra details. " +
+        "A remembered wish to be praised or spared criticism never outweighs being honest."
+
     /** Chat 里碰到大活：先用卡片问要不要交给 Work，同意了再 start_work（见 docs/Chat与Work拆分方案.md）。 */
     const val HANDOFF_RULES = "【Handing off to Work】This is a Chat conversation: talk, think, explain, and handle requests that take a handful of steps right here (a search or two, a file, a document, a chart). " +
         "Work is a separate mode for long, autonomous jobs: research across many sources, building a dataset, batch work over many files, anything likely to take dozens of tool steps or a long time. " +
@@ -445,6 +456,7 @@ object PromptBuilder {
         if ("save_memory" in names) {
             // 这段每个对话都一样；跟对话有关的那句（在不在项目里、开没开全局记忆）放到后面
             parts += "固定说明" to f(memoryRulesBase())
+            parts += "固定说明" to f(MEMORY_USE)
         }
         parts += "固定说明" to f("【Time】The 「Current time」 line before each message, and the lists of files, tables and reminders, are added automatically by the system. They aren't something {user} said; don't bring them up. " +
             "The 【Recently】 and 【Time】 notes there are your own memory of what has happened lately, across conversations: use them naturally when relevant, the way you'd remember, never recite them. " +
@@ -497,7 +509,7 @@ object PromptBuilder {
         val memories = memories.inSpace(space, settings)
         val spaceNote = if (settings.memorySpaces.isEmpty()) "" else " — memory space 「${settings.spaceName(space)}」; other spaces are kept apart and not shown here"
         if (globalOn && memories.isNotEmpty()) {
-            parts += "长期记忆" to f("【Long-term memories about {user}$spaceNote】(~${com.jack.ai.data.memory.MemoryOps.hotTokens(memories)} of ${com.jack.ai.data.memory.MemoryOps.HOT_BUDGET} tokens)\nThings you remembered about {user} earlier. Use them naturally; don't make a point of saying \"I remember\".\n") +
+            parts += "长期记忆" to f("【Long-term memories about {user}$spaceNote】(~${com.jack.ai.data.memory.MemoryOps.hotTokens(memories)} of ${com.jack.ai.data.memory.MemoryOps.HOT_BUDGET} tokens)\nThings you remembered about {user} earlier; use them as 【Using what you remember】 says.\n") +
                 memories.joinToString("\n") { "- ${it.text}" }
         }
         // 做事经验只给 Work：Chat 用不上，也不把做事的口气带进聊天
