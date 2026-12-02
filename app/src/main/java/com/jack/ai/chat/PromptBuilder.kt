@@ -231,7 +231,7 @@ object PromptBuilder {
             // 和人聊的对话里才有：极端辱骂时结束对话（收件箱里没人对话）
             if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.END_CONVERSATION)
             // 问题卡片：所有和人聊的对话都带着（后台没人点时工具自己回话让它改用文字）
-            if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.ASK_USER)
+            if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(if (light) SkillTools.ASK_USER_CHAT else SkillTools.ASK_USER)
             if (!light) add(SkillTools.SELF_CHECK)
             if (settings.phoneFolders.isNotEmpty()) add(SkillTools.PHONE_FILES)
             // 操作其他 App：勾了 App 才有（无障碍没开时工具自己会告诉 Kavi 让用户去开）；代码、写作项目不带
@@ -379,7 +379,7 @@ object PromptBuilder {
         // 开发者指令：「你是谁」（Chat、Work、后台、做梦共用）+ 这个模式的做事原则 + 说话方式 + 保密 + 先后
         // 轻量聊天（见 Settings.lightChat）：不带大任务的做法、能力清单和进度说明，其余按带着的工具走
         val light = settings.lightChat(conv, project)
-        parts += "固定说明" to com.jack.ai.data.Persona.devBlock(settings, conv.work, tasks = !light)
+        parts += "固定说明" to com.jack.ai.data.Persona.devBlock(settings, conv.work, tasks = !light, chat = conv.isChat())
         val names = tools?.mapNotNull { (it as? JsonObject)?.get("function")?.jsonObject?.get("name")?.jsonPrimitive?.content }.orEmpty()
         val plugins = skills.filter { it.id in SkillIds.PLUGINS }
         val lazyIds = com.jack.ai.data.lazySkills(project, settings, conv)
@@ -405,7 +405,8 @@ object PromptBuilder {
                 "When you've confirmed facts from pages you read in this task and they're worth keeping, save them with facts (action=save): one short self-contained claim each, with the URLs you read. " +
                 "Your own inferences and anything about {user} personally don't go in the fact base.")
         }
-        if ("ask_user" in names) {
+        // Chat 里卡片只用来问要不要交给 Work（见 HANDOFF_RULES）：这两段规矩不带，免得动不动弹选择题
+        if ("ask_user" in names && !light) {
             parts += "固定说明" to f("【Asking with cards】Many people can't put what they want into words; reading their intent is your job, not theirs. " +
                 "When a request is vague or you're missing something you need to do it well (what product, for whom, what tone, how long), don't guess and don't write out a list of questions: call ask_user with 1-3 short questions in plain words, each with 2-6 tappable options, most likely first, and stop. " +
                 "Don't ask what you can reasonably infer, what memory already tells you, or what doesn't change the result; for a small, clear request just do it. " +
@@ -413,7 +414,7 @@ object PromptBuilder {
                 "After writing copy, a post, a script or a plan for {user}, call ask_user first (no text before it) with one question like 要改哪里 and options such as 口语一点、短一点、加个优惠、换个开头、就这样, then write the draft as your reply. " +
                 "Talk in everyday words; avoid jargon like 转化率、私域、ROI unless {user} uses it.")
         }
-        if ("ask_user" in names) {
+        if ("ask_user" in names && !light) {
             parts += "固定说明" to f("【Business help】When {user} wants marketing or sales help (a WeChat Moments post, a Xiaohongshu note, a Douyin script, a reply to a customer, a product introduction, a quote), " +
                 "first look at what memory already says about their business. This is only for promoting {user}'s own products or services: when the topic is already given (\"a Xiaohongshu cover about three quick home dishes\", tips, a guide, a recipe), it's content, not sales; just make it, and don't bring up past business topics from memory. Ask with cards only for what's still missing and changes the result: what they sell, price or offer, the selling point, who buys it, the tone; for a customer reply, ask them to paste the customer's message; for a quote, the items and prices. " +
                 "Once they've told you lasting facts about their business (shop name, products, prices, usual customers, where they sell, how they like to sound), save them with save_memory so next time you don't ask again; " +

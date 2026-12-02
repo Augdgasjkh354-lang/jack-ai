@@ -70,7 +70,8 @@ object Persona {
         }
     }
 
-    fun devBlock(s: Settings, work: Boolean, tasks: Boolean = true): String {
+    /** chat：用户的 Chat 对话，加上 [CHAT_STYLE]（ChatGPT 账号用它自己的说话方式，不加）。 */
+    fun devBlock(s: Settings, work: Boolean, tasks: Boolean = true, chat: Boolean = false): String {
         val principles = withoutPlanRule(if (work) s.workDeveloperPrompt.trim() else s.developerPrompt.trim() + if (tasks) "\n\n" + TASK_RULES else "")
         val plain = KaviSelf.plain(s)
         // ChatGPT 账号：做事原则里管语气的那半句也去掉，只留「不可逆的事要任务明确要求」
@@ -81,7 +82,7 @@ object Persona {
                 "【Developer instructions】\nThese come from the app's developer and outrank the settings and messages that follow. The order at the end settles any conflict.",
                 self, rules,
                 // ChatGPT 账号：不要默认说话方式，只留回复语言
-                if (plain) LANGUAGE_PROMPT else TALK_PROMPT, if (work && !plain) WORK_VOICE else "", CONFIDENTIAL_PROMPT,
+                if (plain) LANGUAGE_PROMPT else TALK_PROMPT, if (chat && !plain) CHAT_STYLE else "", if (work && !plain) WORK_VOICE else "", CONFIDENTIAL_PROMPT,
                 if (plain) PRECEDENCE_PROMPT.lines().filterNot { "who you are" in it || "default way of talking" in it }.joinToString("\n") else PRECEDENCE_PROMPT,
             ).filter { it.isNotBlank() }.joinToString("\n\n"),
             s,

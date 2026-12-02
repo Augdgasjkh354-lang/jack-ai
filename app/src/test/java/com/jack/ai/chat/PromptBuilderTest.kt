@@ -325,6 +325,23 @@ class PromptBuilderTest {
     }
 
     @Test
+    fun chatTalksLikeAFriendAndSkipsCardRules() {
+        val chat = Conversation()
+        val c = PromptBuilder.systemPrompt(settings, chat, null, tools(chat), memories, settings.activeSkills())
+        // Chat：口语的说话方式和示范；卡片只用来问要不要交给 Work，填表式的两段规矩不带
+        assertTrue(c.contains("talk the way a friend texts back") && c.contains("今天好累啊"))
+        assertFalse(c.contains("【Asking with cards】") || c.contains("【Business help】"))
+        val ask = tool(chat, "ask_user")!!.toString()
+        assertTrue(ask, ask.contains("交给 Work") && !ask.contains("修改方向"))
+        // Work 照旧
+        val work = Conversation(work = true)
+        val w = PromptBuilder.systemPrompt(settings, work, null, tools(work), memories, settings.activeSkills())
+        assertFalse(w.contains("talk the way a friend texts back"))
+        assertTrue(w.contains("【Asking with cards】") && w.contains("【Business help】"))
+        assertTrue(tool(work, "ask_user")!!.toString().contains("修改方向"))
+    }
+
+    @Test
     fun backgroundTasksUseTheWorkPrompt() {
         val s2 = settings.copy(developerPrompt = "CHAT规则", workDeveloperPrompt = "WORK规则")
         val chat = Conversation()
