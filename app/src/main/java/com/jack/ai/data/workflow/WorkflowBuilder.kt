@@ -25,7 +25,7 @@ object WorkflowBuilder {
 
     /** 现在开着的技能带的工具（工具包的也在里面）。 */
     fun tools(settings: Settings): List<ToolInfo> {
-        val defs = com.jack.ai.chat.PromptBuilder.toolSet(settings, settings.allSkills().filter { it.enabled }, Conversation(), null).orEmpty()
+        val defs = com.jack.ai.chat.PromptBuilder.toolSet(settings, settings.allSkills().filter { it.enabled }, Conversation(work = true), null).orEmpty()
         return defs.mapNotNull { d ->
             val f = (d as? JsonObject)?.get("function") as? JsonObject ?: return@mapNotNull null
             val name = (f["name"] as? JsonPrimitive)?.content ?: return@mapNotNull null

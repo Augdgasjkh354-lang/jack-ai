@@ -1,6 +1,8 @@
-# Chat 与 Work 拆分方案（待 Jack 确认，未动代码）
+# Chat 与 Work 拆分方案
 
-2026-12-02。起因：Jack 转来一份「Chat 和 Work 用不同运行策略」的架构建议，选了「重新拆成两种模式，先出方案」。
+2026-12-02。**已按 Jack 的决定实现，见第九节**（和下面原方案不同的地方以第九节为准）。
+
+起因：Jack 转来一份「Chat 和 Work 用不同运行策略」的架构建议，选了「重新拆成两种模式，先出方案」。
 本文对照现在的代码，把那份建议落成 Kavi 能做的版本：哪些照做、哪些改着做、哪些不做，以及要 Jack 拍板的几件事。
 
 ---
@@ -120,3 +122,24 @@ data class ReplyPolicy(
 - 旧对话里正在跑的长任务：有进行中目标的当 Work（见第四节）。
 - Chat 里接了个大活、做到 40 步停下：停下时的提示里加一句「要接着做可以交给 Work」，带交接按钮。
 - 两种模式的前缀不同：各自的缓存各自命中，不会比现在差；同一对话不换模式。
+
+## 九、Jack 的决定和实际做法（2026-12-02）
+
+| 问题 | 决定 |
+|---|---|
+| 进 Work 的方式 | 新对话页选 + Kavi 用卡片建议转过去（按推荐） |
+| 交给 Work 时 | 新开一个 Work 对话 |
+| 工具调用次数上限 | **Chat、Work 都不设限**（`ToolSession.maxRounds = Int.MAX_VALUE`）；花费到上限先问一声改成两边都有，当兜底 |
+| 「像 ChatGPT」开关 | 去掉：Chat 对所有模型都是轻量的 |
+| Chat 里操作手机 | **不能**：`phone` 工具只在 Work、后台任务、远程（另有开关）里有，Chat 里调了也拦住；读通知这类 `phone_data` 照旧能用 |
+
+实际改动（没有按第四节新加 `ReplyPolicy`：轮数不设限、花费兜底两边都有之后，两种模式的差别只剩一个 `Conversation.work`，直接用它）：
+
+- `Conversation.isChat()`：不是 Work、不是收件箱、不是远程来的对话。`Settings.lightChat` 改成看它（代码、写作项目照旧用自己的开局）。
+- Chat 的工具：文件读写、联网、记忆、翻记录、问题卡片、`use_skill`、`start_work`；不带目标、`delegate_tasks`、`work_note`、`run_code`、`phone`。
+- Chat 的提示词：不带 `TASK_RULES`，加【Handing off to Work】（`PromptBuilder.HANDOFF_RULES`）和【Earlier conversations】（提到以前的事先用 `search_my_data` 翻原话）。做事经验只给 Work。
+- Work：`workDeveloperPrompt`（`WORK_RULES`）+ `WORK_VOICE`，全套工具；断了自动接着做只有 Work 有；Work 对话的记忆回看记进做事经验。
+- 交接：`start_work`（`tools/StartWork.kt`）→ `ChatViewModel.handOffToWork()` 新开 Work 对话（`handoffFrom` 记来源），交接说明当第一条消息，文件拷过去，有空位就开始做；Chat 那条回答下面挂「这件事在 Work 里做 · 打开」（`ChatMessage.handoffTo`）。
+- 回报：Work 那件事做完（没出错、没被停止、没有进行中的目标），`reportToChat()` 用【Work report】叫醒原来的 Chat 转述，交付的文件挂上去；用户自己在 Work 里接着发的消息不再报。
+- 界面：新对话页 `Chat | Work` 切换（发第一条消息前能切），顶栏模型名前标「Work」，侧边栏 Work 对话标公文包。
+- 旧对话：读盘时不再把 `work` 改成 false；有进行中目标的旧对话当 Work，其余是 Chat。

@@ -302,7 +302,10 @@ fun ChatScreen(
                     title = {
                         // 中间一个胶囊：对话标题，下面是模型名，点一下换模型
                         Box(Modifier.tourTarget("model")) {
-                            ModelPicker(conv?.takeIf { it.messages.isNotEmpty() }?.title ?: "Kavi", state.settings, project?.name,
+                            // Work 对话在模型名前标「Work」
+                            val isWork = conv?.work ?: state.draftWork
+                            ModelPicker(conv?.takeIf { it.messages.isNotEmpty() }?.title ?: "Kavi", state.settings,
+                                listOfNotNull("Work".takeIf { isWork }, project?.name).joinToString(" · ").ifEmpty { null },
                                 onManage = { onOpenSettingsPage("PROVIDERS") }) { m -> vm.updateSettings { it.copy(model = m) } }
                         }
                     },
@@ -656,6 +659,7 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                                 models = if (isLast && models.size > 1) models.filter { it.key != settings?.model }.map { it.key to it.label } else emptyList(),
                                 onRegenerateWith = { key -> vm.updateSettings { it.copy(model = key) }; vm.regenerate() },
                                 onQuote = onQuote,
+                                onOpenConv = vm::select,
                                 onDelete = { vm.deleteFrom(msg.id).let { if (it > 0) onDeleted(it) } },
                                 onReview = vm::reviewLast,
                                 onContinue = if (isLast && !msg.truncated && vm.canContinue(msg)) ({ vm.continueWork() }) else null,

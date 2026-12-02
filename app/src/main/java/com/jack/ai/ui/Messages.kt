@@ -283,6 +283,8 @@ fun AssistantMessage(
     onRegenerateWith: (String) -> Unit = {},
     /** 「引用」：选好的一段放到输入框上面，接着问。 */
     onQuote: ((String) -> Unit)? = null,
+    /** 打开另一个对话（交给 Work 的那个）。 */
+    onOpenConv: ((String) -> Unit)? = null,
 ) {
     var restyling by remember { mutableStateOf(false) }
     if (restyling && onRestyle != null) {
@@ -397,6 +399,19 @@ fun AssistantMessage(
                         else -> "可以在「记忆」里恢复上一版"
                     }, style = MaterialTheme.typography.labelSmall,
                         color = colors.onPrimaryContainer.copy(alpha = 0.6f), modifier = Modifier.padding(top = 4.dp))
+                }
+            }
+        }
+        // 交给 Work 的事：点一下去那个 Work 对话看
+        if (msg.handoffTo.isNotEmpty() && onOpenConv != null) {
+            Spacer(Modifier.height(8.dp))
+            Surface(color = colors.secondaryContainer.copy(alpha = 0.6f), shape = Radii.m,
+                modifier = Modifier.fillMaxWidth().clip(Radii.m).clickable(onClickLabel = "打开 Work 对话") { onOpenConv(msg.handoffTo) }) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(AppIcons.Work, null, Modifier.size(18.dp), tint = colors.onSecondaryContainer)
+                    Spacer(Modifier.width(8.dp))
+                    Text("这件事在 Work 里做", style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer, modifier = Modifier.weight(1f))
+                    Text("打开 ›", style = MaterialTheme.typography.labelLarge, color = colors.onSecondaryContainer)
                 }
             }
         }

@@ -162,7 +162,8 @@ object MemoryReview {
             conv.id == INBOX_ID || conv.id == Retired.FREE_TIME_CONV) return null
         if (project != null) return reviewProject(ctx, store, conv, project, settings, client)
         val unseen = unseen(conv)
-        val work = unseen.any { it.plan.isNotEmpty() } && conv.workMemoryAllowed(project)
+        // Work 对话（和以前列过清单的回答）的回看记进做事经验
+        val work = (conv.work || unseen.any { it.plan.isNotEmpty() }) && conv.workMemoryAllowed(project)
         val chat = !work && conv.globalAllowed(project)
         if (!work && !chat) return null
         val ep = settings.backgroundEndpoint() ?: return null

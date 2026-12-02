@@ -72,6 +72,8 @@ data class ChatMessage(
     val drafts: List<DraftCard> = emptyList(),
     /** 回答出来之前的进度：Kavi 调工具前说的话（note）和思考摘要（summary），按时间排。 */
     val steps: List<ThinkStep> = emptyList(),
+    /** 这条回答把事交给了哪个 Work 对话（start_work），或者是在转述哪个 Work 对话的结果：回答下面放一个「打开」。 */
+    val handoffTo: String = "",
     /** Work 的交付清单：这一轮对话文件夹里新建、改动、删除了哪些文件（比对文件夹得出，见 [Deliverables]）。 */
     val delivered: List<Delivered> = emptyList(),
     /** Work 模式下这条回答花了多少元（当场按价格算）。 */
@@ -141,10 +143,13 @@ data class Conversation(
     /** 用哪个记忆空间（见 [MemorySpace]；空的是默认的「生活」）。 */
     val memorySpace: String = "",
     /**
-     * 一开工就必须列清单、按验收标准收尾（见 WorkGate）：只有后台任务跑的时候临时设。
-     * 以前是用户选的 Work 模式；Chat 和 Work 合并后，用户的对话都是 false（读盘时旧的 Work 对话也改掉），要不要列清单由 Kavi 自己判断。
+     * Work 对话（新对话页选的，或者 Chat 用 start_work 交过来的）：长任务那一套全带（目标、断点、断了自动接着做、做事经验、
+     * 操作手机、并行子任务），提示词用 Work 的做事原则。false 是 Chat：工具轻、不带长任务那一套。对话开始后不换（换了缓存全断）。
+     * 后台任务跑的时候也临时设成 true。见 docs/Chat与Work拆分方案.md。
      */
     val work: Boolean = false,
+    /** 从哪个 Chat 交过来的（start_work）：做完把结果报回那个对话。空的是自己开的。 */
+    val handoffFrom: String = "",
     /** Kavi 自己在后台跑的对话（定时任务、自由时间）：不做聊天后的记忆回看。只在后台任务里临时设，不存盘。 */
     @kotlinx.serialization.Transient
     val ownLife: Boolean = false,
@@ -225,25 +230,33 @@ val GPT_STARTER = setOf(SkillIds.WEB, SkillIds.CHATS, SkillIds.RESEARCH, SkillId
 /** 现在用的是不是 GPT（ChatGPT 套餐）：是的话工具说明按 [GPT_STARTER] 精简。 */
 fun Settings.slimTools(): Boolean = endpoint()?.chatgpt == true
 
+/** 用户自己开的 Chat 对话（不是 Work、不是收件箱、不是从别的设备远程来的）。 */
+fun Conversation.isChat(): Boolean = !work && id != INBOX_ID && !id.startsWith("remote-")
+
 /**
- * 「像 ChatGPT 一样聊天」：ChatGPT 账号、开了开关、普通 Chat（不是 Work，不在代码、写作项目里）。
- * 平常一句「你好」也带着 28 个工具、上万 token 的做事规矩，GPT 读完就当自己是干活的 agent，聊不起来。
- * 这时只留身份、个人设定、记忆、联网和存记忆；要干活时它自己 use_skill 打开，或者切到 Work。
+ * Chat 用轻量的提示词和工具：只留身份、个人设定、记忆、联网、文件读写、问题卡片和存记忆，技能清单只列名字；
+ * 要干活时它自己 use_skill 打开，大活用 start_work 交给 Work。代码、写作项目有自己的开局，不受影响。
  */
+@Suppress("UnusedReceiverParameter")
 fun Settings.lightChat(conv: Conversation?, project: Project?): Boolean =
-    gptLightChat && conv != null && !conv.work && endpoint()?.chatgpt == true && ProjectKind.of(project?.kind).starter == null
+    conv != null && conv.isChat() && ProjectKind.of(project?.kind).starter == null
+
+/** 能不能替用户操作其他 App：Chat 里不能（Jack 定的），Work、后台任务、远程（另有开关）里能；代码、写作项目都不能。 */
+fun Conversation.allowsPhoneControl(project: Project?): Boolean = !isChat() && project.allowsPhone()
 
 /** 轻量聊天开局只带联网。 */
 val LIGHT_STARTER = setOf(SkillIds.WEB)
 
 /**
  * 这个项目里开局不带、要先 use_skill 打开工具的技能（项目类型限定的，加上全局按需的）。
- * 用 GPT 时，普通对话和通用创作项目也只带 [GPT_STARTER]（代码、写作项目本来就有自己的精简开局）。
+ * Chat 只带 [LIGHT_STARTER]；用 GPT 时，Work 和通用创作项目也只带 [GPT_STARTER]（代码、写作项目本来就有自己的精简开局）。
  */
 fun lazySkills(project: Project?, settings: Settings? = null, conv: Conversation? = null): Set<String> {
     val kind = ProjectKind.of(project?.kind)
-    val slim = settings?.slimTools() == true && kind.starter == null
-    val starter = if (settings?.lightChat(conv, project) == true) LIGHT_STARTER else GPT_STARTER
+    // Chat（不管哪个模型）开局只带联网，别的技能 use_skill 打开才带工具
+    val light = settings?.lightChat(conv, project) == true
+    val slim = (light || settings?.slimTools() == true) && kind.starter == null
+    val starter = if (light) LIGHT_STARTER else GPT_STARTER
     return SkillIds.ON_DEMAND + kind.locked() + if (slim) BUILTIN_SKILLS.map { it.id }.toSet() - starter else emptySet()
 }
 
@@ -393,8 +406,6 @@ data class Settings(
     val quotaWeek: Long = 20_000_000,
     /** 思考时把一段段思考压成小标题显示出来（另请后台模型，每段花一点点钱）。 */
     val thinkSummary: Boolean = true,
-    /** 用 ChatGPT 账号时，Chat 像 ChatGPT 一样聊天：提示词和工具精简成聊天用的，见 [lightChat]。 */
-    val gptLightChat: Boolean = false,
     /** 回答出来后思考摘要折叠起来；默认展开着。 */
     val summaryCollapsed: Boolean = false,
     /** 新对话空白页上显示「做生意」入口（发朋友圈、写小红书、回客户……）。 */

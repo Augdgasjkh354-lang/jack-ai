@@ -200,6 +200,17 @@ internal fun EmptyState(
             modifier = (if (today != null) Modifier.clip(Radii.s).clickable(onClickLabel = "看提醒和任务", onClick = onOpenRoutines) else Modifier)
                 .padding(horizontal = 4.dp, vertical = 2.dp),
         )
+        // Chat 还是 Work：发第一条消息前选，之后这个对话一直是这个模式
+        val work = conv?.work ?: state.draftWork
+        Spacer(Modifier.height(16.dp))
+        GlassTabs(listOf("Chat", "Work"), if (work) 1 else 0, Modifier.widthIn(max = 220.dp)) { i -> vm.setDraftWork(i == 1) }
+        Text(
+            if (work) "交给 Kavi 自己做完的大活：调研、整理资料、批量处理、操作手机，可以做很久，断了会接着做"
+            else "聊天、提问、写东西、做个文件；要做很久的事 Kavi 会问你要不要交给 Work",
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+        )
         // 新手任务：做到哪了、下一步做什么，点开看全部阶段（项目里不显示）
         if (project == null) {
             Spacer(Modifier.height(16.dp))

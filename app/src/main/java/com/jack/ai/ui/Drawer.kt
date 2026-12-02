@@ -441,6 +441,8 @@ fun ChatItem(
                 exit = androidx.compose.animation.scaleOut(targetScale = 0.3f) + androidx.compose.animation.fadeOut()) {
                 Icon(AppIcons.Pin, null, Modifier.padding(end = 6.dp).size(14.dp), tint = colors.primary)
             }
+            // Work 对话标个公文包
+            if (c.work) Icon(AppIcons.Work, "Work", Modifier.padding(end = 6.dp).size(14.dp), tint = colors.outline)
             Column(Modifier.weight(1f).padding(vertical = if (subtitle.isNullOrBlank() && draft.isEmpty()) 10.dp else 8.dp)) {
                 Text(
                     c.title, maxLines = 1, overflow = TextOverflow.Ellipsis,

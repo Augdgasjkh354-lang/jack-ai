@@ -26,6 +26,7 @@ import com.jack.ai.api.TavilyClient
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.globalAllowed
 import com.jack.ai.data.workMemoryAllowed
+import com.jack.ai.data.isChat
 import com.jack.ai.data.ChatExport
 import com.jack.ai.data.Workspace
 import com.jack.ai.data.Flashcard
@@ -185,7 +186,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun newChat(projectId: String? = null) {
         handoff(_state.value.currentId)
         // 不打断别的对话里正在写的回答：它在后台写完，回去就能看到
-        _state.update { it.copy(currentId = null, draftProjectId = projectId, pending = emptyList()) }
+        _state.update { it.copy(currentId = null, draftProjectId = projectId, draftWork = false, pending = emptyList()) }
+    }
+
+    /** 新对话页上切 Chat / Work：还没发消息时才能切（对话开始后模式固定，换了缓存全断）。 */
+    fun setDraftWork(work: Boolean) {
+        val cur = _state.value.current
+        if (cur != null && cur.messages.isNotEmpty()) return
+        _state.update { it.copy(draftWork = work) }
+        if (cur != null) updateConvQuiet(cur.id) { it.copy(work = work) }
     }
 
     /**
@@ -338,7 +347,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 回答已经结束：后台的事做完了，开一条新回答让 Kavi 接着做。同时在答的太多就等一等。 */
-    internal fun wake(convId: String, text: String, file: java.io.File? = null) {
+    internal fun wake(convId: String, text: String, file: java.io.File? = null, files: List<java.io.File> = emptyList(), handoffTo: String = "") {
         viewModelScope.launch {
             while (jobs.filter { (id, j) -> id != convId && j.isActive }.size >= MAX_PARALLEL) delay(3000)
             jobs[convId]?.takeIf { it.isActive }?.let { reportsOf(convId) += text; return@launch }
@@ -347,7 +356,58 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             startReply(convId, extraUser = text)
             val reply = _state.value.conversations.firstOrNull { it.id == convId }?.messages?.lastOrNull { it.role == "assistant" }
             if (reply != null && file?.exists() == true) attachTo(convId, reply.id, file)
+            if (reply != null) files.filter { it.exists() }.forEach { attachTo(convId, reply.id, it) }
+            if (reply != null && handoffTo.isNotEmpty()) patchMessage(convId, reply.id) { it.copy(handoffTo = handoffTo) }
         }
+    }
+
+    /**
+     * Chat 把大活交给 Work（start_work）：新开一个 Work 对话（同一个项目、同一个记忆空间），交接说明当第一条消息，
+     * 要用的文件拷过去，等有空位就开始做。用户留在 Chat 里；做完由 [reportToChat] 报回来。返回新对话的标题。
+     */
+    internal fun handOffToWork(fromId: String, replyId: String, h: com.jack.ai.tools.WorkHandoff): String? {
+        val from = _state.value.conversations.firstOrNull { it.id == fromId } ?: return null
+        val work = Conversation(projectId = from.projectId, work = true, handoffFrom = fromId, title = h.title,
+            memorySpace = from.memorySpace, useGlobalMemory = from.useGlobalMemory)
+        val app = getApplication<Application>()
+        val src = Workspace.dir(app, Workspace.key(from))
+        val dst = Workspace.dir(app, Workspace.key(work))
+        // 同一个项目共用文件夹，不用拷
+        if (src.canonicalPath != dst.canonicalPath) {
+            dst.mkdirs()
+            h.files.forEach { f -> runCatching { f.copyTo(java.io.File(dst, f.name), overwrite = true) } }
+        }
+        val text = "【从 Chat「${from.title.take(20)}」交过来的】\n\n" + h.brief +
+            (if (h.files.isNotEmpty()) "\n\n带过来的文件：" + h.files.joinToString("、") { it.name } else "")
+        val first = ChatMessage(role = "user", content = text)
+        _state.update { it.copy(conversations = listOf(work.copy(messages = listOf(first))) + it.conversations) }
+        patchMessage(fromId, replyId) { it.copy(handoffTo = work.id) }
+        persist()
+        viewModelScope.launch {
+            // Chat 这条回答还没收尾，算一个；满了等一等
+            while (jobs.filter { (id, j) -> id != work.id && j.isActive }.size >= MAX_PARALLEL) delay(3000)
+            startReply(work.id)
+        }
+        return work.title
+    }
+
+    /**
+     * 交过来的 Work 做完一轮：把结果报回原来的 Chat（叫醒 Kavi 转述，交付的文件挂在那条回答上）。
+     * 只报交接的那件事本身：用户自己在 Work 里接着发的消息不再报，免得两头都花钱。
+     */
+    private fun reportToChat(workId: String, replyId: String) {
+        val work = _state.value.conversations.firstOrNull { it.id == workId } ?: return
+        if (work.handoffFrom.isEmpty() || work.messages.count { it.role == "user" } != 1) return
+        if (_state.value.conversations.none { it.id == work.handoffFrom }) return
+        val m = work.messages.firstOrNull { it.id == replyId } ?: return
+        if (m.error != null || m.content.isBlank()) return
+        // 进行中的目标会在后台接着做，等它做完再说
+        if (work.goal?.status == "active") return
+        val files = m.files.map { java.io.File(it.path) }
+        val text = "【Work report】Work 对话「${work.title}」" + (if (m.asks.isNotEmpty()) "有问题要问用户，要用户去那边回答" else "做完了") + "。它最后说：\n\n" +
+            m.content.trim().takeLast(4000) +
+            (if (m.delivered.isNotEmpty()) "\n\n文件夹里的改动：" + m.delivered.joinToString("、") { "${it.name}（${it.kind}）" } else "")
+        wake(work.handoffFrom, text, files = files, handoffTo = workId)
     }
 
     override fun onCleared() {
@@ -389,11 +449,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 前面的检查都过了才换（没发出去时，输入框的字还留在原对话）。Kavi 结束了这个对话：不再让人自己去点新对话，直接新开一个（同一个项目里）接着发
         _state.value.current?.takeIf { it.closedReason.isNotEmpty() }?.let { closed ->
             handoff(closed.id)
-            _state.update { it.copy(currentId = null, draftProjectId = closed.projectId, toast = "上一个对话已经结束，新开了一个") }
+            _state.update { it.copy(currentId = null, draftProjectId = closed.projectId, draftWork = closed.work, toast = "上一个对话已经结束，新开了一个") }
         }
         var conv = _state.value.current
         if (conv == null) {
-            conv = Conversation(projectId = _state.value.draftProjectId)
+            conv = Conversation(projectId = _state.value.draftProjectId, work = _state.value.draftWork)
             val c = conv
             _state.update { it.copy(conversations = listOf(c) + it.conversations, currentId = c.id) }
         }
@@ -619,8 +679,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 persist()
             }
             var filesDropped = false
-            // Chat 和 Work 合并了：每个对话都能接长任务（花费到上限先问一声、断了自动接着做、压掉旧的大段工具结果）。
-            val work = true
+            // Chat 和 Work 分开了（见 docs/Chat与Work拆分方案.md）：断了自动接着做只有 Work 有；
+            // 花费到上限先问一声、压掉旧的大段工具结果、交付清单两边都有（工具调用次数不设上限，靠花费兜底）。
+            val work = !conv.isChat()
             val workTitle = conv.title
             // 回答期间开前台服务，切到后台也接着跑
             WorkService.start(getApplication(), convId, workTitle, false)
@@ -665,9 +726,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val summarizer = launchThinkSummarizer(settings, convId, reply.id, summaries, seenReasoning, answering, ::steps)
             // 交付清单：先记下对话文件夹现在的样子，答完一比就知道交了哪些文件
             val wsDir = com.jack.ai.data.Workspace.dir(getApplication(), com.jack.ai.data.Workspace.key(conv))
-            val before = if (work) withContext(Dispatchers.IO) { runCatching { com.jack.ai.data.Deliverables.snapshot(wsDir) }.getOrNull() } else null
+            val before = withContext(Dispatchers.IO) { runCatching { com.jack.ai.data.Deliverables.snapshot(wsDir) }.getOrNull() }
             // 出错停下时记下是哪种错，能自动接着做的（网络断了、服务一时忙）就接着做
             var failure: Exception? = null
+            var cancelled = false
             try {
                 // 拼历史要读图、转码，放到后台线程，免得界面卡
                 // 按上一条回答当初一轮轮瘦身的样子重放一遍，追问时前面那一大段和上次发的一样，缓存照样命中（见 ContextSlim.replay）
@@ -684,7 +746,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             session.stopNote = com.jack.ai.data.Quota.message(w) + "。不要再调用工具，直接说明目前做到哪一步、还差什么，额度恢复后可以接着做。"
                         }
                         // 用户已经点了“先停下”就不再问：同一轮里剩下的工具调用直接拦掉
-                        if (work && limit > 0 && spent >= nextLimit && session.maxRounds != 0) {
+                        if (limit > 0 && spent >= nextLimit && session.maxRounds != 0) {
                             if (!MainActivity.visible) com.jack.ai.data.Routines.notify(getApplication(), "work-ask-$convId",
                                 "需要你确认：$workTitle", "这次任务已经花了 ¥%.2f，打开看看要不要继续".format(spent), openChat = convId)
                             val ok = ask(
@@ -708,7 +770,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         patchMessage(convId, reply.id) { it.copy(tokens = it.tokens + total) }
                         val used = ev.endpoint ?: ep
                         core.recordSpend(convId, used, ev.promptTokens, ev.cacheHit, ev.completionTokens, ev.prefix, exact = ev.exactCost)
-                        if (work) {
+                        run {
                             val c = ev.exactCost ?: com.jack.ai.data.Pricing.priceAt(used, System.currentTimeMillis())
                                 ?.let { com.jack.ai.data.Pricing.cost(it, ev.promptTokens, ev.cacheHit ?: 0, ev.completionTokens) } ?: 0.0
                             spent += c
@@ -734,7 +796,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     images = { session.takeImages() },
                     // use_skill 打开了新技能：下一轮把它的工具加上
                     retool = { PromptBuilder.toolSet(settings, skills, conv, project, session.unlocked.toSet()) },
-                    slim = if (work) { msgs -> ContextSlim.slim(msgs) { com.jack.ai.data.Spill.save(wsDir, it) } } else null,
+                    slim = { msgs -> ContextSlim.slim(msgs) { com.jack.ai.data.Spill.save(wsDir, it) } },
                     recovery = Agent.Recovery { tried ->
                         // 先怀疑图片编号失效（过期或被删）：清掉记录，改回内联图片再试一次
                         if (!filesDropped && promptInput.fileIds.isNotEmpty()) {
@@ -769,6 +831,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     patchMessage(convId, reply.id) { it.copy(truncated = true) }
                 }
             } catch (e: CancellationException) {
+                cancelled = true
                 flush()
                 // 用户按的停止：补一段做到哪了（别的原因取消的，比如删对话，不补）
                 if (stopping.remove(convId)) patchMessage(convId, reply.id) { m ->
@@ -826,6 +889,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 compression.maybeAutoCompress(convId)
                 if (failure == null) maybeReviewMemory(convId)
+                // 从 Chat 交过来的 Work：做完报回去（用户按了停止的不报）
+                if (work && !cancelled && conv.handoffFrom.isNotEmpty()) reportToChat(convId, reply.id)
             }
         }
     }

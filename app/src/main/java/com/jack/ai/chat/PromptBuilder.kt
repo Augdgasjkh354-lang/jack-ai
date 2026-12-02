@@ -6,6 +6,8 @@ import com.jack.ai.data.spaceName
 import com.jack.ai.data.slimTools
 import com.jack.ai.data.lightChat
 import com.jack.ai.data.allowsPhone
+import com.jack.ai.data.allowsPhoneControl
+import com.jack.ai.data.isChat
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.Attachments
 import com.jack.ai.data.memory.ChatMemory
@@ -46,6 +48,15 @@ import java.util.Locale
 object PromptBuilder {
     /** 项目资料超过这么多字就不整份放进系统提示词，改成按需检索。 */
     const val PROJECT_INLINE_CHARS = 20_000
+
+    /** Chat 里碰到大活：先用卡片问要不要交给 Work，同意了再 start_work（见 docs/Chat与Work拆分方案.md）。 */
+    const val HANDOFF_RULES = "【Handing off to Work】This is a Chat conversation: talk, think, explain, and handle requests that take a handful of steps right here (a search or two, a file, a document, a chart). " +
+        "Work is a separate mode for long, autonomous jobs: research across many sources, building a dataset, batch work over many files, anything likely to take dozens of tool steps or a long time. " +
+        "Operating other apps on the phone is also only available in Work. " +
+        "When {user} asks for a job like that, call ask_user with one question such as 这件事要做挺久，交给 Work 做吗？ and the options 交给 Work、就在这儿做. " +
+        "If they choose Work, call start_work with a self-contained brief (the goal, what counts as done, the decisions and constraints already settled in this chat, {user}'s preferences) and the files from this conversation's folder it needs; " +
+        "then tell {user} in one line that Work has taken it and will report back here. If they'd rather do it here, do it here. " +
+        "A 【Work report】 message is Work reporting back on a job handed off from here: tell {user} briefly what was done and which files came back, and carry on the conversation from there."
 
     /** 拼历史消息需要的全部输入。sendReasoning：要不要把思考内容原样发回（只有 DeepSeek 开思考时要）。 */
     data class Input(
@@ -185,25 +196,25 @@ object PromptBuilder {
         val all = skills.map { it.id }.toSet()
         // 代码、写作项目开局只带相关的（见 ProjectKind），其余读过做法才带
         val lazy = com.jack.ai.data.lazySkills(project, settings, conv)
-        // 轻量聊天（见 Settings.lightChat）：一直带着的那些做事工具都不带，只留存记忆、翻记录、读对话里的文件、打开技能
+        // 轻量聊天（Chat，见 Settings.lightChat）：一直带着的那些做事工具都不带，只留文件读写、存记忆、翻记录、问题卡片、打开技能
         val light = settings.lightChat(conv, project)
+        // 长任务那一套（目标、并行子任务、工作笔记）只有 Work 有；代码、写作项目里的 Chat 也不带
+        val chat = conv.isChat()
         // 打开的技能要用到的插件一起算打开（见 SkillIds.COMPANIONS）
         val skillIds = SkillIds.withCompanions(all.filter { it !in lazy || it in unlocked }.toSet(), all)
         val web = SkillIds.WEB in skillIds
-        // 用 GPT 时精简：下面几个原本一直带着的大工具，只在用得上的技能打开后才带
-        val slim = settings.slimTools()
+        // 用 GPT 时、Chat 里精简：下面几个原本一直带着的大工具，只在用得上的技能打开后才带
+        val slim = settings.slimTools() || light
         val office = listOf(SkillIds.WORD, SkillIds.PDF, SkillIds.PPT, SkillIds.EXCEL).any { it in skillIds }
         val drafts = listOf(SkillIds.XHS, SkillIds.DOUYIN, SkillIds.XIANYU, SkillIds.REPURPOSE, SkillIds.XHS_VISUAL).any { it in skillIds }
         return buildJsonArray {
             // 文件、表格、提醒的清单直接写在最后一条用户消息前面（见 Input.contextNote），不用专门调工具去列
-            if (light) add(SkillTools.READ_FILE) else { add(SkillTools.READ_FILE); add(SkillTools.WRITE_FILE); add(SkillTools.EDIT_FILE) }
+            add(SkillTools.READ_FILE); add(SkillTools.WRITE_FILE); add(SkillTools.EDIT_FILE)
             if (!light) add(SkillTools.DELETE_FILE)
             if (skills.isNotEmpty()) add(SkillTools.USE_SKILL)
-            if (!light) {
-                SkillTools.GOAL_TOOLS.forEach { add(it) } // 思路来自 deepseek-ai/deepseek-harness packages/goal/tool-goal/，MIT。
-                add(SkillTools.RUN_CODE) // 思路来自 deepseek-ai/deepseek-harness packages/ptc-runtime/，MIT。
-                add(SkillTools.DELEGATE_TASKS)
-            }
+            if (!chat) SkillTools.GOAL_TOOLS.forEach { add(it) } // 思路来自 deepseek-ai/deepseek-harness packages/goal/tool-goal/，MIT。
+            if (!light) add(SkillTools.RUN_CODE) // 思路来自 deepseek-ai/deepseek-harness packages/ptc-runtime/，MIT。
+            if (!chat) add(SkillTools.DELEGATE_TASKS)
             if (web) { add(SkillTools.WEB_SEARCH); add(SkillTools.READ_WEBPAGE) }
             val word = SkillIds.WORD in skillIds
             val pdf = SkillIds.PDF in skillIds
@@ -220,7 +231,7 @@ object PromptBuilder {
             // 和人聊的对话里才有：极端辱骂时结束对话（收件箱里没人对话）
             if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.END_CONVERSATION)
             // 问题卡片：所有和人聊的对话都带着（后台没人点时工具自己回话让它改用文字）
-            if (!light && conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.ASK_USER)
+            if (conv.id != com.jack.ai.data.Retired.FREE_TIME_CONV && conv.id != com.jack.ai.data.INBOX_ID) add(SkillTools.ASK_USER)
             if (!light) add(SkillTools.SELF_CHECK)
             if (settings.phoneFolders.isNotEmpty()) add(SkillTools.PHONE_FILES)
             // 操作其他 App：勾了 App 才有（无障碍没开时工具自己会告诉 Kavi 让用户去开）；代码、写作项目不带
@@ -252,7 +263,7 @@ object PromptBuilder {
             // DeepSeek 的缓存从开头逐字比，改了哪个工具，从它往后才算新的。新版本改工具时只丢最后一截，前面照样命中：
             // 越常改的越往后排（按以往的改动次数），新加的工具也一律加在这一段的末尾，别插到前面去。
             if (SkillIds.LIBRARY in skillIds) add(SkillTools.KNOWLEDGE_BASE)
-            if (settings.phoneApps.isNotEmpty() && com.jack.ai.Edition.phoneControl && project.allowsPhone()) add(SkillTools.PHONE) // 一直给完整的：中途换成完整版会让工具说明变、缓存断
+            if (settings.phoneApps.isNotEmpty() && com.jack.ai.Edition.phoneControl && conv.allowsPhoneControl(project)) add(SkillTools.PHONE) // 一直给完整的：中途换成完整版会让工具说明变、缓存断
             if (SkillIds.BROWSER in skillIds && com.jack.ai.Edition.browser) add(SkillTools.BROWSER)
             if (web) add(SkillTools.DOWNLOAD_FILE)
             if (SkillIds.DESIGN in skillIds) add(SkillTools.DESIGN)
@@ -265,11 +276,13 @@ object PromptBuilder {
             // 「设计」插件被关掉时，打开了「动画短片」也要有（出片用的是同一套引擎，和开关无关）
             if (SkillIds.DESIGN in skillIds || SkillIds.ANIMATION in skillIds) add(SkillTools.MAKE_ANIMATION)
             // 长任务的工作笔记（思路来自 planning-with-files，MIT）
-            if (!light) add(SkillTools.WORK_NOTE)
+            if (!chat) add(SkillTools.WORK_NOTE)
             // 做工具包：试跑、交给用户装
             if (SkillIds.PACK_DEV in skillIds) { add(SkillTools.PACK_TEST); add(SkillTools.PACK_INSTALL) }
             // 工作流：跟着「定时任务」插件
             if (SkillIds.ROUTINE in skillIds) add(SkillTools.WORKFLOW)
+            // Chat 里的大活交给 Work（新开一个 Work 对话去做）
+            if (chat) add(SkillTools.START_WORK)
             // 连接器的工具放最后：增删连接器时前面那一大段工具说明不变，缓存照样命中
             com.jack.ai.data.integrations.Mcp.toolDefs(com.jack.ai.data.integrations.Mcp.active(settings)).forEach { add(it) }
             // 工具包的工具排在最后，理由同上
@@ -411,6 +424,13 @@ object PromptBuilder {
                 "Never for criticism of you, anger at a situation, swearing in passing, disagreement, dark or difficult topics, or venting. Never when {user} seems to be in crisis or might hurt themselves: then stay and help. " +
                 "Ending is final for this conversation only; a new conversation starts fresh, and you don't hold a grudge.")
         }
+        if ("start_work" in names) {
+            parts += "固定说明" to f(HANDOFF_RULES)
+        }
+        if ("search_my_data" in names && conv.isChat()) {
+            parts += "固定说明" to f("【Earlier conversations】When {user} refers to something talked about before (\"that memory plan from before\", \"what we decided last time\"), " +
+                "look up the original with search_my_data (where = chats, or history for earlier in this conversation) before answering, rather than going on summaries or memory alone.")
+        }
         if ("delegate_tasks" in names) {
             parts += "固定说明" to f("【Parallel work】When a task contains several independent pieces of research (e.g. looking into several companies or sources separately), send them out at once with delegate_tasks; it's faster than doing them one by one. Subtasks can research, read and write files in this folder, calculate and create documents. They can't see {user}'s chats, tables, email, calendar or Notion: handle anything private yourself and pass along only what a subtask needs. Coordinate shared filenames; sending email and other external changes stay with you.")
         }
@@ -479,7 +499,8 @@ object PromptBuilder {
             parts += "长期记忆" to f("【Long-term memories about {user}$spaceNote】(~${com.jack.ai.data.memory.MemoryOps.hotTokens(memories)} of ${com.jack.ai.data.memory.MemoryOps.HOT_BUDGET} tokens)\nThings you remembered about {user} earlier. Use them naturally; don't make a point of saying \"I remember\".\n") +
                 memories.joinToString("\n") { "- ${it.text}" }
         }
-        if (settings.memoryEnabled && conv.workMemoryAllowed(project) && workMemory.isNotBlank()) {
+        // 做事经验只给 Work：Chat 用不上，也不把做事的口气带进聊天
+        if (settings.memoryEnabled && !conv.isChat() && conv.workMemoryAllowed(project) && workMemory.isNotBlank()) {
             parts += "工作记忆" to f("【Lessons from past tasks】(shared by every conversation; ~${com.jack.ai.data.memory.MemoryOps.tokensOf(ChatMemory.items(workMemory))} of ${com.jack.ai.data.memory.MemoryOps.FILE_BUDGET} tokens)\n") + workMemory.trim()
         }
         return parts

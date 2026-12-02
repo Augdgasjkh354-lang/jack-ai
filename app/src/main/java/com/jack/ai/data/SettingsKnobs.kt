@@ -86,7 +86,6 @@ object SettingsKnobs {
             get = { it.replyStyle }, set = { s, v -> s.copy(replyStyle = v.trim().take(500)) }),
         Knob("web_search", "联网搜索", "true / false", get = { it.webSearch.toString() }, set = { s, v -> s.copy(webSearch = bool(v)) }),
         Knob("think_summary", "显示思考摘要", "true / false", get = { it.thinkSummary.toString() }, set = { s, v -> s.copy(thinkSummary = bool(v)) }),
-        Knob("gpt_light_chat", "像 ChatGPT 一样聊天（ChatGPT 账号时 Chat 只带聊天用的提示词和工具）", "true / false", get = { it.gptLightChat.toString() }, set = { s, v -> s.copy(gptLightChat = bool(v)) }),
         Knob("summary_collapsed", "回答出来后思考摘要折叠", "true / false", get = { it.summaryCollapsed.toString() }, set = { s, v -> s.copy(summaryCollapsed = bool(v)) }),
         Knob("start_suggestions", "新对话空白页的建议弹幕", "true / false", get = { it.bizStarts.toString() }, set = { s, v -> s.copy(bizStarts = bool(v)) }),
         Knob("memory", "记忆（记住用户的事）", "true / false", ask = true, get = { it.memoryEnabled.toString() }, set = { s, v -> s.copy(memoryEnabled = bool(v)) }),

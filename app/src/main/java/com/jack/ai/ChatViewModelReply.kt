@@ -121,6 +121,8 @@ internal class ReplyToolUi(
 
     override fun endConversation(reason: String) = vm.updateConv(convId) { it.copy(closedReason = reason) }
 
+    override fun startWork(handoff: com.jack.ai.tools.WorkHandoff): String? = vm.handOffToWork(convId, replyId, handoff)
+
     private var progressAt = 0L
     override fun progress(text: String) {
         WorkService.progress(vm.getApplication(), convId, workTitle, text, tasked)

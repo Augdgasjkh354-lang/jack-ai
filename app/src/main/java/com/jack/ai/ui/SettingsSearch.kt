@@ -14,7 +14,7 @@ internal val SETTINGS_TOPICS = listOf(
     SettingsTopic("PROFILE", "个性化", listOf("名字", "称呼", "关于你", "希望 AI 怎么回答", "回答风格", "说话方式", "职业")),
     SettingsTopic("KEY", "DeepSeek API Key", listOf("DeepSeek", "API Key", "余额", "查余额", "语音输入", "转文字", "离线语音识别", "话筒", "朗读", "女声", "男声")),
     SettingsTopic("PROVIDERS", "其他模型服务", listOf("模型服务", "OpenAI", "ChatGPT", "Claude", "Gemini", "Kimi", "通义", "硅基流动", "中转", "免费额度", "添加模型")),
-    SettingsTopic("MODEL", "模型和思考", listOf("模型", "思考", "深度思考", "备用模型", "思考摘要", "折叠思考", "像 ChatGPT 一样聊天", "ChatGPT", "快捷入口", "文案")),
+    SettingsTopic("MODEL", "模型和思考", listOf("模型", "思考", "深度思考", "备用模型", "思考摘要", "折叠思考", "快捷入口", "文案")),
     SettingsTopic("LOCAL", "本地模型", listOf("本地模型", "向量", "离线", "嵌入", "下载模型")),
     SettingsTopic("COMPRESS", "长对话自动压缩", listOf("压缩", "上下文", "长对话", "提要", "token")),
     SettingsTopic("CONNECT", "连接", listOf("联网搜索", "搜索", "Tavily", "Exa", "邮箱", "邮件", "GitHub", "Notion", "微信", "MCP", "连接器", "代理", "VPN", "节点", "订阅", "翻墙"),

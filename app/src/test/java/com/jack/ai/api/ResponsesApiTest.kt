@@ -182,26 +182,43 @@ class ResponsesApiTest {
         assertTrue("Default way of talking" in prompt(settings.copy(model = com.jack.ai.data.MODEL_FLASH)))
     }
 
-    @Test fun lightChatOnlyWhenSwitchedOnInChat() {
+    @Test fun chatIsLightWorkIsFull() {
         val gpt = settings.copy(model = customModelKey("g", "gpt-6.1-sol"))
         val conv = com.jack.ai.data.Conversation()
+        val work = conv.copy(work = true)
         val skills = com.jack.ai.data.BUILTIN_SKILLS
         fun names(s: Settings, c: com.jack.ai.data.Conversation) = com.jack.ai.chat.PromptBuilder.toolSet(s, skills, c, null)!!
             .map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }
-        val light = gpt.copy(gptLightChat = true)
-        assertTrue(light.lightChat(conv, null))
-        assertFalse(gpt.lightChat(conv, null))
-        assertFalse(light.lightChat(conv.copy(work = true), null))
-        assertFalse(light.copy(model = com.jack.ai.data.MODEL_FLASH).lightChat(conv, null))
-        val few = names(light, conv)
-        assertTrue("web_search" in few && "save_memory" in few && "use_skill" in few)
-        assertFalse("run_code" in few || "ask_user" in few || "create_goal" in few || "schedule" in few)
-        assertTrue("run_code" in names(gpt, conv))
+        // 哪个模型都一样：Chat 轻，Work 全
+        for (s in listOf(gpt, settings.copy(model = com.jack.ai.data.MODEL_FLASH))) {
+            assertTrue(s.lightChat(conv, null))
+            assertFalse(s.lightChat(work, null))
+            assertFalse(s.lightChat(conv.copy(id = com.jack.ai.data.INBOX_ID), null))
+            assertFalse(s.lightChat(conv.copy(id = "remote-1"), null))
+            val few = names(s, conv)
+            assertTrue("web_search" in few && "save_memory" in few && "use_skill" in few && "ask_user" in few && "start_work" in few && "write_file" in few)
+            assertFalse("run_code" in few || "create_goal" in few || "delegate_tasks" in few || "work_note" in few || "schedule" in few)
+            val all = names(s, work)
+            assertTrue("run_code" in all && "create_goal" in all && "delegate_tasks" in all)
+            assertFalse("start_work" in all)
+        }
         // 打开技能后工具照常带上
-        assertTrue("schedule" in names(light, conv.copy(skillTools = setOf(com.jack.ai.data.SkillIds.ROUTINE))))
-        val p = com.jack.ai.chat.PromptBuilder.systemPrompt(light, conv, null, com.jack.ai.chat.PromptBuilder.toolSet(light, skills, conv, null), emptyList(), skills)
+        assertTrue("schedule" in names(gpt, conv.copy(skillTools = setOf(com.jack.ai.data.SkillIds.ROUTINE))))
+        val p = com.jack.ai.chat.PromptBuilder.systemPrompt(gpt, conv, null, com.jack.ai.chat.PromptBuilder.toolSet(gpt, skills, conv, null), emptyList(), skills)
         assertFalse("Progress notes" in p || "Tasks: most messages" in p || "【Skills】" in p)
-        assertTrue("When it's more than a chat" in p)
+        assertTrue("When it's more than a chat" in p && "Handing off to Work" in p && "Earlier conversations" in p)
+        val w = com.jack.ai.chat.PromptBuilder.systemPrompt(gpt, work, null, com.jack.ai.chat.PromptBuilder.toolSet(gpt, skills, work, null), emptyList(), skills)
+        assertTrue("Work mode" in w)
+        assertFalse("Handing off to Work" in w)
+    }
+
+    @Test fun phoneControlOnlyInWork() {
+        val s = settings.copy(phoneApps = listOf("com.tencent.mm"))
+        val skills = com.jack.ai.data.BUILTIN_SKILLS
+        fun names(c: com.jack.ai.data.Conversation) = com.jack.ai.chat.PromptBuilder.toolSet(s, skills, c, null)!!
+            .map { it.jsonObject["function"]!!.jsonObject["name"]!!.jsonPrimitive.content }
+        assertFalse("phone" in names(com.jack.ai.data.Conversation()))
+        if (com.jack.ai.Edition.phoneControl) assertTrue("phone" in names(com.jack.ai.data.Conversation(work = true)))
     }
 
     @Test fun gptCompressesBeforeTheLongContextPriceLine() {

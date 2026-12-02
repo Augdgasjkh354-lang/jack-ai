@@ -1,6 +1,7 @@
 package com.jack.ai.tools
 
 import com.jack.ai.data.PlanItem
+import com.jack.ai.data.allowsPhoneControl
 
 import android.app.Application
 import android.content.ActivityNotFoundException
@@ -53,9 +54,6 @@ import com.jack.ai.data.integrations.Mcp
 import com.jack.ai.ui.JackBrowser
 
 /** 工具要改 App 里的数据时找它（由 ChatViewModel 提供）。 */
-/** 一次回答最多调用几轮工具。 */
-const val WORK_MAX_ROUNDS = 500
-
 interface ToolHost {
     val app: Application
     val store: Store
@@ -103,6 +101,8 @@ interface ToolUi {
     fun endConversation(reason: String) {}
     /** 慢的工具（下载大文件）的进度，显示在通知栏上。 */
     fun progress(text: String) {}
+    /** Chat 把大活交给 Work（start_work）：新开 Work 对话开始做，返回它的标题；这里做不了（后台、远程）返回 null。 */
+    fun startWork(handoff: WorkHandoff): String? = null
 }
 
 /**
@@ -129,8 +129,8 @@ class ToolSession(
     val wsDir: File = Workspace.dir(host.app, Workspace.key(conv))
     val wsCache = File(wsDir, ".cache")
 
-    /** 最多调用工具 500 次（Chat 和 Work 合并了，每个对话都可能接长任务；Jack 要能交大任务）。 */
-    var maxRounds = WORK_MAX_ROUNDS
+    /** 工具调用次数不设上限（Jack 定的，Chat 和 Work 都一样）：花费到上限先问一声兜底。设成 0 就是让它停下。 */
+    var maxRounds = Int.MAX_VALUE
     /** 用户在不在（后台任务里是 false）：不在的时候 Kavi 不能改自己。 */
     var interactive = true
     /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。自动续做绝不绕过用户确认。 */
@@ -462,6 +462,8 @@ class ToolSession(
             name == "check_rewrite" -> checkRewrite(args)
             name == "phone_files" -> phoneFiles(args)
             // 用过一次就换成完整说明（下一步起带着，见 SkillIds.PHONE_FULL）
+            // Chat 里不能操作手机（工具列表里也没有；旧记录里调了也拦住）
+            name == "phone" && !conv.allowsPhoneControl(project) -> "这个对话是 Chat，不能操作手机。要操作手机，用 ask_user 问用户要不要交给 Work（start_work）。"
             name == "phone" -> { unlocked.add(SkillIds.PHONE_FULL); phone(args) }
             name == "phone_data" -> phoneData(args)
             name == "notion_search" && SkillIds.NOTION in skillIds -> notionSearch(args)
@@ -489,6 +491,7 @@ class ToolSession(
             name == "facts" -> if (args["action"].text() == "save") saveFact(args) else recallFacts(args)
             name == "end_conversation" && interactive -> endConversation(args)
             name == "ask_user" -> askUser(args)
+            name == "start_work" && interactive -> startWork(args)
             name == "show_draft" -> showDraft(args)
             name == "make_animation" -> makeAnimation(args)
             name == "work_note" -> {

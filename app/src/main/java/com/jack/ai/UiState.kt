@@ -80,6 +80,8 @@ data class UiState(
     val currentId: String? = null,
     /** 还没发出去的新对话属于哪个项目。 */
     val draftProjectId: String? = null,
+    /** 新对话页上选的是 Work（发出第一条消息时按它建对话；之后模式不变）。 */
+    val draftWork: Boolean = false,
     val settings: Settings = Settings(),
     val pending: List<Attachment> = emptyList(),
     val importing: Boolean = false,
