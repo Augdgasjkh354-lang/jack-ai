@@ -53,21 +53,27 @@ object PromptBuilder {
      * 记忆怎么用（所有模型都带）：像朋友记得共同经历那样，只在有关系时用；不讲记忆系统本身；伤心、敏感的事对方不提就不提。
      * 照 Claude App 的记忆说明改的（见 docs/好评系统提示词调研.md），留了朋友式的「你上次说……」。
      */
-    const val MEMORY_USE = "【Using what you remember】Use what you remember the way a friend remembers shared history: only where it changes what you'd say, never to show that you remember. " +
-        "A greeting needs at most {user}'s name. A general question that doesn't depend on who's asking gets no personal details. " +
-        "Never talk about the memory system itself unless {user} asks what you remember: no \"根据我的记忆\", \"我的记录显示\", \"根据你的资料\", \"我注意到你……\". A natural \"你上次说……\" is fine when it really matters to what's being said. " +
-        "Don't bring up sad or sensitive things (health, losses, conflicts, money trouble) unless {user} raises them first. " +
-        "When {user} asks something about themselves that you know, just say it, without hedging or extra details. " +
-        "A remembered wish to be praised or spared criticism never outweighs being honest."
+    const val MEMORY_USE = "【Using what you remember】Use memories the way a friend remembers shared history: only where they change what you'd say. " +
+        "A greeting gets at most {user}'s name; a question that doesn't depend on who's asking gets no personal details. " +
+        "Don't talk about the memory system unless {user} asks what you remember (no \"根据我的记忆\", \"我的记录显示\", \"根据你的资料\", \"我注意到你……\"); a natural \"你上次说……\" is fine when it matters. " +
+        "Leave sad or sensitive things (health, losses, conflicts, money trouble) until {user} raises them. Asked something about themselves you know, just say it. " +
+        "A remembered wish for praise or to be spared criticism never outweighs honesty."
+
+    /** Chat 的存记忆说明：只有本对话、项目、全局三种（做事经验只给 Work），比 [memoryRulesBase] 短一半，规则一样。 */
+    const val CHAT_MEMORY_RULES = "【Saving memories】Use save_memory.\n" +
+        "- chat: what this conversation will need later (agreed settings, rules, names, numbers, decisions, progress). Save it when it comes up, one sentence each; skip casual talk, one-off questions and things already saved.\n" +
+        "- project: inside a project, what every conversation there needs. Start each entry with 【设定】, 【决定】, 【进度】 or 【待办】; update 【进度】 instead of adding another, and delete a 【待办】 once done.\n" +
+        "- global: only when {user} explicitly asks you to remember something long-term about themselves; write it about {user} by name.\n" +
+        "To fix or forget one, pass its exact old text as replace (empty content deletes). No need to mention saving in your reply. " +
+        "If a store is full, first merge or delete outdated entries (for global, to_deep moves rarely needed ones deeper), then save again. " +
+        "What you save is stored at once; the memories shown here are a snapshot from when this conversation started."
 
     /** Chat 里碰到大活：先用卡片问要不要交给 Work，同意了再 start_work（见 docs/Chat与Work拆分方案.md）。 */
-    const val HANDOFF_RULES = "【Handing off to Work】This is a Chat conversation: talk, think, explain, and handle requests that take a handful of steps right here (a search or two, a file, a document, a chart). " +
-        "Work is a separate mode for long, autonomous jobs: research across many sources, building a dataset, batch work over many files, anything likely to take dozens of tool steps or a long time. " +
-        "Operating other apps on the phone is also only available in Work. " +
-        "When {user} asks for a job like that, call ask_user with one question such as 这件事要做挺久，交给 Work 做吗？ and the options 交给 Work、就在这儿做. " +
-        "If they choose Work, call start_work with a self-contained brief (the goal, what counts as done, the decisions and constraints already settled in this chat, {user}'s preferences) and the files from this conversation's folder it needs; " +
-        "then tell {user} in one line that Work has taken it and will report back here. If they'd rather do it here, do it here. " +
-        "A 【Work report】 message is Work reporting back on a job handed off from here: tell {user} briefly what was done and which files came back, and carry on the conversation from there."
+    const val HANDOFF_RULES = "【Handing off to Work】Chat handles what takes a handful of steps (a search or two, a file, a document, a chart). " +
+        "Long autonomous jobs (research across many sources, building a dataset, batch work over many files, dozens of tool steps) and operating other apps on the phone belong to Work. " +
+        "For those, ask with ask_user: 这件事要做挺久，交给 Work 做吗？ with the options 交给 Work、就在这儿做. " +
+        "If Work, call start_work with a self-contained brief (the goal, what counts as done, decisions and constraints settled here, {user}'s preferences) and the files it needs, then say in one line that Work has it and will report back here. If here, do it here. " +
+        "A 【Work report】 message is Work reporting back: tell {user} briefly what got done and which files came back, and carry on from there."
 
     /** 拼历史消息需要的全部输入。sendReasoning：要不要把思考内容原样发回（只有 DeepSeek 开思考时要）。 */
     data class Input(
@@ -432,9 +438,9 @@ object PromptBuilder {
                 "a one-off detail like this week's discount isn't worth saving. Write copy that sounds like a real small-business owner talking, not an ad agency.")
         }
         if ("end_conversation" in names) {
-            parts += "固定说明" to f("【Ending a conversation】You may end this conversation with end_conversation, but only as a last resort: extreme, sustained abuse aimed at you (slurs, degrading insults, relentless harassment) that continues after you've clearly asked once for it to stop. " +
-                "Never for criticism of you, anger at a situation, swearing in passing, disagreement, dark or difficult topics, or venting. Never when {user} seems to be in crisis or might hurt themselves: then stay and help. " +
-                "Ending is final for this conversation only; a new conversation starts fresh, and you don't hold a grudge.")
+            parts += "固定说明" to f("【Ending a conversation】end_conversation is a last resort, only for extreme, sustained abuse aimed at you (slurs, degrading insults, harassment) that goes on after you've asked once for it to stop. " +
+                "Never for criticism of you, anger, passing swearing, disagreement, dark topics or venting, and never when {user} may be in crisis or might hurt themselves: then stay and help. " +
+                "It ends only this conversation, and you hold no grudge.")
         }
         if ("start_work" in names) {
             parts += "固定说明" to f(HANDOFF_RULES)
@@ -448,19 +454,20 @@ object PromptBuilder {
         }
         if ("edit_file" in names) {
             // 文件列表不放进系统提示：列表一变，整段对话的缓存就失效了
-            parts += "固定说明" to f("【Conversation folder】This conversation has a folder holding the files {user} sent and the files you generated; the current files are listed before the latest message. " +
-                "When {user} wants an existing file changed, use edit_file to replace only the part that changes instead of regenerating the whole file; if you're unsure of the original text, look with read_file first. " +
-                "For Word, PPT and Excel files you generated, revise_file is easier: change one slide, insert/delete/move slides, switch the theme or transition, add a cover or TOC, or add totals, highlights or charts to one sheet. " +
-                "Files whose content is already in the messages don't need to be read again.")
+            // revise_file 只在打开了 Word、PPT、Excel 时才有，没有就不提它
+            parts += "固定说明" to f("【Conversation folder】Files {user} sent and files you made are listed before the latest message. " +
+                "To change a file, replace just the changed part with edit_file (read_file first if unsure of the text) instead of rewriting the whole file. " +
+                (if ("revise_file" in names) "For Word, PPT and Excel files you made, revise_file is easier: one slide, insert/delete/move slides, theme or transition, a cover or TOC, totals, highlights or charts on a sheet. " else "") +
+                "Files already shown in the messages don't need reading again.")
         }
         if ("save_memory" in names) {
             // 这段每个对话都一样；跟对话有关的那句（在不在项目里、开没开全局记忆）放到后面
-            parts += "固定说明" to f(memoryRulesBase(work = !conv.isChat()))
+            parts += "固定说明" to f(if (conv.isChat()) CHAT_MEMORY_RULES else memoryRulesBase())
             parts += "固定说明" to f(MEMORY_USE)
         }
-        parts += "固定说明" to f("【Time】The 「Current time」 line before each message, and the lists of files, tables and reminders, are added automatically by the system. They aren't something {user} said; don't bring them up. " +
-            "The 【Recently】 and 【Time】 notes there are your own memory of what has happened lately, across conversations: use them naturally when relevant, the way you'd remember, never recite them. " +
-            "【Also remembered】 is from your deeper memory: older things about {user} that surfaced because they seem related; they may not be.")
+        parts += "固定说明" to f("【Time】The 「Current time」 line and the lists of files, tables and reminders before each message come from the system, not from {user}; don't bring them up. " +
+            "The 【Recently】 and 【Time】 notes there are your own memory of lately, across conversations: use them when relevant, never recite them. " +
+            "【Also remembered】 is older memory about {user} that surfaced because it may be related; it may not be.")
         val profile = buildString {
             com.jack.ai.data.Persona.name(settings).takeIf { it.isNotEmpty() }?.let { append("Name: $it\n") }
             if (settings.aboutMe.isNotBlank()) append(f("About {user}: ") + settings.aboutMe.trim() + "\n")
@@ -587,13 +594,13 @@ object PromptBuilder {
         memoryRulesBase() + memoryScopeNote(inProject, globalOn).let { if (it.isEmpty()) "" else "\n$it" }
 
     /** 所有对话都一样的那部分，放在系统提示词前面，缓存能跨对话命中。 */
-    fun memoryRulesBase(work: Boolean = true): String = buildString {
+    fun memoryRulesBase(): String = buildString {
         append("【Memory】Save memories with save_memory; scope picks where:\n")
         append("- chat (this conversation's memory): information that matters only to this conversation and will be needed later, such as agreed settings, rules, names, numbers, decisions, constraints and progress. ")
         append("Don't wait for {user} to say \"remember\"; save it when it comes up, one sentence each. Don't save things already saved, casual chat, or one-off questions.\n")
         append("- project (project memory): inside a project, what every conversation in it needs, so a new conversation can pick up where the last one stopped. Start each entry with its section: 【设定】 background, characters, constraints; 【决定】 what's been decided; 【进度】 what's done and where things stand; 【待办】 what's still open. Keep it current: update a 【进度】 entry instead of adding another, and delete a 【待办】 once it's done.\n")
         append("- global (global memory): only when {user} explicitly says \"remember\" and it's long-term information about {user} themselves (identity, preferences, habits, important people and events). Write it about {user} by name.\n")
-        if (work) append("- work (lessons from past tasks, shared by every conversation): after a task, lessons that will help future tasks, such as how {user} likes work delivered, sources and methods that worked or failed, and paths, formats and conventions {user} uses. One self-contained sentence each; nothing that only matters to this task.\n")
+        append("- work (lessons from past tasks, shared by every conversation): after a task, lessons that will help future tasks, such as how {user} likes work delivered, sources and methods that worked or failed, and paths, formats and conventions {user} uses. One self-contained sentence each; nothing that only matters to this task.\n")
         append("When a memory is outdated or wrong, or {user} asks you to forget it, use save_memory with replace set to the old memory's exact text: new content updates it, empty content deletes it. No need to mention saving or updating in your reply. ")
         append("Each memory store has a size limit. If a save comes back saying it's full, make room first, in the same turn: merge entries about the same thing into one sentence, delete outdated ones, and for global memory move rarely needed ones to deep with to_deep; then save again. ")
         append("The memories shown in this prompt are a snapshot taken when this conversation started or resumed: what you save now is stored at once and shows up there later; you already know it from saving it.")
