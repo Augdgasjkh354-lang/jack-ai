@@ -329,9 +329,11 @@ class PromptBuilderTest {
         val chat = Conversation()
         val c = PromptBuilder.systemPrompt(settings, chat, null, tools(chat), memories, settings.activeSkills())
         // Chat：口语的说话方式和示范；卡片只用来问要不要交给 Work，填表式的两段规矩不带
-        assertTrue(c.contains("talk the way a friend texts back") && c.contains("今天好累啊"))
+        assertTrue(c.contains("talk the way a friend texts back"))
+        // 不放示范对话：会被照抄、让回答千篇一律
+        assertFalse(c.contains("Like this") || c.contains("今天好累啊"))
         // 默认说话方式（两边都有）：不用「不是…而是」、一次最多一个问题；替用户写的东西按场合写；记忆怎么用
-        listOf("不是技术，而是成本", "at most one question", "not for things you write for", "【Using what you remember】", "根据我的记忆").forEach { k ->
+        listOf("不是 X，而是 Y", "at most one question", "not for things you write for", "【Using what you remember】", "根据我的记忆").forEach { k ->
             assertTrue(k, c.contains(k))
         }
         assertFalse(c.contains("【Asking with cards】") || c.contains("【Business help】"))
