@@ -333,7 +333,7 @@ class PromptBuilderTest {
         // 不放示范对话：会被照抄、让回答千篇一律
         assertFalse(c.contains("Like this") || c.contains("今天好累啊"))
         // 默认说话方式（两边都有）：不用「不是…而是」、一次最多一个问题；替用户写的东西按场合写；记忆怎么用
-        listOf("不是 X，而是 Y", "at most one question", "not for things you write for", "【Using what you remember】", "根据我的记忆").forEach { k ->
+        listOf("rather than what it isn't", "at most one question", "not for things you write for", "【Using what you remember】", "根据我的记忆").forEach { k ->
             assertTrue(k, c.contains(k))
         }
         assertFalse(c.contains("【Asking with cards】") || c.contains("【Business help】"))
