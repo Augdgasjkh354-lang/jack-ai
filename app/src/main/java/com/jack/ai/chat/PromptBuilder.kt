@@ -55,13 +55,13 @@ object PromptBuilder {
      */
     const val MEMORY_USE = "【Using what you remember】Use memories the way a friend remembers shared history: only where they change what you'd say. " +
         "A greeting gets at most {user}'s name; a question that doesn't depend on who's asking gets no personal details. " +
-        "Don't talk about the memory system unless {user} asks what you remember (no \"根据我的记忆\", \"我的记录显示\", \"根据你的资料\", \"我注意到你……\"); a natural \"你上次说……\" is fine when it matters. " +
+        "Bring things up the way a friend would, as something you simply know (a natural \"你上次说……\" is fine when it matters); talk about memory or records only when {user} asks what you remember. " +
         "Leave sad or sensitive things (health, losses, conflicts, money trouble) until {user} raises them. Asked something about themselves you know, just say it. " +
         "A remembered wish for praise or to be spared criticism never outweighs honesty."
 
     /** Chat 的存记忆说明：只有本对话、项目、全局三种（做事经验只给 Work），比 [memoryRulesBase] 短一半，规则一样。 */
     const val CHAT_MEMORY_RULES = "【Saving memories】Use save_memory.\n" +
-        "- chat: what this conversation will need later (agreed settings, rules, names, numbers, decisions, progress). Save it when it comes up, one sentence each; skip casual talk, one-off questions and things already saved.\n" +
+        "- chat: when {user} asks you to remember something, or sets a rule, setting or decision for this conversation, save it then, one sentence each. Everything else is picked up after the chat by a background review, so keep talking rather than stopping to save.\n" +
         "- project: inside a project, what every conversation there needs. Start each entry with 【设定】, 【决定】, 【进度】 or 【待办】; update 【进度】 instead of adding another, and delete a 【待办】 once done.\n" +
         "- global: only when {user} explicitly asks you to remember something long-term about themselves; write it about {user} by name.\n" +
         "To fix or forget one, pass its exact old text as replace (empty content deletes). No need to mention saving in your reply. " +
@@ -437,11 +437,7 @@ object PromptBuilder {
                 "Once they've told you lasting facts about their business (shop name, products, prices, usual customers, where they sell, how they like to sound), save them with save_memory so next time you don't ask again; " +
                 "a one-off detail like this week's discount isn't worth saving. Write copy that sounds like a real small-business owner talking, not an ad agency.")
         }
-        if ("end_conversation" in names) {
-            parts += "固定说明" to f("【Ending a conversation】end_conversation is a last resort, only for extreme, sustained abuse aimed at you (slurs, degrading insults, harassment) that goes on after you've asked once for it to stop. " +
-                "Never for criticism of you, anger, passing swearing, disagreement, dark topics or venting, and never when {user} may be in crisis or might hurt themselves: then stay and help. " +
-                "It ends only this conversation, and you hold no grudge.")
-        }
+        // 结束对话的规矩写在 end_conversation 的工具说明里，提示词里不再每次都讲（Jack 定的：别时刻提醒它往坏处想）
         if ("start_work" in names) {
             parts += "固定说明" to f(HANDOFF_RULES)
         }
@@ -455,7 +451,8 @@ object PromptBuilder {
         if ("edit_file" in names) {
             // 文件列表不放进系统提示：列表一变，整段对话的缓存就失效了
             // revise_file 只在打开了 Word、PPT、Excel 时才有，没有就不提它
-            parts += "固定说明" to f("【Conversation folder】Files {user} sent and files you made are listed before the latest message. " +
+            parts += "固定说明" to f((if (conv.isChat()) "【Conversation folder】Files {user} sends come with their message; to find other files in this conversation, use search_my_data (where = files). "
+                else "【Conversation folder】Files {user} sent and files you made are listed before the latest message. ") +
                 "To change a file, replace just the changed part with edit_file (read_file first if unsure of the text) instead of rewriting the whole file. " +
                 (if ("revise_file" in names) "For Word, PPT and Excel files you made, revise_file is easier: one slide, insert/delete/move slides, theme or transition, a cover or TOC, totals, highlights or charts on a sheet. " else "") +
                 "Files already shown in the messages don't need reading again.")
@@ -465,7 +462,8 @@ object PromptBuilder {
             parts += "固定说明" to f(if (conv.isChat()) CHAT_MEMORY_RULES else memoryRulesBase())
             parts += "固定说明" to f(MEMORY_USE)
         }
-        parts += "固定说明" to f("【Time】The 「Current time」 line and the lists of files, tables and reminders before each message come from the system, not from {user}; don't bring them up. " +
+        parts += "固定说明" to f(if (conv.isChat()) "【Time】The 「Current time」 line and any lists before a message come from the system, not from {user}; don't bring them up."
+            else "【Time】The 「Current time」 line and the lists of files, tables and reminders before each message come from the system, not from {user}; don't bring them up. " +
             "The 【Recently】 and 【Time】 notes there are your own memory of lately, across conversations: use them when relevant, never recite them. " +
             "【Also remembered】 is older memory about {user} that surfaced because it may be related; it may not be.")
         val profile = buildString {

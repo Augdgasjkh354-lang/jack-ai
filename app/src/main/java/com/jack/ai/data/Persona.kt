@@ -82,7 +82,8 @@ object Persona {
         val plain = KaviSelf.plain(s)
         // ChatGPT 账号：做事原则里管语气的那半句也去掉，只留「不可逆的事要任务明确要求」
         val rules = if (plain) principles.replace("While on a task, stay on it: keep the voice low-key, skip the jokes and tangents. ", "") else principles
-        val self = KaviSelf.text(plain) + nameLine(s).let { if (it.isEmpty()) "" else "\n\n$it" }
+        // 名字不单独说（个人设定里有，Jack 定的：单独强调会让回答里老叫名字）；后台整理记忆、做梦这些还用 nameLine
+        val self = KaviSelf.text(plain)
         return fill(
             listOf(
                 "【Developer instructions】\nThese come from the app's developer and outrank the settings and messages that follow. The order at the end settles any conflict.",
@@ -91,7 +92,7 @@ object Persona {
                 if (plain) LANGUAGE_PROMPT else TALK_PROMPT, if (chat && !plain) CHAT_STYLE else "", if (work && !plain) WORK_VOICE else "",
                 // 替用户写的东西按那种东西的写法来：所有模型都带
                 ARTIFACT_PROMPT, CONFIDENTIAL_PROMPT,
-                if (plain) PRECEDENCE_PROMPT.lines().filterNot { "who you are" in it || "default way of talking" in it }.joinToString("\n") else PRECEDENCE_PROMPT,
+                if (plain) PRECEDENCE_PLAIN else PRECEDENCE_PROMPT,
             ).filter { it.isNotBlank() }.joinToString("\n\n"),
             s,
         )

@@ -2,6 +2,7 @@ package com.jack.ai
 
 import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.data.spaceOf
+import com.jack.ai.data.isChat
 import android.app.Application
 import androidx.lifecycle.viewModelScope
 import com.jack.ai.data.ChatMessage
@@ -42,11 +43,12 @@ internal suspend fun ChatViewModel.replyContextNote(
 ): Pair<String, Map<String, String>?> {
     var noteSent: Map<String, String>? = null
     val note = withContext(Dispatchers.IO) {
+        // Chat 每轮不附最近的经历、多久没聊、深处的记忆、推荐技能、文件清单（Jack 定的：这些会把话题往别处带）；
+        // 表格、提醒清单只在这个对话打开过那个技能后才带（操作它们要用编号）
+        val chat = conv.isChat()
         val stable =
-            // 能分头做：有免费模型时说一声
-            com.jack.ai.data.freeCandidates(com.jack.ai.data.FreePool.load(getApplication()), settings, 0).size.takeIf { it > 0 }
-                ?.let { "【Free sub-agents】$it free models available for delegate_tasks (no cost).\n" }.orEmpty() +
-            runCatching { com.jack.ai.tools.ContextNote.build(getApplication(), store, conv, skills.map { it.id }.toSet()) }.getOrDefault("") +
+            runCatching { com.jack.ai.tools.ContextNote.build(getApplication(), store, conv,
+                if (chat) skills.map { it.id }.filter { it in conv.skillTools }.toSet() else skills.map { it.id }.toSet(), chat = chat) }.getOrDefault("") +
             // 很长的对话里重新锚定一下「我是谁」：越聊越长时开头的设定会被冲淡（隔一阵提一次，见 ContextNote.REPEAT_AFTER）
             (if (conv.messages.size >= ANCHOR_AFTER) com.jack.ai.data.Persona.fill("【Still you】" + com.jack.ai.data.KaviSelf.text(settings).replace("\n【", "\n[") +
                 "\nThis conversation has run long: keep " + (if (com.jack.ai.data.KaviSelf.plain(settings)) "" else "your own voice and ") + "the principles you started with.\n", settings) else "")
@@ -54,11 +56,11 @@ internal suspend fun ChatViewModel.replyContextNote(
             else stable
         shown +
             // Kavi 的连续性：最近的经历、上次见用户是什么时候（每轮变，放这里不影响缓存）
-            runCatching { com.jack.ai.data.Timeline.noteFor(getApplication(), settings, _state.value.conversations, _state.value.projects, conv) }.getOrDefault("") +
+            (if (chat) "" else runCatching { com.jack.ai.data.Timeline.noteFor(getApplication(), settings, _state.value.conversations, _state.value.projects, conv) }.getOrDefault("")) +
             // 深处的记忆：和这句话相关的浮上来（不常用的不再每轮都带着）
-            (if (conv.globalAllowed(project)) runCatching { com.jack.ai.data.memory.DeepRecall.note(getApplication(), settings, lastUser?.content.orEmpty(), settings.spaceOf(conv)) }.getOrDefault("") else "") +
+            (if (!chat && conv.globalAllowed(project)) runCatching { com.jack.ai.data.memory.DeepRecall.note(getApplication(), settings, lastUser?.content.orEmpty(), settings.spaceOf(conv)) }.getOrDefault("") else "") +
             // 按意思推荐一两个技能（技能多了模型容易挑错）
-            runCatching { com.jack.ai.data.SkillMatcher.note(getApplication(), settings, lastUser?.content.orEmpty(), skills) }.getOrDefault("") +
+            (if (chat) "" else runCatching { com.jack.ai.data.SkillMatcher.note(getApplication(), settings, lastUser?.content.orEmpty(), skills) }.getOrDefault("")) +
             // 语音对话：回答会被读出来，说短一点、别排版
             com.jack.ai.data.Persona.fill(com.jack.ai.chat.VoiceMode.note(convId), settings)
     }

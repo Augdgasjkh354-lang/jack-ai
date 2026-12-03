@@ -36,12 +36,14 @@ class PersonaTest {
         // 小写的普通词：首字母大写，读起来是名字，不会当成动词
         val have = Persona.devBlock(Settings(userName = "have"), work = false)
         assertTrue(have.contains("Do what Have asks"))
-        assertTrue(have.contains("named \"have\" (written Have below)"))
+        // 对话提示词里不再单独说名字（个人设定里有）；后台整理记忆这些还用 nameLine
+        assertFalse(have.contains("named \"have\""))
+        assertTrue(Persona.nameLine(Settings(userName = "have")).contains("named \"have\" (written Have below)"))
         // 代词、「用户」这类：正文还是 the user，只告诉模型他叫什么
         listOf("you", "I", "我", "用户").forEach { n ->
             val t = Persona.devBlock(Settings(userName = n), work = false)
             assertTrue(n, t.contains("Do what the user asks"))
-            assertTrue(n, t.contains("The user's name is \"$n\""))
+            assertTrue(n, Persona.nameLine(Settings(userName = n)).contains("The user's name is \"$n\""))
         }
         assertEquals("用户", Persona.zh(Settings(userName = "你")))
         assertEquals("小明", Persona.zh(Settings(userName = "小明")))

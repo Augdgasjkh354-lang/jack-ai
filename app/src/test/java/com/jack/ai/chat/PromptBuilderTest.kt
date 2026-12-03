@@ -333,7 +333,7 @@ class PromptBuilderTest {
         // 不放示范对话：会被照抄、让回答千篇一律
         assertFalse(c.contains("Like this") || c.contains("今天好累啊"))
         // 默认说话方式（两边都有）：不用「不是…而是」、一次最多一个问题；替用户写的东西按场合写；记忆怎么用
-        listOf("rather than what it isn't", "at most one question", "not for things you write for", "【Using what you remember】", "根据我的记忆").forEach { k ->
+        listOf("rather than what it isn't", "at most one question", "not for things you write for", "【Using what you remember】", "something you simply know").forEach { k ->
             assertTrue(k, c.contains(k))
         }
         assertFalse(c.contains("【Asking with cards】") || c.contains("【Business help】"))
@@ -376,6 +376,12 @@ class PromptBuilderTest {
         assertTrue("Working principles" in w && "Work mode" in w && "- work (lessons" in w)
         assertFalse("\"work\"" in tool(chat, "save_memory").toString())
         assertTrue("\"work\"" in tool(work, "save_memory").toString())
+        // Chat 不再讲结束对话的规矩、不单独说名字、不主动存记忆、不提每轮的最近和文件清单
+        listOf("【Ending a conversation】", "You're talking with someone named", "Don't wait for", "【Recently】", "listed before the latest message").forEach { k ->
+            assertFalse(k, c.contains(k))
+        }
+        assertTrue(c.contains("background review") && c.contains("where = files"))
+        assertTrue(w.contains("【Recently】") && w.contains("listed before the latest message"))
         // 两种模式的开头各自固定：同一模式不同对话一字不差（缓存跨对话命中）
         val chat2 = Conversation(messages = listOf(user("别的对话")))
         assertEquals(c, PromptBuilder.systemPrompt(settings, chat2, null, tools(chat2), memories, settings.activeSkills()))
