@@ -38,7 +38,7 @@ open class MiniAppActivity : ComponentActivity() {
             else safeFile(this, intent.getStringExtra(EXTRA_PATH))
         val settings = Store(this).loadSettings()
         setContent {
-            JackTheme(settings.themeMode, settings.accent, settings.fontScale, settings.appIcon, settings.fontChoice) {
+            JackTheme(settings.themeMode, settings.accent, settings.fontScale, settings.appIcon, settings.fontChoice, richFx = settings.richMotion) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     if (file == null) Text("这个小工具找不到了（可能对话被删了或文件改了名）。可以回到 Kavi 里重新放一次。", Modifier.padding(androidx.compose.ui.unit.Dp(24f)))
                     else Scaffold(topBar = {

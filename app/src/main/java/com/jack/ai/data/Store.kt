@@ -603,6 +603,7 @@ class Store(context: Context) {
             accent = if (!prefs.getBoolean("monoTheme", false)) { prefs.edit().putBoolean("monoTheme", true).putString("accent", "mono").apply(); "mono" }
                 else prefs.getString("accent", "mono") ?: "mono",
             bubbleAccent = prefs.getBoolean("bubbleAccent", true),
+            richMotion = prefs.getBoolean("richMotion", true),
             appLock = prefs.getBoolean("appLock", false),
             monthlyBudget = prefs.getFloat("monthlyBudget", 0f).toDouble(),
             fullAuthUntil = prefs.getLong("fullAuthUntil", 0L),
@@ -715,6 +716,7 @@ class Store(context: Context) {
             .putString("drawerOrder", json.encodeToString(ListSerializer(String.serializer()), s.drawerOrder))
             .putString("accent", s.accent)
             .putBoolean("bubbleAccent", s.bubbleAccent)
+            .putBoolean("richMotion", s.richMotion)
             .putBoolean("appLock", s.appLock)
             .putString("providers", Secrets.seal(json.encodeToString(ListSerializer(Provider.serializer()), s.providers)))
             .putFloat("monthlyBudget", s.monthlyBudget.toFloat())

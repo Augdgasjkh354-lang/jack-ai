@@ -463,7 +463,8 @@ internal fun InputBar(
             shape = Radii.xl,
             // 浮在消息上面的一个毛玻璃大胶囊：左边加号，中间打字，右边一个圆按钮（话筒 / 发送 / 停止）
             color = Color.Transparent,
-            modifier = Modifier.fillMaxWidth().glass(Radii.xl).tourTarget("input"),
+            // Kavi 在干活：胶囊的边变成一圈缓缓流动的极光，外面晕着柔光（挂在 glass 前面，光才晕得出去）
+            modifier = Modifier.fillMaxWidth().auroraEdge(state.streamingHere, Radii.xl).glass(Radii.xl).tourTarget("input"),
         ) {
             // 加了附件、打字换行时胶囊平滑地长高，不是一下子跳上去
             Column(Modifier.animateContentSize(androidx.compose.animation.core.spring(stiffness = 700f)).padding(6.dp)) {
@@ -642,9 +643,18 @@ internal fun InputBar(
                         text.isBlank() && state.pending.isEmpty() && quote == null -> SendAction.MIC
                         else -> SendAction.SEND
                     }
+                    // 发出去的那一下（开始回答）：按钮那里迸出一圈光环和几颗光点
+                    var launched by remember { androidx.compose.runtime.mutableIntStateOf(0) }
+                    // 换到一个正在回答的对话不算「发出去」；新对话发第一句时对话 id 从无到有，照样算
+                    var was by remember { mutableStateOf(state.currentId to state.streamingHere) }
+                    LaunchedEffect(state.currentId, state.streamingHere) {
+                        val (id, busy) = was
+                        if (state.streamingHere && !busy && (id == state.currentId || id == null)) launched++
+                        was = state.currentId to state.streamingHere
+                    }
                     androidx.compose.animation.AnimatedContent(
                         targetState = action,
-                        modifier = Modifier.pressScale(sendPress, 0.88f),
+                        modifier = Modifier.burst(launched).pressScale(sendPress, 0.88f),
                         transitionSpec = {
                             (androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(160)) +
                                 androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(160), initialScale = 0.6f)) togetherWith

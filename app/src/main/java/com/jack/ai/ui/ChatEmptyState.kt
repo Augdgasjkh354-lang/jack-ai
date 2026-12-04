@@ -187,7 +187,8 @@ internal fun EmptyState(
             greeting() + if (name.isNotEmpty()) "，$name" else "",
             style = MaterialTheme.typography.headlineLarge,
             fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(horizontal = 4.dp),
+            // 一道软边的幕从左往右拉开露出问候，拉完一道虹彩的光从字上掠过
+            modifier = Modifier.padding(horizontal = 4.dp).wipeIn(conv?.id),
         )
         Spacer(Modifier.height(8.dp))
         // 「今天还有 2 个提醒」点一下就去看是哪两个

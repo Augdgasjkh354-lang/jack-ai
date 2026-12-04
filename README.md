@@ -227,6 +227,7 @@ flowchart TB
 - 默认「黑白」强调色，也可以换蓝、绿、紫、橙、红；字体大小可调；颜色只用来做标记（种类、状态），不大面积铺
 - 桌面图标能换：K、对话气泡、月亮（蓝紫渐变），或者原来的那个；App 里的标志跟着变
 - 「记忆」页始终是夜晚的样子：深蓝夜空、星点、月亮色的强调
+- 动态特效（设置 → 外观 →「动效」，默认开）：新对话的空白页顶上一层跟着钟点换颜色的极光在飘（Android 13 起是着色器画的光帘，更老的系统是几团流动的光），星星一闪一闪，夜里偶尔划过流星；问候语像拉开幕布一样露出来，再有一道虹彩的光掠过；Kavi 干活时输入框的边变成一圈缓缓转动的极光、发出去那一下迸出一圈光点；「思考中」「正在搜索」有一道亮带扫过；回答末尾正在写的十几个字从淡到实「洇」出来；自己的消息从输入框那边弹着射上去，Kavi 的回答从虚到实对焦出来；卡片按下去往手指那边微微压下去、亮一下；拉开侧边栏时聊天页往后退、糊开；进出页面像一张张纸叠上去又揭开。关掉或者系统里关了动画，就只留基本的过渡
 - 桌面小组件是半透明的圆角卡片，标题前有彩色小图标块，记账用大数字
 
 ## AI 协同开发与架构分工
@@ -274,7 +275,7 @@ flowchart LR
 
 ## 界面
 
-- 圆角、分类色、动效、触感都收在 `ui/Design.kt`，夜空（记忆页和新对话空白页共用）在 `ui/Sky.kt`。
+- 圆角、分类色、动效、触感都收在 `ui/Design.kt`，夜空和极光（记忆页和新对话空白页共用）在 `ui/Sky.kt`，流光、扫光、倾斜这些特效在 `ui/Fx.kt`（写法和规矩见 [docs/动效与特效.md](docs/动效与特效.md)）。
 - 设计图内置的标题字体是[得意黑 Smiley Sans](https://github.com/atelier-anchor/smiley-sans)（atelierAnchor，SIL Open Font License 1.1，见 [third-party/fonts](third-party/fonts)）；其余设计字体运行时从 jsDelivr 上的 Fontsource 和 lxgw-wenkai-webfont 下载，都是 SIL OFL 1.1。
 - 代码用的等宽字体是 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono)（Copyright 2020 The JetBrains Mono Project Authors，SIL Open Font License 1.1），只带了英文和符号的子集。
 

@@ -443,6 +443,8 @@ data class Settings(
     val accent: String = "mono",
     /** 自己发的消息气泡用主题色（关了是灰色气泡）。 */
     val bubbleAccent: Boolean = true,
+    /** 动态特效（设置 → 外观）：会动的天空、Kavi 干活时输入框的流光、卡片跟着手指倾斜这些。关了只留基本的过渡。 */
+    val richMotion: Boolean = true,
     val appLock: Boolean = false,
     /** 用户自己加的模型服务（Kimi、通义、OpenRouter 等 OpenAI 兼容的，和 Claude、Gemini 原生接口）。 */
     val providers: List<Provider> = emptyList(),

@@ -368,16 +368,20 @@ fun AssistantMessage(
             Spacer(Modifier.height(14.dp))
         }
         // 回答按打字的节奏柔和地放出来（思考框照原速）；按段渲染，写完的段落不再重排
-        val shown = rememberRevealedText(msg.id, msg.content, streaming)
+        val revealed = rememberRevealedInk(msg.id, msg.content, streaming)
+        val shown = revealed.text
         if (shown.isNotEmpty()) {
             // 长按选字：弹出的菜单里有「引用」，选的那段放到输入框上面接着问（写完才能引）
             QuoteSelection(onQuote.takeIf { !streaming }) {
+                // 正在写：末尾几个字是洇出来的（墨迹）
+                androidx.compose.runtime.CompositionLocalProvider(LocalInkTail provides revealed.tail) {
                 MarkdownBlocks(
                     markdown = shown,
                     color = colors.onSurface,
                     codeBackground = colors.surfaceVariant,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                }
             }
         } else if (streaming && msg.reasoning.isEmpty() && msg.searches.isEmpty()) {
             // 只在什么都还没有的最开始亮这颗星；有了工具框，转圈挪到工具框的标题上，不再一会儿出一会儿没
@@ -474,8 +478,9 @@ fun AssistantMessage(
             Box(Modifier.padding(top = 10.dp).height(34.dp), contentAlignment = Alignment.CenterStart) { BreathingStar() }
         }
         if (!streaming) {
+            // 刚写完（眼看着写出来的）：那排按钮从星星的位置轻轻浮上来，不是一下冒出来
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(top = 10.dp)) {
+                modifier = Modifier.padding(top = 10.dp).then(if (wasLive[0]) Modifier.appear(rise = 8) else Modifier)) {
                 if (msg.content.isNotEmpty()) {
                     // 复制后图标变成对勾一会儿，不再弹一条提示
                     var copied by remember { mutableStateOf(false) }

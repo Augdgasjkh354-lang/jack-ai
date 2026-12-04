@@ -156,11 +156,15 @@ fun MarkdownBlocks(
             blocks.forEachIndexed { i, b ->
                 androidx.compose.runtime.key(i) {
                     val table = remember(b) { parseTable(b) }
+                    // 墨迹只在最后一段（正在写的那段）
+                    val ink = LocalInkTail.current
+                    androidx.compose.runtime.CompositionLocalProvider(LocalInkTail provides if (i == blocks.lastIndex) ink else 0f) {
                     when {
                         table != null -> MarkdownTable(table, Modifier.fillMaxWidth())
                         // 公式只有 Markwon 画得了；其余都用 Compose 画，输出时字和框不会错位
                         hasMath(b) -> MarkdownText(b, color, codeBackground, Modifier.fillMaxWidth(), textSizeSp)
                         else -> ComposeMarkdown(b, color, codeBackground, Modifier.fillMaxWidth(), textSizeSp)
+                    }
                     }
                 }
             }

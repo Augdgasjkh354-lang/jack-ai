@@ -288,6 +288,8 @@ fun ChatScreen(
         val glass = remember { dev.chrisbanes.haze.HazeState() }
         androidx.compose.runtime.CompositionLocalProvider(LocalGlass provides glass, LocalBubbleAccent provides state.settings.bubbleAccent) {
         Scaffold(
+            // 侧边栏拉开时，聊天页往后退、糊开
+            modifier = Modifier.drawerDepth(drawerState),
             containerColor = bg,
             snackbarHost = { KaviSnackbarHost(snackbar) },
             topBar = {
@@ -641,9 +643,10 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                 // 隔了一阵的消息前面：居中一行灰色小字的时间（第一条也有，知道是哪天聊的）
                 if (timeBreak(conv.messages.getOrNull(mi - 1), msg)) item(key = "t" + msg.id) { TimeStamp(msg.createdAt) }
                 item(key = msg.id) {
-                    // 刚发出去、刚开始回的消息：从下面浮上来；打开对话时已有的、滑出去再滑回来的都不播
+                    // 刚发出去、刚开始回的消息：自己的从输入框那边弹着「射」上来，Kavi 的从虚到实「对焦」出来；
+                    // 打开对话时已有的、滑出去再滑回来的都不播
                     val fresh = remember { msg.id !in seen }.also { seen += msg.id }
-                    Box(Modifier.animateItem().then(if (fresh) Modifier.appear(rise = if (msg.role == "user") 28 else 10) else Modifier)) {
+                    Box(Modifier.animateItem().then(if (!fresh) Modifier else if (msg.role == "user") Modifier.launchIn() else Modifier.focusIn())) {
                         if (msg.role == "user") {
                             UserBubble(msg, onDelete = { vm.deleteFrom(msg.id).let { if (it > 0) onDeleted(it) } }, onEdit = { onEdit(msg) },
                                 editing = msg.id == editingId, onSwitch = { k -> vm.switchBranch(msg.id, k) })

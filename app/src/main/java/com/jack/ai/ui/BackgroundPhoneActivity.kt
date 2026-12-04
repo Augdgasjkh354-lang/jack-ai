@@ -39,7 +39,7 @@ class BackgroundPhoneActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val settings = Store(this).loadSettings()
         setContent {
-            JackTheme(settings.themeMode, settings.accent, settings.fontScale, settings.appIcon, settings.fontChoice) {
+            JackTheme(settings.themeMode, settings.accent, settings.fontScale, settings.appIcon, settings.fontChoice, richFx = settings.richMotion) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) { BackgroundScreen() }
             }
         }

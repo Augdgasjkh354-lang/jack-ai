@@ -111,7 +111,8 @@ internal fun ProgressSteps(steps: List<com.jack.ai.data.ThinkStep>, busy: Boolea
         ) {
             Icon(AppIcons.Brain, null, Modifier.size(15.dp), tint = colors.onSurfaceVariant)
             Spacer(Modifier.size(6.dp))
-            Text(if (busy) "思考中" else "思考摘要 · ${steps.size} 步", style = MaterialTheme.typography.labelLarge, color = colors.onSurfaceVariant)
+            Text(if (busy) "思考中" else "思考摘要 · ${steps.size} 步", style = MaterialTheme.typography.labelLarge,
+                color = if (busy && richFx()) colors.onSurface else colors.onSurfaceVariant, modifier = Modifier.shimmer(busy))
             if (!busy) Chevron(show, Modifier.size(18.dp), tint = colors.outline)
         }
         androidx.compose.animation.AnimatedVisibility(show) {
@@ -159,8 +160,9 @@ internal fun ThinkingBox(reasoning: String, thinking: Boolean) {
                 Text(
                     if (thinking) "思考中…" else "已深度思考",
                     style = MaterialTheme.typography.labelLarge,
-                    color = colors.onSurfaceVariant,
-                    modifier = Modifier.weight(1f, fill = expanded || thinking),
+                    // 想着的时候一道亮带从字上扫过去
+                    color = if (thinking && richFx()) colors.onSurface else colors.onSurfaceVariant,
+                    modifier = Modifier.weight(1f, fill = expanded || thinking).shimmer(thinking),
                 )
                 Spacer(Modifier.size(4.dp))
                 Chevron(expanded, Modifier.size(18.dp))
@@ -214,10 +216,10 @@ internal fun SearchBox(searches: List<SearchRecord>, busy: Boolean = false) {
                     else if (sources.isEmpty() || searches.all { isOther(it.query) }) "用了 ${searches.size} 次工具"
                     else "用了 ${searches.size} 次工具 · 参考 ${sources.size} 个来源",
                     style = MaterialTheme.typography.labelLarge,
-                    color = colors.onSurfaceVariant,
+                    color = if (spinning && richFx()) colors.onSurface else colors.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = expanded || spinning),
+                    modifier = Modifier.weight(1f, fill = expanded || spinning).shimmer(spinning),
                 )
                 Spacer(Modifier.size(4.dp))
                 Chevron(expanded, Modifier.size(18.dp))
@@ -324,7 +326,8 @@ internal fun ToolTimeline(searches: List<SearchRecord>, busy: Boolean) {
     WorkCard {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp)) {
             Text("执行记录", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            if (busy && searches.none { it.pending }) Text("接着想…", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            if (busy && searches.none { it.pending }) Text("接着想…", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,
+                modifier = Modifier.shimmer(true))
             else Text("${searches.size} 步", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
         }
         if (digest.isNotEmpty()) Text(digest, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant,

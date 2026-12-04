@@ -65,6 +65,8 @@ object SettingsKnobs {
             get = { "%.2f".format(it.fontScale) }, set = { s, v -> s.copy(fontScale = num(v, 0.85..1.3).toFloat()) }),
         Knob("bubble_accent", "自己的消息气泡用主题色", "true / false",
             get = { it.bubbleAccent.toString() }, set = { s, v -> s.copy(bubbleAccent = bool(v)) }),
+        Knob("rich_motion", "动态特效（会动的天空、干活时输入框的流光、卡片随手指倾斜）", "true / false",
+            get = { it.richMotion.toString() }, set = { s, v -> s.copy(richMotion = bool(v)) }),
         Knob("tab_bar", "底栏放哪几格（聊天固定在第一个；资料里有资料库、文件、表格、下载，记忆里有复习卡片，工具箱里有技能、小工具、游戏）", "最多 4 个，逗号隔开：" + TABS.entries.joinToString("、") { "${it.key}（${it.value}）" },
             get = { (it.tabBar ?: listOf("data", "memory", "browser", "routines")).map { id -> OLD_TABS[id] ?: id }.distinct().joinToString(",") },
             set = { s, v ->

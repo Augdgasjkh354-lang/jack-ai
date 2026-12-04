@@ -9,6 +9,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.animation.core.animateFloat
@@ -167,15 +169,28 @@ object Motion {
     const val PAGE = 280
 }
 
-/** 整页切换：进一页时新页从右边滑进来一小段、淡入，旧页稍稍退后；返回时反过来。 */
-fun pageTransition(forward: Boolean): ContentTransform {
-    val move = tween<IntOffset>(Motion.PAGE, easing = FastOutSlowInEasing)
+/**
+ * 整页切换：进一页时新页从右边弹着滑进来、淡入，旧页往后沉（缩小一点、变淡），像一张张纸叠上去；返回时反过来，
+ * 上面那页滑走，下面那页从后面浮回来。位移用弹簧，切到一半又返回也接得上。[depth] 是切过去以后的页数，越深的页叠得越上面。
+ */
+fun pageTransition(forward: Boolean, depth: Int = 0): ContentTransform {
+    val move = spring<IntOffset>(dampingRatio = 0.86f, stiffness = 420f, visibilityThreshold = IntOffset(1, 1))
     val fade = tween<Float>(Motion.PAGE)
-    val quick = tween<Float>(Motion.QUICK)
+    val quick = tween<Float>(Motion.NORMAL)
+    val sink = spring<Float>(dampingRatio = 1f, stiffness = 420f)
     return if (forward) {
-        (slideInHorizontally(move) { it / 6 } + fadeIn(fade)) togetherWith (slideOutHorizontally(move) { -it / 14 } + fadeOut(quick))
+        ContentTransform(
+            slideInHorizontally(move) { it / 4 } + fadeIn(fade),
+            scaleOut(sink, targetScale = 0.94f) + fadeOut(quick),
+            targetContentZIndex = depth.toFloat(),
+        )
     } else {
-        (slideInHorizontally(move) { -it / 14 } + fadeIn(fade)) togetherWith (slideOutHorizontally(move) { it / 6 } + fadeOut(quick))
+        ContentTransform(
+            scaleIn(sink, initialScale = 0.94f) + fadeIn(fade),
+            slideOutHorizontally(move) { it / 4 } + fadeOut(quick),
+            // 按层数叠：返回时被关掉的那页（更深一层）在上面滑走，下面那页从后面浮上来
+            targetContentZIndex = depth.toFloat(),
+        )
     }
 }
 
@@ -216,7 +231,8 @@ fun Card(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    androidx.compose.material3.Card(onClick, modifier.pressScale(press, 0.98f), enabled, shape, colors ?: cardColors(),
+    // 按下去往手指那边微微压下去、亮一下（特效关了就只缩一下）
+    androidx.compose.material3.Card(onClick, modifier.pressTilt(press, shape, 0.98f), enabled, shape, colors ?: cardColors(),
         border = border ?: if (colors == null) cardEdge() else null, interactionSource = press, content = content)
 }
 
@@ -238,13 +254,34 @@ fun Chevron(expanded: Boolean, modifier: Modifier = Modifier, tint: Color = Mate
 /**
  * Kavi 在忙的那颗「星」：一个带光晕的小点，慢慢地一明一暗。
  * 等回答、正在写的时候用它，不用转圈。
+ * 开着「动态特效」时是一颗四角星芒：慢慢转、一胀一缩，光晕在几种极光色之间流转，旁边一颗小星和它此起彼伏地闪。
  */
 @Composable
 fun BreathingStar(modifier: Modifier = Modifier, size: Dp = 18.dp, color: Color = MaterialTheme.colorScheme.onSurface) {
     val t = rememberInfiniteTransition(label = "star")
     val pulse by t.animateFloat(0f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "beat")
+    val rich = richFx()
     // 系统关了动画：停在亮着的样子，不一直闪
     val beat = if (reduceMotion()) 0.7f else pulse
+    if (rich) {
+        val turn by t.animateFloat(0f, 360f, infiniteRepeatable(tween(7000, easing = androidx.compose.animation.core.LinearEasing)), label = "turn")
+        val hue by t.animateFloat(0f, 1f, infiniteRepeatable(tween(4200, easing = androidx.compose.animation.core.LinearEasing)), label = "hue")
+        val glows = auroraColors()
+        Canvas(modifier.size(size)) {
+            val c = Offset(this.size.width / 2, this.size.height / 2)
+            val r = this.size.minDimension / 2
+            // 光晕的颜色在几种极光色之间慢慢过渡
+            val f = hue * glows.size
+            val i = f.toInt() % glows.size
+            val glow = androidx.compose.ui.graphics.lerp(glows[i], glows[(i + 1) % glows.size], f - f.toInt())
+            drawCircle(Brush.radialGradient(listOf(glow.copy(alpha = 0.22f + 0.28f * beat), Color.Transparent), c, r), r, c)
+            drawSparkle(c, r * (0.52f + 0.14f * beat), color, glow, alpha = 0.75f + 0.25f * beat, turn = turn * 0.25f)
+            // 右上角的小星：大星暗的时候它亮
+            val small = Offset(c.x + r * 0.62f, c.y - r * 0.62f)
+            drawSparkle(small, r * 0.2f * (0.4f + 0.6f * (1f - beat)), color, glow, alpha = 0.9f * (1f - beat))
+        }
+        return
+    }
     Canvas(modifier.size(size)) {
         val c = Offset(this.size.width / 2, this.size.height / 2)
         val r = this.size.minDimension / 2

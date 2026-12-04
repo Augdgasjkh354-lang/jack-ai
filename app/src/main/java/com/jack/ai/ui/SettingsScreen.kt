@@ -19,6 +19,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Lock
@@ -427,6 +428,18 @@ fun SettingsScreen(
                 SectionTitle("模式")
                 CheckList(ThemeMode.entries.map { it.label }, ThemeMode.entries.indexOf(settings.themeMode)) { i ->
                     vm.updateSettings { it.copy(themeMode = ThemeMode.entries[i]) }
+                }
+                SectionTitle("动效")
+                Section {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("动态特效", style = MaterialTheme.typography.bodyLarge)
+                            Text("会飘的极光和星空、Kavi 干活时输入框的流光、卡片跟着手指倾斜。关了只留基本的过渡，更省电",
+                                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(settings.richMotion, { on -> vm.updateSettings { it.copy(richMotion = on) } })
+                    }
                 }
                 SectionTitle("字体")
                 Section { FontPicker(vm, settings.fontChoice) }

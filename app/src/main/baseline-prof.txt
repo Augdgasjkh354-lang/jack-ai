@@ -79,6 +79,10 @@ HSPLcom/jack/ai/ui/MotionKitKt*;->**(**)**
 Lcom/jack/ai/ui/MotionKitKt*;
 HSPLcom/jack/ai/ui/SkyKt*;->**(**)**
 Lcom/jack/ai/ui/SkyKt*;
+HSPLcom/jack/ai/ui/FxKt*;->**(**)**
+Lcom/jack/ai/ui/FxKt*;
+HSPLcom/jack/ai/ui/TurningSweep;->**(**)**
+Lcom/jack/ai/ui/TurningSweep;
 HSPLcom/jack/ai/ui/GoalBarKt*;->**(**)**
 Lcom/jack/ai/ui/GoalBarKt*;
 HSPLcom/jack/ai/ui/ToolDigestKt*;->**(**)**

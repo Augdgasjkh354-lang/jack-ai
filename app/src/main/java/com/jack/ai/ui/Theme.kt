@@ -142,7 +142,8 @@ val ACCENTS = listOf(
 )
 
 @Composable
-fun JackTheme(mode: ThemeMode, accent: String = "mono", fontScale: Float = 1f, appIcon: String = "k", font: String = "", content: @Composable () -> Unit) {
+fun JackTheme(mode: ThemeMode, accent: String = "mono", fontScale: Float = 1f, appIcon: String = "k", font: String = "",
+              richFx: Boolean = true, content: @Composable () -> Unit) {
     val dark = isDark(mode)
     val a = ACCENTS.firstOrNull { it.id == accent } ?: ACCENTS.first()
     val (p, c, on) = if (dark) a.dark else a.light
@@ -167,6 +168,7 @@ fun JackTheme(mode: ThemeMode, accent: String = "mono", fontScale: Float = 1f, a
         LocalAppIcon provides appIcon,
         AppFonts.LocalFamily provides family,
         AppFonts.LocalTypeface provides typeface,
+        LocalRichFx provides richFx,
     ) {
         MaterialTheme(
             colorScheme = colors,

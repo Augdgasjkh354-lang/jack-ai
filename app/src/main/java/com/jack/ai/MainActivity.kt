@@ -368,7 +368,7 @@ class MainActivity : FragmentActivity() {
                 }
             }
 
-            JackTheme(state.settings.themeMode, state.settings.accent, state.settings.fontScale, state.settings.appIcon, state.settings.fontChoice) {
+            JackTheme(state.settings.themeMode, state.settings.accent, state.settings.fontScale, state.settings.appIcon, state.settings.fontChoice, richFx = state.settings.richMotion) {
                 if (locked && state.settings.appLock) {
                     LockScreen(onUnlock = ::unlock)
                 } else {
@@ -470,7 +470,7 @@ class MainActivity : FragmentActivity() {
                     transitionSpec = {
                         if (jump) androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220)) togetherWith
                             androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160))
-                        else com.jack.ai.ui.pageTransition(forward)
+                        else com.jack.ai.ui.pageTransition(forward, stack.size)
                     },
                     modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
                     label = "page",

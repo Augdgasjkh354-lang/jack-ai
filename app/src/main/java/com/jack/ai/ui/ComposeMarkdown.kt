@@ -165,15 +165,19 @@ internal fun ComposeMarkdown(block: String, color: Color, codeBackground: Color,
     val parts = remember(block) { parseParts(block) }
     val body = TextStyle(color = color, fontSize = textSizeSp.sp, lineHeight = (textSizeSp * 1.6f).sp, letterSpacing = 0.02.em, fontFamily = AppFonts.LocalFamily.current)
     val accent = colors.primary
+    // 正在写的那段：最后一部分的末尾几个字从淡到实（墨迹，见 StreamReveal）
+    val ink = LocalInkTail.current
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        parts.forEach { p ->
+        parts.forEachIndexed { pi, p ->
+            val tail = if (pi == parts.lastIndex) ink else 0f
+            fun md(text: String, c: Color = color) = inlineMarkdown(text, codeBackground, accent).inkTail(c, tail)
             when (p) {
-                is MdPart.Para -> Text(inlineMarkdown(p.text, codeBackground, accent), style = body)
+                is MdPart.Para -> Text(md(p.text), style = body)
                 is MdPart.Heading -> {
                     // 标题粗一点、大一点，和正文拉开层级（一级、二级用粗体）
                     val scale = listOf(1.35f, 1.2f, 1.08f, 1f, 1f, 1f)[p.level - 1]
                     Text(
-                        inlineMarkdown(p.text, codeBackground, accent),
+                        md(p.text),
                         style = body.copy(fontSize = (textSizeSp * scale).sp, lineHeight = (textSizeSp * scale * 1.4f).sp,
                             fontWeight = if (p.level <= 2) FontWeight.Bold else FontWeight.SemiBold, letterSpacing = 0.sp),
                         modifier = Modifier.padding(top = if (p.level <= 2) 8.dp else 4.dp),
@@ -199,12 +203,12 @@ internal fun ComposeMarkdown(block: String, color: Color, codeBackground: Color,
                     if (title != null) Column(Modifier.weight(1f)) {
                         // 「**小标题**：说明」：小标题单独一行加粗，说明换行用浅一点的字
                         Text(inlineMarkdown(title, codeBackground, accent), style = body.copy(fontWeight = FontWeight.SemiBold))
-                        Text(inlineMarkdown(rest, codeBackground, accent), style = body.copy(color = colors.onSurfaceVariant))
-                    } else Text(inlineMarkdown(p.text, codeBackground, accent), style = body, modifier = Modifier.weight(1f))
+                        Text(md(rest, colors.onSurfaceVariant), style = body.copy(color = colors.onSurfaceVariant))
+                    } else Text(md(p.text), style = body, modifier = Modifier.weight(1f))
                 }
                 is MdPart.Quote -> Row(Modifier.height(IntrinsicSize.Min)) {
                     Box(Modifier.width(3.dp).fillMaxHeight().clip(RoundedCornerShape(2.dp)).background(colors.outlineVariant))
-                    Text(inlineMarkdown(p.text, codeBackground, accent), style = body.copy(color = color.copy(alpha = 0.8f)),
+                    Text(md(p.text, color.copy(alpha = 0.8f)), style = body.copy(color = color.copy(alpha = 0.8f)),
                         modifier = Modifier.padding(start = 12.dp))
                 }
                 is MdPart.Code -> Column(Modifier.fillMaxWidth().clip(Radii.s).background(codeBackground)) {
