@@ -5,8 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import androidx.documentfile.provider.DocumentFile
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import com.jack.ai.data.integrations.ToolSizes
 import com.jack.ai.data.PhoneFolder
@@ -69,10 +67,11 @@ object PhoneFiles {
         return folder to d
     }
 
-    private val TIME = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA)
+    // 几个对话、并行子任务会同时列文件：SimpleDateFormat 不能多线程共用（会串出错的日期），用 java.time 的
+    private val TIME = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.CHINA)
 
     fun line(d: DocumentFile, path: String): String =
-        if (d.isDirectory) "$path/" else "$path｜${ToolSizes.text(d.length())}｜${TIME.format(Date(d.lastModified()))}"
+        if (d.isDirectory) "$path/" else "$path｜${ToolSizes.text(d.length())}｜${TIME.format(java.time.Instant.ofEpochMilli(d.lastModified()).atZone(java.time.ZoneId.systemDefault()))}"
 
     /** 列一层（文件夹在前，新的在前），最多 limit 条。 */
     fun list(ctx: Context, folders: List<PhoneFolder>, path: String, limit: Int = 200): String {

@@ -36,9 +36,10 @@ internal object BrowserCdp {
 
     private val transport = DirectTransport()
     private val endpoint get() = DevtoolsSocket.name(Process.myPid())
-    private val sessions = mutableMapOf<Int, CdpSession>()
-    private val targets = mutableMapOf<Int, String>()
-    private val locks = mutableMapOf<Int, Mutex>()
+    // 主线程（disable、关标签页）和工具所在的后台线程都会改这几张表：用并发表，主线程遍历时后台插入不会抛 ConcurrentModificationException
+    private val sessions = ConcurrentHashMap<Int, CdpSession>()
+    private val targets = ConcurrentHashMap<Int, String>()
+    private val locks = ConcurrentHashMap<Int, Mutex>()
     private data class AxRef(
         val backendId: Int, val ownerId: Int?, val kind: String, val label: String,
         val tag: String, val type: String, val hits: Set<Int>, val frameId: String,
@@ -75,8 +76,8 @@ internal object BrowserCdp {
     private fun disable() {
         if (!debuggingOn) return
         BrowserNetwork.detachAll()
-        sessions.values.forEach { it.close() }
-        sessions.clear()
+        // 一个个取出来再关：遍历和清空之间新放进来的也会被关掉，不会只清掉不关
+        sessions.keys.toList().forEach { sessions.remove(it)?.close() }
         targets.clear()
         WebView.setWebContentsDebuggingEnabled(false)
         debuggingOn = false

@@ -146,7 +146,7 @@ object FreePool {
                 val listed = try { client.listModels(p.baseUrl, p.apiKey, p.workspaceId) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { errors += "${p.name}：${e.message ?: "获取模型列表失败"}"; null }
                 if (listed == null) { found += old.models.filter { it.providerId == p.id && it.exhaustedAt != 0L }; continue }
                 anyListed = true
-                for ((model, _) in listed.second.filter { isChatModel(it.first) && (freePrices == null || it.first in freePrices) }) {
+                for ((model, _) in listed.second.filter { isChatModel(it.first) && it.first in freePrices }) {
                     val body = buildJsonObject {
                         // Qwen3 这类开源模型非流式调用要关掉思考，否则报错，会被误判成不能用
                         put("model", model); put("max_tokens", 1); put("stream", false); put("enable_thinking", false)
@@ -157,10 +157,9 @@ object FreePool {
                         sharedHttp.newCall(request).execute().use { resp ->
                             val text = resp.body?.string()
                             when (probeResult(resp.isSuccessful, text)) {
-                                // 只有价格页能核对的服务（硅基流动）才把「调通了」当免费；没价格页核对的服务，
-                                // 调通了也可能是付费模型在扣余额，只有明确标着「仅免费额度」的才算免费
+                                // 能走到这里的都是价格页核对过的免费模型（硅基流动），调通了就算能用
                                 2 -> FreeModel(p.id, model, now, listed.first)
-                                1 -> if (freePrices != null) FreeModel(p.id, model, baseUrl = listed.first) else null
+                                1 -> FreeModel(p.id, model, baseUrl = listed.first)
                                 else -> null
                             }
                         }

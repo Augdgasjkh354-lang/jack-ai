@@ -55,7 +55,9 @@ object HelperProcess {
             Log.e(TAG, "no nonce on stdin")
             exitProcess(2)
         }
-        // ShellContext 自建 ActivityThread 时要有主线程 Looper
+        // ShellContext 自建 ActivityThread 时要有主线程 Looper。app_process 起的进程没有系统替它建，只能自己调
+        // （普通 App 里这个方法标了过时，是因为系统已经建好了）
+        @Suppress("DEPRECATION")
         Looper.prepareMainLooper()
         val service = ShellService(allowedUid = appUid)
         // 上次在静音中被杀、没来得及恢复的 App,先把声音还回去

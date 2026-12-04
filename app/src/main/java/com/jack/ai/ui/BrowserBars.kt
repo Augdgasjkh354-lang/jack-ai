@@ -3,7 +3,7 @@ package com.jack.ai.ui
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Search
@@ -171,7 +171,7 @@ internal fun BrowserActivity.MenuSheet() {
                 Tile(Icons.Default.Star, if (marked) "已加书签" else "加书签", has, marked) {
                     b.toggleMark(); b.notice = if (!marked) "已加入书签，起始页能看到" else "已移出书签"
                 },
-                Tile(Icons.Default.List, "书签", true) { showMarks = true },
+                Tile(Icons.AutoMirrored.Filled.List, "书签", true) { showMarks = true },
                 Tile(Icons.Default.DateRange, "历史", true) { showHistory = true },
                 Tile(AppIcons.Download, "下载", true) { showDownloads = true },
                 Tile(Icons.Default.Share, "分享", has) { share(b.address, b.title) },

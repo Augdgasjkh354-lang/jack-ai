@@ -293,7 +293,8 @@ class ElementProbe(private val session: CdpSession) {
         if (frame != null) {
             val shifted = Box(raw.l + frame.l, raw.t + frame.t, raw.r + frame.l, raw.b + frame.t)
             val other = trial(shifted)
-            if (other?.hit in hits || (owner != null && other?.hit == owner)) return other
+            // frame 只在 owner 不为空时才有，这里不用再判 owner
+            if (other?.hit in hits || other?.hit == owner) return other
         }
         return direct
     }

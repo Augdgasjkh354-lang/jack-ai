@@ -103,14 +103,14 @@ object Updater {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
+    /** 测试里换掉（测试用的假安装包没有签名）。 */
+    internal var verifySignature: (Context, File) -> Unit = ::checkSignature
+
     /**
      * 安装包的签名要和已装的 App 一致：只验 SHA-256 只能证明文件是发布者原样，
      * 证明不了发布者就是装机时那个签名方；签名对不上（或读不出来）就删掉，不提示安装。
      * 安卓本身装包时也会拦签名不一致，但拦在系统界面那一步之前，用户就不会被诱导去点一个冒名的包。
      */
-    /** 测试里换掉（测试用的假安装包没有签名）。 */
-    internal var verifySignature: (Context, File) -> Unit = ::checkSignature
-
     private fun checkSignature(ctx: Context, apk: File) {
         val pm = ctx.packageManager
         fun signers(info: android.content.pm.PackageInfo?): Set<android.content.pm.Signature>? {

@@ -69,6 +69,7 @@ object TextPreview {
         return if (b.size - i < need) b.copyOfRange(0, i) else b
     }
 
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     private val pretty = Json { prettyPrint = true; prettyPrintIndent = "  " }
 
     /** JSON 排成缩进好读的样子；不是合法 JSON 就原样返回。 */

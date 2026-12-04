@@ -290,7 +290,7 @@ private suspend fun ToolSession.beats(f: File): Pair<String, SearchRecord> {
 private suspend fun ToolSession.voiceover(args: JsonObject): String {
     val srtName = args["srt"].text().trim()
     val timing = if (srtName.isEmpty()) null else {
-        val f = runCatching { withContext(Dispatchers.IO) { inputs(listOf(srtName)).first() } }.getOrElse { return it.message ?: "对话文件夹里没有「$srtName」" }
+        val f = withContext(Dispatchers.IO) { runCatching { inputs(listOf(srtName)).first() } }.getOrElse { return it.message ?: "对话文件夹里没有「$srtName」" }
         withContext(Dispatchers.IO) { Subtitles.parseSrt(f.readText()) }.ifEmpty { return "「$srtName」里没读出字幕：要 .srt（transcribe 加 timestamps=true 做的那份）" }
     }
     val given = ((args["lines"] as? JsonArray)?.map { it.text() } ?: args["text"].text().takeIf { it.isNotBlank() }?.split('\n').orEmpty()).map { it.trim() }
@@ -346,7 +346,7 @@ private suspend fun ToolSession.voiceover(args: JsonObject): String {
             val places = com.jack.ai.data.media.Dub.plan(timing, dur)
             val sped = parts.mapIndexed { i, p -> places[i]?.let { com.jack.ai.data.media.Dub.stretch(p, rate, it.speed) } ?: ByteArray(0) }
             val videoMs = videoName.takeIf { it.isNotEmpty() }?.let { n ->
-                runCatching { withContext(Dispatchers.IO) { VideoEdit.info(inputs(listOf(n)).first()).first } }.getOrNull()
+                withContext(Dispatchers.IO) { runCatching { VideoEdit.info(inputs(listOf(n)).first()).first }.getOrNull() }
             } ?: 0L
             audio = com.jack.ai.data.media.Dub.lay(places, sped, rate, videoMs)
             cues = places.mapIndexedNotNull { i, p -> p?.let { Subtitles.Cue(it.startMs, it.endMs, lines[i]) } }

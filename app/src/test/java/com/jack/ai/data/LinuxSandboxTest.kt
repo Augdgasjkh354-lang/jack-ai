@@ -7,6 +7,9 @@ import org.junit.Test
 import java.time.ZoneId
 import java.time.ZoneOffset
 import com.jack.ai.data.phone.LinuxSandbox
+import com.wangzan101.mika.core.cap.sandbox.RootfsExtractor
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 
 class LinuxSandboxTest {
     @Test fun commandLineRunsTheLauncherThenProotWithTheWorkspaceMounted() {
@@ -55,5 +58,33 @@ class LinuxSandboxTest {
             f.writeText("abc")
             assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", LinuxSandbox.sha256(f))
         } finally { f.delete() }
+    }
+
+    /** 闪退 #14：沙箱里有属主都读不了的目录（chmod 000），删沙箱时 walkFileTree 打不开它就抛 AccessDeniedException。 */
+    @Test fun deleteTreeRemovesDirectoriesTheOwnerCannotRead() {
+        val root = Files.createTempDirectory("sandbox-del")
+        val locked = Files.createDirectories(root.resolve("var/cache/locked/inner"))
+        Files.writeString(locked.resolve("f.txt"), "x")
+        Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("---------"))
+        Files.setPosixFilePermissions(locked.parent, PosixFilePermissions.fromString("---------"))
+        // 指到外面的链接只删链接本身
+        val outside = Files.createTempFile("outside", ".txt")
+        Files.createSymbolicLink(root.resolve("link"), outside)
+        try {
+            RootfsExtractor.deleteTree(root.toFile())
+            assertFalse(Files.exists(root))
+            assertTrue(Files.exists(outside))
+        } finally {
+            Files.deleteIfExists(outside)
+        }
+    }
+
+    /** 根目录本身没读权限也能删。 */
+    @Test fun deleteTreeHandlesAnUnreadableRoot() {
+        val root = Files.createTempDirectory("sandbox-del-root")
+        Files.writeString(root.resolve("a.txt"), "x")
+        Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("---------"))
+        RootfsExtractor.deleteTree(root.toFile())
+        assertFalse(Files.exists(root))
     }
 }

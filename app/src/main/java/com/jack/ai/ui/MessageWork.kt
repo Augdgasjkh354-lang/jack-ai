@@ -36,7 +36,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.filled.Email
-import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material.icons.filled.Close
@@ -295,7 +295,7 @@ private fun toolLook(label: String): Pair<ImageVector, Hue> = when {
     label.startsWith("浏览器") -> AppIcons.Globe to Hue.BLUE
     label.startsWith("生成") || label.startsWith("修改") || label.startsWith("写入") -> AppIcons.File to Hue.VIOLET
     label.startsWith("读取") || label.startsWith("查看") || label.startsWith("翻") -> AppIcons.File to Hue.GRAY
-    label.contains("表") || label.startsWith("查「") -> Icons.Default.List to Hue.GREEN
+    label.contains("表") || label.startsWith("查「") -> Icons.AutoMirrored.Filled.List to Hue.GREEN
     label.contains("邮件") || label.contains("邮箱") -> Icons.Default.Email to Hue.ORANGE
     label.contains("提醒") || label.contains("日程") || label.contains("闹钟") || label.contains("任务") || label.contains("监控") -> AppIcons.Calendar to Hue.RED
     label.startsWith("运行") || label.startsWith("计算") -> AppIcons.Code to Hue.SKY

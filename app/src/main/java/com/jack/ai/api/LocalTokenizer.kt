@@ -299,8 +299,8 @@ internal class BpeMerger(vocab: Map<String, Int>, merges: List<Pair<String, Stri
             if (rank >= 0) pq += longArrayOf(rank.toLong(), i.toLong(), id[i].toLong(), id[j].toLong())
         }
         for (i in 0 until n - 1) push(i)
-        while (pq.isNotEmpty()) {
-            val top = pq.poll()
+        while (true) {
+            val top = pq.poll() ?: break
             val i = top[1].toInt()
             if (!alive[i]) continue
             val j = next[i]

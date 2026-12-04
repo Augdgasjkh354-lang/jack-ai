@@ -22,6 +22,8 @@ object BrowserLongShot {
         try {
             suspend fun hideBars() = script(w, """window.__kaviShot=window.__kaviShot||[];document.querySelectorAll('*').forEach(function(e){var p=getComputedStyle(e).position;if((p==='fixed'||p==='sticky')&&!window.__kaviShot.some(function(v){return v[0]===e;})){window.__kaviShot.push([e,e.style.getPropertyValue('visibility'),e.style.getPropertyPriority('visibility')]);e.style.setProperty('visibility','hidden','important');}});""")
             hideBars()
+            // WebView.scale 从 API 17 起标了过时（推荐自己记 onScaleChanged），但至今照常返回当前缩放，这里只读一下
+            @Suppress("DEPRECATION")
             fun pageHeight() = (w.contentHeight * w.scale).toInt().coerceAtLeast(height)
             for (i in 0 until 20) {
                 currentCoroutineContext().ensureActive()

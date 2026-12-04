@@ -47,10 +47,10 @@ class SettingsFeature(core: AppCore, private val client: DeepSeekClient) : Featu
     /** 查其他服务的余额；这个服务不支持查询时返回 null。 */
     suspend fun providerBalance(p: Provider): String? = try {
         client.providerBalance(p.baseUrl, p.apiKey)
-    } catch (e: ApiException) {
-        e.message ?: "查询失败"
-    } catch (e: IOException) {
-        "网络连接失败"
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        balanceError(e)
     }
 
     fun guessModel(id: String, price: com.jack.ai.data.Price? = null) =
@@ -214,10 +214,26 @@ class SettingsFeature(core: AppCore, private val client: DeepSeekClient) : Featu
         if (s.apiKey.isBlank()) return "请先填写 API Key"
         return try {
             "余额：" + client.balance(s.baseUrl, s.apiKey)
-        } catch (e: ApiException) {
-            e.message ?: "查询失败"
-        } catch (e: IOException) {
-            "网络连接失败"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            balanceError(e)
+        }
+    }
+
+    companion object {
+        /**
+         * 查余额失败给用户看的一句话。设置页的按钮直接调，异常漏出去 App 就闪退：
+         * 地址填错（OkHttp 抛 IllegalArgumentException）、返回的不是 JSON（被网关换成了网页）也要接住。
+         */
+        internal fun balanceError(e: Exception): String = when (e) {
+            is ApiException -> e.message ?: "查询失败"
+            is IOException -> "网络连接失败"
+            // OkHttp 解析不了地址时报的是 "Expected URL scheme…" / "Invalid URL…"；其余是 JSON 结构不对（.jsonObject 取到了数组之类）
+            is IllegalArgumentException ->
+                if (e !is kotlinx.serialization.SerializationException && e.message.orEmpty().contains("URL", ignoreCase = true)) "接口地址不对：${e.message}"
+                else "服务返回的不是余额数据"
+            else -> "查询失败：${e.message ?: e.javaClass.simpleName}"
         }
     }
 }

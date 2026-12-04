@@ -40,7 +40,8 @@ jobs:
           set -o pipefail
           # 出错时把关键报错写成注释，方便在网页上直接看到
           # 单测跑在开发版上（正式版暂停开发，不再检查）
-          ./gradlew testDevDebugUnitTest --tests "com.jack.ai.*" 2>&1 | tee test.log || {
+          # mika 模块的单测单独点名（它没有 dev/store 之分，任务名不一样）；--tests 只管紧挨着的那个任务，不会筛掉 mika 的
+          ./gradlew :mika:testDebugUnitTest testDevDebugUnitTest --tests "com.jack.ai.*" 2>&1 | tee test.log || {
             grep -E "^e: |What went wrong|Exception|FAILED" -A3 test.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
             exit 1
           }

@@ -123,7 +123,7 @@ private suspend fun ToolSession.install(token: String, repo: String, ref: String
     if (l.skills.isEmpty()) return "「$repo」里没找到 SKILL.md，没装。"
     val pick = if (wanted.isEmpty() || wanted.any { it == "all" || it == "全部" }) l.skills else l.skills.filter { f ->
         wanted.any { w -> f.dir == w || f.dir.substringAfterLast('/') == w } ||
-            wanted.any { w -> runCatching { withContext(Dispatchers.IO) { parsedOf(token, l, f) }.name }.getOrNull() == w }
+            wanted.any { w -> withContext(Dispatchers.IO) { runCatching { parsedOf(token, l, f).name }.getOrNull() } == w }
     }
     if (pick.isEmpty()) return "「$repo」里没有叫 ${wanted.joinToString("、")} 的技能。先用 action=skills 看有哪些。"
     if (pick.size > 30) return "一次最多装 30 个（这个仓库有 ${pick.size} 个），用 skills 挑几个名字。"

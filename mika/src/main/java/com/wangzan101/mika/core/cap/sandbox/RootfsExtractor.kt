@@ -1,5 +1,5 @@
 // Copyright 2026 wangzan101. Licensed under Apache-2.0.
-// Ported from Mika 65c65b0 unchanged; see third-party/mika-sandbox/README.md.
+// Ported from Mika 65c65b0; deleteTree also handles directories the owner cannot read. See third-party/mika-sandbox/README.md.
 package com.wangzan101.mika.core.cap.sandbox
 
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry
@@ -9,6 +9,7 @@ import java.io.BufferedInputStream
 import java.io.File
 import java.io.InputStream
 import java.io.IOException
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
@@ -50,7 +51,12 @@ object RootfsExtractor {
         dest: File,
         maxBytes: Long = 1L shl 30,
         maxEntries: Int = 200_000,
-    ): ExtractReport = extractTar(GzipCompressorInputStream(BufferedInputStream(tarGz), true), dest, maxBytes, maxEntries)
+    ): ExtractReport {
+        // 新版推荐 builder()，但它要经 commons-io 的 Origin 包一层；这个构造函数在 1.28 里照常可用，先不换
+        @Suppress("DEPRECATION")
+        val gz = GzipCompressorInputStream(BufferedInputStream(tarGz), true)
+        return extractTar(gz, dest, maxBytes, maxEntries)
+    }
 
     /** 同 [extract],输入是已解压的 tar 流(调用方自己解 xz 等)。 */
     fun extractTar(
@@ -142,15 +148,23 @@ object RootfsExtractor {
         // 不传 FOLLOW_LINKS:符号链接(包括 root 本身是链接时)按普通文件交给 visitFile
         Files.walkFileTree(root, object : SimpleFileVisitor<Path>() {
             override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
-                val perms = Files.getPosixFilePermissions(dir, LinkOption.NOFOLLOW_LINKS).toMutableSet()
-                perms += listOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE)
-                Files.setPosixFilePermissions(dir, perms)
+                grantOwner(dir)
                 return FileVisitResult.CONTINUE
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
                 Files.delete(file)
                 return FileVisitResult.CONTINUE
+            }
+
+            // 属主没读权限的目录(沙箱里的程序 chmod 000 过的):walkFileTree 在调 preVisitDirectory 之前就要打开它,
+            // 打不开会走到这里。补上权限后单独删这一棵;权限本来就齐还打不开,就不是权限的事,照旧抛出
+            override fun visitFileFailed(file: Path, exc: IOException): FileVisitResult {
+                if (exc is AccessDeniedException && Files.isDirectory(file, LinkOption.NOFOLLOW_LINKS) && grantOwner(file)) {
+                    deleteTree(file.toFile())
+                    return FileVisitResult.CONTINUE
+                }
+                throw exc
             }
 
             override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
@@ -160,6 +174,16 @@ object RootfsExtractor {
             }
         })
     }
+
+    /** 给目录补上属主读写进入权限;返回是不是真改了(原来就齐的返回 false)。 */
+    private fun grantOwner(dir: Path): Boolean {
+        val perms = Files.getPosixFilePermissions(dir, LinkOption.NOFOLLOW_LINKS).toMutableSet()
+        if (!perms.addAll(OWNER_RWX)) return false
+        Files.setPosixFilePermissions(dir, perms)
+        return true
+    }
+
+    private val OWNER_RWX = listOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE, PosixFilePermission.OWNER_EXECUTE)
 
     private fun linkTarget(at: Path, linkName: String): Path =
         try {

@@ -143,12 +143,19 @@ object LinuxSandbox {
         appScope.launch { runCatching { install(app, http) }.onSuccess { if (refresh(app) == Status.Ready) onReady() } }
     }
 
-    /** 删掉整个沙箱（系统包、临时文件），对话文件夹不动。 */
-    suspend fun remove(ctx: Context) = lock.withLock {
+    /**
+     * 删掉整个沙箱（系统包、临时文件），对话文件夹不动。
+     * 删不干净不往外抛（设置页直接调它，抛出去 App 就闪退了）：状态记成 Broken(原因)，再点一次接着删。
+     */
+    suspend fun remove(ctx: Context): Status = lock.withLock {
         withContext(Dispatchers.IO) {
-            RootfsExtractor.deleteTree(root(ctx))
-            RootfsExtractor.deleteTree(tmp(ctx))
-            refresh(ctx)
+            try {
+                RootfsExtractor.deleteTree(root(ctx))
+                RootfsExtractor.deleteTree(tmp(ctx))
+                refresh(ctx)
+            } catch (e: IOException) {
+                Status.Broken("没删干净：${e.message ?: e.javaClass.simpleName}，再删一次试试").also { _status.value = it }
+            }
         }
     }
 

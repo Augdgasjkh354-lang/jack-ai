@@ -25,9 +25,15 @@ class PhonePairingReceiver : BroadcastReceiver() {
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             try {
                 val engine = PhoneServices.of(context).shellManager.engine
-                engine.startPairing(code)
+                // 这里是没人接异常的后台协程，漏出去 App 就闪退：找端口、重连出错都当成「配对没完成」
+                val ok = try {
+                    engine.startPairing(code)
+                    engine.status.value == BuiltinShellStatus.Running
+                } catch (e: Exception) {
+                    false
+                }
                 val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-                val text = if (engine.status.value == BuiltinShellStatus.Running) "后台手机助手已连接" else "配对未完成，请回到 Kavi 设置查看状态或重试"
+                val text = if (ok) "后台手机助手已连接" else "配对未完成，请回到 Kavi 设置查看状态或重试"
                 manager.notify(NOTICE, NotificationCompat.Builder(context, CHANNEL)
                     .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle(text).setAutoCancel(true).build())
             } finally { pending.finish() }

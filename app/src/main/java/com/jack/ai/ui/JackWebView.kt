@@ -76,6 +76,8 @@ class JackWebView(ctx: Context) : WebView(ctx) {
         return super.dispatchTouchEvent(e)
     }
 
+    // WebView 继承自已过时的 AbsoluteLayout，onLayout 跟着标了过时；系统仍然调它，这里只是接着设手势让出的区域
+    @Suppress("OVERRIDE_DEPRECATION", "DEPRECATION")
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
         // 全面屏手势的手机：两边边缘本来是系统的「返回」。右边中间留一段给「前进」（系统最多让出 200dp 高），左边照旧交给系统返回（也是后退）
