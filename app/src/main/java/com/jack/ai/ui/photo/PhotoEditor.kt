@@ -27,7 +27,6 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -289,7 +288,7 @@ private fun PhotoView(
     onRect: (Rect) -> Unit = {}, overlay: DrawScope.(Rect) -> Unit = {},
 ) {
     val img = remember(bmp) { bmp.asImageBitmap() }
-    BoxWithConstraints(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(12.dp)) {
+    Box(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(12.dp)) {
         Canvas(Modifier.fillMaxSize().then(gesture)) {
             val k = min(size.width / bmp.width, size.height / bmp.height)
             val w = bmp.width * k; val h = bmp.height * k

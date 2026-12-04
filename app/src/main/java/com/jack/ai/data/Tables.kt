@@ -28,7 +28,7 @@ object Tables {
     fun save(ctx: Context, t: Table) = synchronized(lock) {
         val f = file(ctx, t.name)
         val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeText("﻿" + toCsv(t))
+        tmp.writeText("\uFEFF" + toCsv(t))
         if (!tmp.renameTo(f)) { f.delete(); tmp.renameTo(f) }
         com.jack.ai.Widgets.refreshAll(ctx)
     }
@@ -36,7 +36,7 @@ object Tables {
     fun delete(ctx: Context, name: String) = synchronized(lock) { file(ctx, name).delete() }
 
     private fun read(f: File): Table? = runCatching {
-        val lines = parseCsv(f.readText().removePrefix("﻿")).map { r -> r.map(::unguard) }
+        val lines = parseCsv(f.readText().removePrefix("\uFEFF")).map { r -> r.map(::unguard) }
         val cols = lines.firstOrNull().orEmpty()
         Table(f.nameWithoutExtension, cols, lines.drop(1).filter { r -> r.any { it.isNotBlank() } }.map { r -> List(cols.size) { r.getOrElse(it) { "" } } })
     }.getOrNull()

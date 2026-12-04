@@ -27,7 +27,7 @@ object ProxyNodes {
 
     /** 订阅返回的内容：可能是 base64 编码的一行一个链接，也可能直接是链接，也可能是 Clash 的 YAML。 */
     fun parse(content: String): List<ProxyNode> {
-        val text = content.trim().removePrefix("﻿")
+        val text = content.trim().removePrefix("\uFEFF")
         if (Regex("(?m)^proxies\\s*:").containsMatchIn(text)) return parseClash(text)
         val lines = (if ("://" in text) text else decodeBase64(text) ?: text).lines()
         return lines.map { it.trim() }.filter { "://" in it }.mapNotNull { runCatching { parseUri(it) }.getOrNull() }.distinctNames()

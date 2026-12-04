@@ -1028,7 +1028,7 @@ private suspend fun ToolSession.saveCsv(name: String, headers: List<String>, row
     val f = java.io.File(wsDir, if (name.endsWith(".csv", true)) name else name.substringBeforeLast('.') + ".csv")
     fun cell(s: String) = if (s.any { it == ',' || it == '"' || it == '\n' }) "\"" + s.replace("\"", "\"\"") + "\"" else s
     withContext(kotlinx.coroutines.Dispatchers.IO) {
-        f.writeText("﻿" + (listOf(headers) + rows).joinToString("\r\n") { r -> r.joinToString(",") { cell(it) } })
+        f.writeText("\uFEFF" + (listOf(headers) + rows).joinToString("\r\n") { r -> r.joinToString(",") { cell(it) } })
     }
     ui.attach(f)
     return f.name

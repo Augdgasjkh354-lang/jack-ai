@@ -104,7 +104,7 @@ object Verify {
         "json" -> runCatching { Json.parseToJsonElement(text); emptyList<String>() }
             .getOrElse { listOf("「$name」不是有效的 JSON：${it.message?.lineSequence()?.firstOrNull().orEmpty()}") }
         "csv" -> {
-            val rows = Tables.parseCsv(text.removePrefix("﻿")).filter { r -> r.any { it.isNotBlank() } }
+            val rows = Tables.parseCsv(text.removePrefix("\uFEFF")).filter { r -> r.any { it.isNotBlank() } }
             val width = rows.firstOrNull()?.size ?: 0
             val bad = rows.withIndex().filter { it.value.size != width }.map { it.index + 1 }
             if (bad.isEmpty()) emptyList() else listOf("「$name」第 ${bad.take(5).joinToString("、")} 行的列数和表头（$width 列）不一样")

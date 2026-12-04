@@ -21,6 +21,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,10 +74,12 @@ fun ConversationMemoryDialog(vm: ChatViewModel, conv: Conversation, onDismiss: (
     var items by remember(conv.id) { mutableStateOf(vm.chatMemory(conv)) }
     var useGlobal by remember(conv.id) { mutableStateOf(conv.useGlobalMemory) }
     var inDream by remember(conv.id) { mutableStateOf(conv.inDream) }
+    // 订阅着读：弹窗开着时别处改了设置（关了记忆、项目改成隐私），这里跟着变
+    val ui by vm.state.collectAsState()
     // 隐私项目里的对话：两个开关都锁成关，说明原因
-    val isolated = vm.state.value.project(conv.projectId)?.isolated == true
-    val globalOn = useGlobal && !isolated && vm.state.value.settings.memoryEnabled
-    val workOn = !isolated && vm.state.value.settings.memoryEnabled
+    val isolated = ui.project(conv.projectId)?.isolated == true
+    val globalOn = useGlobal && !isolated && ui.settings.memoryEnabled
+    val workOn = !isolated && ui.settings.memoryEnabled
     var workItems by remember(conv.id) { mutableStateOf(if (workOn) vm.workMemory() else emptyList()) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -90,7 +93,7 @@ fun ConversationMemoryDialog(vm: ChatViewModel, conv: Conversation, onDismiss: (
                     Switch(useGlobal && !isolated, { useGlobal = it; vm.setMemoryFlags(conv.id, it, inDream) }, enabled = !isolated)
                 }
                 // 记忆空间：有了别的空间才显示（在记忆页新建）
-                val settings = vm.state.value.settings
+                val settings = ui.settings
                 if (globalOn && settings.memorySpaces.isNotEmpty()) {
                     var space by remember(conv.id) { mutableStateOf(settings.spaceOf(conv)) }
                     Text("记忆空间", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 4.dp))

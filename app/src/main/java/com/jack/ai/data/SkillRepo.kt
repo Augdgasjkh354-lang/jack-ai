@@ -64,7 +64,7 @@ object SkillRepo {
 
     /** 解析 SKILL.md：开头 --- 之间的 name、description（支持引号和 > | 多行写法），下面是做法。没写名字就用文件夹名。 */
     fun parse(text: String, dirName: String): Parsed {
-        val t = text.replace("\r", "").removePrefix("﻿")
+        val t = text.replace("\r", "").removePrefix("\uFEFF")
         var name = ""; var desc = ""; var body = t
         if (t.startsWith("---")) {
             val end = t.indexOf("\n---", 3)

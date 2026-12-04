@@ -64,7 +64,7 @@ class LinuxSandboxTest {
     @Test fun deleteTreeRemovesDirectoriesTheOwnerCannotRead() {
         val root = Files.createTempDirectory("sandbox-del")
         val locked = Files.createDirectories(root.resolve("var/cache/locked/inner"))
-        Files.writeString(locked.resolve("f.txt"), "x")
+        Files.write(locked.resolve("f.txt"), "x".toByteArray())
         Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("---------"))
         Files.setPosixFilePermissions(locked.parent, PosixFilePermissions.fromString("---------"))
         // 指到外面的链接只删链接本身
@@ -82,7 +82,7 @@ class LinuxSandboxTest {
     /** 根目录本身没读权限也能删。 */
     @Test fun deleteTreeHandlesAnUnreadableRoot() {
         val root = Files.createTempDirectory("sandbox-del-root")
-        Files.writeString(root.resolve("a.txt"), "x")
+        Files.write(root.resolve("a.txt"), "x".toByteArray())
         Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("---------"))
         RootfsExtractor.deleteTree(root.toFile())
         assertFalse(Files.exists(root))
