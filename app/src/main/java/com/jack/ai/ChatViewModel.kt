@@ -125,6 +125,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 mergeInbox()
             }
         }
+        // 设置在别处存过（后台任务、连接器续了令牌、通知栏断开远程）：界面这份跟着换，之后的回答也拿新的。
+        // 在主线程上按存的先后一份份换，快速连改时最后停在最新的那份
+        viewModelScope.launch {
+            Store.settingsChanged.collect { saved ->
+                val fresh = com.jack.ai.Edition.limit(saved)
+                if (fresh != _state.value.settings) _state.update { it.copy(settings = fresh) }
+            }
+        }
         Dreamer.schedule(app, _state.value.settings.dreamEnabled)
         // Linux 沙箱装没装看手机上的文件：启动时核对一次，设置里的标记跟着走（模型要靠它知道能不能跑命令），
         // 不用等用户进一次沙箱那页

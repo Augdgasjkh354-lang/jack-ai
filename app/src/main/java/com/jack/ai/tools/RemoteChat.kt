@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.chat.Agent
+import com.jack.ai.chat.ContextSlim
 import com.jack.ai.chat.PromptBuilder
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Attachments
@@ -12,6 +13,8 @@ import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.GeneratedFile
 import com.jack.ai.data.InboxItem
+import com.jack.ai.data.Quota
+import com.jack.ai.data.Spill
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteFile
 import com.jack.ai.data.integrations.RemoteMessage
@@ -99,7 +102,8 @@ object RemoteChat {
             (if (s.remotePhone) "" else " Operating other apps on the phone is turned off for remote use.") + "\n"
         val input = PromptBuilder.Input(s, conv, project, memories, skills, vision = ep.vision, sendReasoning = thinkingOn,
             contextNote = com.jack.ai.data.Persona.fill(note, s), appVersion = com.jack.ai.data.appVersion(ctx))
-        val history = PromptBuilder.history(input, toolSet)
+        // 按当初一轮轮瘦身的样子重放一遍（和手机上的对话一样，见 ContextSlim.replay），追问时缓存照样命中
+        val history = PromptBuilder.history(input, toolSet).also { h -> ContextSlim.replay(h) { Spill.save(wsDir, it) } }
 
         val session = ToolSession(host, s, conv, project, skills, object : ToolUi {
             override fun started(label: String) { steps += label }
@@ -120,6 +124,14 @@ object RemoteChat {
         session.canSee = ep.vision
         session.modelName = model
         session.unlocked.addAll(conv.skillTools)
+        // 花到上限先在网页上问一声，和手机上的 Chat、Work 一样（以前远程这边没有上限，工具调用又不限次数）
+        val gate = SpendGate(s.workCostLimit) { spent, over ->
+            session.ui.confirm(
+                "这次已经花了 ¥%.2f".format(spent),
+                "超过了设定的 ¥%.2f。继续的话，再多花 ¥%.2f 会再问你。".format(over, s.workCostLimit),
+                "继续",
+            )
+        }
 
         val client2 = DeepSeekClient()
         val agent = Agent({ msgs, t -> client2.stream(ep, msgs, thinking, s.temperature, t) }, sendReasoning = thinkingOn, splitNotes = true)
@@ -144,10 +156,20 @@ object RemoteChat {
                     tools = toolSet,
                     maxRounds = { session.maxRounds },
                     maxToolCalls = { session.maxRounds },
-                    execute = { name, args -> session.execute(name, args) },
+                    execute = { name, args ->
+                        // 额度（5 小时 / 每周）用完、或花到上限用户没同意：不再调工具，让模型写出目前的结果
+                        val stop = Quota.blocked(ctx, s)?.let { Quota.message(it) + "。不要再调用工具，直接说明目前做到哪一步、还差什么，额度恢复后可以接着做。" }
+                            ?: gate.check()
+                        if (stop != null) { session.maxRounds = 0; stop } else session.execute(name, args)
+                    },
                     images = { session.takeImages() },
                     retool = { tools(session.unlocked.toSet()) },
-                    onUsage = { ev -> store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "远程", exact = ev.exactCost) },
+                    // 长任务压掉旧的大段工具结果（全文存进对话文件夹，要细看读回来）
+                    slim = { msgs -> ContextSlim.slim(msgs) { Spill.save(wsDir, it) } },
+                    onUsage = { ev ->
+                        store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "远程", exact = ev.exactCost)
+                            ?.let(gate::add)
+                    },
                 )
             }
         } catch (e: CancellationException) {

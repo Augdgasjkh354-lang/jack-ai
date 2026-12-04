@@ -26,9 +26,9 @@ import com.jack.ai.data.integrations.McpServer
 class SettingsFeature(core: AppCore, private val client: DeepSeekClient) : Feature(core) {
     fun updateSettings(transform: (Settings) -> Settings) {
         val before = state.value.settings
-        state.update { it.copy(settings = com.jack.ai.Edition.limit(transform(it.settings))) }
-        val after = state.value.settings
-        store.saveSettings(after)
+        // 在最新存着的那份上改：后台可能刚改过（连接器续了令牌、通知栏断开了远程），不拿界面手里的旧的整份写回去
+        val after = store.updateSettings { com.jack.ai.Edition.limit(transform(it)) }
+        state.update { it.copy(settings = after) }
         if (before.dreamEnabled != after.dreamEnabled) Dreamer.schedule(app, after.dreamEnabled)
         if (before.proactive != after.proactive) com.jack.ai.data.Proactive.schedule(app, after.proactive)
         if (before.appIcon != after.appIcon) com.jack.ai.ui.AppIcon.apply(app, after.appIcon)

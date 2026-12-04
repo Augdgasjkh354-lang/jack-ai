@@ -73,7 +73,7 @@ interface ToolHost {
     /** 存一份笔记：projectId 不为空就加进那个项目的资料，否则进资料库。 */
     fun saveNote(projectId: String?, title: String, content: String)
     /** 改设置（存技能用）。 */
-    fun updateSettings(transform: (Settings) -> Settings) = store.saveSettings(transform(store.loadSettings()))
+    fun updateSettings(transform: (Settings) -> Settings) { store.updateSettings(transform) }
 }
 
 /** 一次工具调用成没成：OK 做成了；FAILED 出错或读回核实没通过；REJECTED 要确认的操作没被同意（后台一律不同意）。 */

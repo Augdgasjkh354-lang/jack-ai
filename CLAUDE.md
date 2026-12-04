@@ -7,7 +7,7 @@
 - **改完直接推到 `main`**（Jack 明确要求，长期有效）：`git push origin HEAD:main`。不用开 PR，不用先问。
   这条只给 Claude：其他厂商的模型（Codex、GPT 等）一律不许推 `main`，见 `AGENTS.md`。它们推的分支由 Claude 检查后再合进 `main`。
   会话指定了别的开发分支时，那个分支也照常推一份，但 `main` 一定要推。
-- 推之前先编译、跑相关单测；推到 `main` 会自动打包发版（GitHub Actions「打包 APK」）。推完直接收工，不用等打包结果（Jack 明确要求）；只告诉他「已推送，打包在跑」，打包失败他会回来说。
+- 推之前先编译、跑相关单测；推到 `main` 会自动打包发版（GitHub Actions「打包 APK」；只改了 `docs/`、`design-previews/`、根目录 `.md` 的不打包）。推完直接收工，不用等打包结果（Jack 明确要求）；只告诉他「已推送，打包在跑」，打包失败他会回来说。
 - 提交说明用英文写清改了什么、为什么。
 - 其他模型推的分支会自动跑「检查分支」（`.github/workflows/check.yml`：编译 + 单测 + Office 文件校验，不发版）。合之前先看它是不是绿的，红的别合。
 - 签名密钥不进仓库（仓库是公开的）：打包时从 GitHub Secrets 的 `KAVI_KEYSTORE_BASE64`、`KAVI_KEYSTORE_PASSWORD` 还原，别名 `kavi`。别把 keystore、密码写进代码或提交。

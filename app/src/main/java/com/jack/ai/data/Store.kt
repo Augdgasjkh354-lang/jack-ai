@@ -14,6 +14,8 @@ import com.jack.ai.data.browser.SiteNote
 import com.jack.ai.data.integrations.McpServer
 
 private val LOCK = Any()
+/** 设置的「读 → 改 → 写」都在这把锁里（见 [Store.updateSettings]）。 */
+private val SETTINGS_LOCK = Any()
 private class CachedConv(val modified: Long, val length: Long, val conv: Conversation)
 private const val PREV_INTERVAL = 60 * 60 * 1000L
 
@@ -22,6 +24,12 @@ class Store(context: Context) {
     companion object {
         /** 这次启动时从副本恢复（或清空）过的文件，「文件名:prev」或「文件名:empty」。 */
         val recovered = java.util.concurrent.ConcurrentLinkedQueue<String>()
+        /**
+         * 设置存过一次就发出存下的那份（界面、后台任务、连接器续了令牌、通知栏断开远程，谁存的都算），按存的先后。
+         * 界面手里那份跟着换，免得显示旧的。带着整份发、不让界面自己去重读：重读可能读到快速连改时中间的一份，界面会闪回去。
+         */
+        val settingsChanged = kotlinx.coroutines.flow.MutableSharedFlow<Settings>(
+            extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
         /** 用量页列出最近多少次请求。 */
         const val RECENT_REQUESTS = 300
         const val CONV_DIR = "conversations"
@@ -664,7 +672,15 @@ class Store(context: Context) {
         ).also { com.jack.ai.api.Net.apply(it) }
     }
 
-    fun saveSettings(s: Settings) {
+    /**
+     * 在最新存着的设置上改一处再存，返回存下的那份。界面和后台都走这里：谁都不拿自己手里的旧设置整份写回去
+     * （以前连接器在后台续了令牌，界面一改别的设置，又把旧令牌写回去了）。
+     */
+    fun updateSettings(transform: (Settings) -> Settings): Settings = synchronized(SETTINGS_LOCK) {
+        transform(loadSettings()).also { saveSettings(it) }
+    }
+
+    fun saveSettings(s: Settings) = synchronized(SETTINGS_LOCK) {
         prefs.edit()
             .putString("apiKey", Secrets.seal(s.apiKey))
             .putString("tavilyKey", Secrets.seal(s.tavilyKey))
@@ -766,5 +782,7 @@ class Store(context: Context) {
             .apply()
         com.jack.ai.api.Net.apply(s)
         com.jack.ai.a11y.KaviAccessibility.apply(s)
+        settingsChanged.tryEmit(s)
+        Unit
     }
 }

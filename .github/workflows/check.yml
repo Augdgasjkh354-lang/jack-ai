@@ -34,7 +34,20 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # 单测要的安卓系统包缓存起来，没缓存时从 Google 的镜像下（原因见 build.yml 同一步）
+      - name: Robolectric version
+        id: robolectric
+        run: |
+          echo "v=$(grep -o 'org.robolectric:robolectric:[0-9.]*' app/build.gradle.kts | cut -d: -f3)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ steps.robolectric.outputs.v }}
+
       - name: Compile and unit tests
+        env:
+          ROBOLECTRIC_REPO: https://maven-central.storage-download.googleapis.com/maven2/
         run: |
           chmod +x gradlew
           set -o pipefail

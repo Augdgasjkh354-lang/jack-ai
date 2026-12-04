@@ -3,6 +3,11 @@ name: 打包 APK
 on:
   push:
     branches: [main]
+    # 只改了文档、说明、设计预览图：不打包、不发版（不然手机上会收到一个一模一样的新版本）
+    paths-ignore:
+      - 'docs/**'
+      - 'design-previews/**'
+      - '*.md'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +32,19 @@ jobs:
           python-version: "3.10"
 
       - uses: gradle/actions/setup-gradle@v4
+
+      # 单测（Robolectric）要的安卓系统包：一个 SDK 将近 200MB，单测用到 34、35 两个。以前每次现从 Maven Central 下，
+      # 常被限流、连接中途断掉，发版跟着失败（2026-11、12 发版失败的大头）。缓存起来；没缓存时改从 Google 的镜像下。
+      # 升 Robolectric 版本时缓存自动换一份（键里带版本号）
+      - name: Robolectric version
+        id: robolectric
+        run: |
+          echo "v=$(grep -o 'org.robolectric:robolectric:[0-9.]*' app/build.gradle.kts | cut -d: -f3)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ steps.robolectric.outputs.v }}
 
       # Kavi 专用代理的内核：从 sing-box 源码只编译需要的协议（官方安卓版 80MB，这样 40MB），放进 jniLibs
       - uses: actions/cache@v4
@@ -96,6 +114,8 @@ jobs:
           echo "KAVI_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
 
       - name: Build
+        env:
+          ROBOLECTRIC_REPO: https://maven-central.storage-download.googleapis.com/maven2/
         run: |
           # Linux 沙箱的三个程序在仓库里：先核对和 Mika 固定版本的产物一模一样（README 里的 SHA-256）
           sha256sum -c third-party/mika-sandbox/binaries.sha256

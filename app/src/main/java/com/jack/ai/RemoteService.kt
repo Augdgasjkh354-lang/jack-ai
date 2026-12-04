@@ -137,10 +137,8 @@ class RemoteService : Service() {
         runCatching { wake?.release() }
         _status.value = "没开"
         // 通知栏点了「断开」：设置里也关掉，免得下次开 App 又连上
-        runCatching {
-            val store = Store(this)
-            val s = store.loadSettings()
-            if (s.remoteOn && stoppedByUser) store.saveSettings(s.copy(remoteOn = false))
+        if (stoppedByUser) runCatching {
+            Store(this).updateSettings { if (it.remoteOn) it.copy(remoteOn = false) else it }
         }
         stoppedByUser = false
         super.onDestroy()

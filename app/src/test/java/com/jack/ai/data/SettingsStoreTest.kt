@@ -44,6 +44,22 @@ class SettingsStoreTest {
         store.saveSettings(store.loadSettings().copy(tabBar = null))
         assertNull(Store(app).loadSettings().tabBar)
     }
+
+    /** 以前界面拿手里的旧设置整份写回去，后台刚续好的连接器令牌又被换回旧的（用户得重新登录）。 */
+    @Test
+    fun updateBuildsOnTheLatestStoredSettings() {
+        val store = Store(app)
+        val mcp = com.jack.ai.data.integrations.McpServer(id = "m1", name = "笔记", url = "https://example.com/mcp", oauth = "old")
+        store.saveSettings(store.loadSettings().copy(mcpServers = listOf(mcp), fontChoice = "sans"))
+        // 后台续了令牌
+        Store(app).updateSettings { cur -> cur.copy(mcpServers = cur.mcpServers.map { it.copy(oauth = "new") }) }
+        // 界面接着改别的
+        val after = store.updateSettings { it.copy(fontChoice = "serif") }
+        assertEquals("new", after.mcpServers.single().oauth)
+        val back = Store(app).loadSettings()
+        assertEquals("new", back.mcpServers.single().oauth)
+        assertEquals("serif", back.fontChoice)
+    }
 }
 
 /** 不用 Robolectric：只读源码和反射，跑得快，也不受模拟器启动的影响。 */
