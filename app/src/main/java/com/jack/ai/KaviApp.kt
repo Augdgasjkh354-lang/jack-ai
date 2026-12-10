@@ -3,10 +3,24 @@ package com.jack.ai
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
+import com.jack.ai.chat.ReplyEngine
 import com.jack.ai.ui.BrowserCdp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /** 进程一起来就装上闪退记录：后台服务、定时任务、无障碍这些不经过主界面的入口闪退了也记得到。 */
-class KaviApp : Application() {
+class KaviApp : Application(), ViewModelStoreOwner {
+    // 回答还通过现有对话状态保存和显示。界面重建时重新订阅同一份状态和确认请求。
+    override val viewModelStore = ViewModelStore()
+    internal val chatViewModel: ChatViewModel by lazy {
+        ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory.getInstance(this))[ChatViewModel::class.java]
+    }
+    internal val replyEngine = ReplyEngine(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
+
     override fun onCreate() {
         super.onCreate()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {

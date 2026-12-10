@@ -53,11 +53,13 @@ import com.jack.ai.data.backgroundEndpoint
 import com.jack.ai.data.backgroundModelKey
 import com.jack.ai.data.visionModelKey
 import com.jack.ai.data.Provider
+import com.jack.ai.tools.SpendGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -76,6 +78,7 @@ import java.io.IOException
  * 这里留下的是对话本身：新建、切换、删除、发消息、生成回答。
  */
 class ChatViewModel(app: Application) : AndroidViewModel(app) {
+    private val replyEngine = (app as KaviApp).replyEngine
     internal val store = Store(app)
     internal val client = DeepSeekClient(store.usage("其他"))
     private val tavily = TavilyClient()
@@ -84,16 +87,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             onFree = { store.addPaidCall(it, 0.0) })
     internal val core = AppCore(app, store, viewModelScope).also {
         it.stopConv = { id -> stop(id) }
-        it.stopAndWait = { val all = jobs.values.toList(); all.forEach { j -> j.cancel() }; all.forEach { j -> j.join() } }
+        it.stopAndWait = replyEngine::stopAndWait
     }
     internal val _state = core.state
     val state: StateFlow<UiState> = _state.asStateFlow()
     /** 每个对话正在进行的回答（几个对话可以同时答）。 */
-    internal val jobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
+    internal val jobs get() = replyEngine.jobs
     /** 每个 Work 对话连着自动接着做了几次（答成功一次、用户发新消息就清零）。 */
     internal val autoResumes = java.util.concurrent.ConcurrentHashMap<String, Int>()
     /** 一件事（用户发一条消息起，含之后的自动接着做、手动接着做）累计花了多少、到多少再问：上限按整件事算，不按每段回答各算各的。 */
-    private val taskSpend = java.util.concurrent.ConcurrentHashMap<String, Pair<Double, Double>>()
+    private val taskSpend = java.util.concurrent.ConcurrentHashMap<String, SpendGate.Progress>()
 
     internal val files = FilesFeature(core)
     private val projects = ProjectsFeature(core, files)
@@ -493,9 +496,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      * 别的对话的回答不受影响，各答各的。
      */
     internal fun launchReply(convId: String, block: suspend (done: () -> Unit) -> Unit) {
-        val previous = jobs[convId]
-        val j = viewModelScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            previous?.join()
+        replyEngine.launchReply(convId) {
             _state.update { it.copy(streamingIds = it.streamingIds + convId) }
             var cleared = false
             val done = { if (!cleared) { cleared = true; _state.update { it.copy(streamingIds = it.streamingIds - convId) } } }
@@ -510,13 +511,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 block(done)
             } finally {
                 done()
-                jobs.remove(convId, coroutineContext[Job])
                 com.jack.ai.data.Goals.foreground.remove(convId)
                 if (goalOf(convId)?.status == "active") com.jack.ai.data.Goals.schedule(getApplication(), convId)
             }
         }
-        jobs[convId] = j
-        j.start()
     }
 
     /** 对话超过这么多条消息，每轮附加说明里带一小段「我是谁」（防越聊越淡）。 */
@@ -699,8 +697,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val limit = settings.workCostLimit
             // 接着做（自动或手动）沿用这件事已经花的钱；新消息、重新回答、复核从 0 算
             val carried = if (extraUser != null && extraUser != REVIEW_PROMPT) taskSpend[convId] else null
-            var spent = carried?.first ?: 0.0
-            var nextLimit = carried?.second ?: limit
+            val gate = SpendGate(limit, carried) { spent, over ->
+                if (!MainActivity.visible) com.jack.ai.data.Routines.notify(getApplication(), "work-ask-$convId",
+                    "需要你确认：$workTitle", "这次任务已经花了 ¥%.2f，打开看看要不要继续".format(spent), openChat = convId)
+                ask(
+                    "这次任务已经花了 ¥%.2f".format(spent),
+                    "超过了设定的 ¥%.2f。继续的话，再多花 ¥%.2f 会再问你。".format(over, limit),
+                    "继续",
+                )
+            }
             val ui = ReplyToolUi(this@ChatViewModel, convId, reply.id, workTitle) { title, body, action, always -> ask(title, body, action, always) }
             val session = ToolSession(toolHost, settings, conv, project, skills, ui)
             session.canSee = ep.vision
@@ -748,25 +753,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     maxRounds = { session.maxRounds },
                     maxToolCalls = { session.maxRounds },
                     execute = { name, args ->
-                        // 额度用完：做完这一步就停，等额度恢复
-                        if (session.maxRounds != 0) com.jack.ai.data.Quota.blocked(getApplication(), settings)?.let { w ->
-                            session.maxRounds = 0
-                            session.stopNote = com.jack.ai.data.Quota.message(w) + "。不要再调用工具，直接说明目前做到哪一步、还差什么，额度恢复后可以接着做。"
-                        }
-                        // 用户已经点了“先停下”就不再问：同一轮里剩下的工具调用直接拦掉
-                        if (limit > 0 && spent >= nextLimit && session.maxRounds != 0) {
-                            if (!MainActivity.visible) com.jack.ai.data.Routines.notify(getApplication(), "work-ask-$convId",
-                                "需要你确认：$workTitle", "这次任务已经花了 ¥%.2f，打开看看要不要继续".format(spent), openChat = convId)
-                            val ok = ask(
-                                "这次任务已经花了 ¥%.2f".format(spent),
-                                "超过了设定的 ¥%.2f。继续的话，再多花 ¥%.2f 会再问你。".format(nextLimit, limit),
-                                "继续",
-                            )
-                            if (ok) nextLimit = spent + limit
-                            else session.maxRounds = 0
-                        }
-                        if (session.maxRounds == 0) session.stopNote ?: "用户让你先停下（花费到了上限）。不要再调用工具，直接说明目前做到哪一步、还差什么。"
-                        else session.execute(name, args)
+                        replyEngine.execute(getApplication(), settings, session, gate, name, args)
                     },
                     onText = {
                         val now = System.currentTimeMillis()
@@ -781,8 +768,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         run {
                             val c = ev.exactCost ?: com.jack.ai.data.Pricing.priceAt(used, System.currentTimeMillis())
                                 ?.let { com.jack.ai.data.Pricing.cost(it, ev.promptTokens, ev.cacheHit ?: 0, ev.completionTokens) } ?: 0.0
-                            spent += c
-                            val total = spent
+                            gate.add(c)
+                            val total = gate.spent
                             patchMessage(convId, reply.id) { it.copy(cost = total) }
                         }
                     },
@@ -790,7 +777,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     onTools = {
                         goalOf(convId)?.let { g ->
                             if (g.status == "active") com.jack.ai.tools.TaskCheckpoint.save(
-                                com.jack.ai.tools.TaskCheckpoint.file(getApplication<Application>().filesDir, com.jack.ai.data.Goals.workId(convId)), g.id, history, spent)
+                                com.jack.ai.tools.TaskCheckpoint.file(getApplication<Application>().filesDir, com.jack.ai.data.Goals.workId(convId)), g.id, history, gate.spent)
                         }
                     },
                     onRound = { flush() },
@@ -885,11 +872,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 // （关了「记忆」就不写）
                 if (_state.value.settings.memoryEnabled) com.jack.ai.data.Timeline.scheduleSummary(getApplication(), convId)
                 // 插的话没来得及用上（回答已经收尾了）：等这次结束后当成新消息发出去
-                if (extraUser != REVIEW_PROMPT) taskSpend[convId] = spent to nextLimit
+                if (extraUser != REVIEW_PROMPT) taskSpend[convId] = gate.progress
                 // 已经花到上限的不自动接着做：接了也是马上停下问，不如等用户看了再说
-                val underLimit = limit <= 0 || spent < nextLimit
-                replyFollowUps(convId, reply.id, jobs[convId], myInterjections, myReports, work, extraUser,
-                    toolsStopped = session.maxRounds == 0, underLimit = underLimit, failure = failure)
+                replyFollowUps(convId, reply.id, currentCoroutineContext()[Job], myInterjections, myReports, work, extraUser,
+                    toolsStopped = session.maxRounds == 0, underLimit = gate.underLimit, failure = failure)
                 run {
                     val m = _state.value.conversations.firstOrNull { it.id == convId }?.messages?.firstOrNull { it.id == reply.id }
                     val result = m?.error ?: m?.content?.takeLast(200)?.trim().orEmpty().ifBlank { "已停止" }
