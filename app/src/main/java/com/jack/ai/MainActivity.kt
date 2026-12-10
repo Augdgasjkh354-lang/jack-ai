@@ -9,7 +9,6 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.viewModels
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_WEAK
 import androidx.biometric.BiometricManager.Authenticators.DEVICE_CREDENTIAL
@@ -123,7 +122,7 @@ internal fun screenOf(t: com.jack.ai.ui.KaviTab): Screen? = when (t) {
 }
 
 class MainActivity : FragmentActivity() {
-    private val vm: ChatViewModel by viewModels()
+    private val vm: ChatViewModel get() = (application as KaviApp).chatViewModel
 
     /** 正式版第一次打开、还没同意用户协议和隐私政策：只显示同意页，主界面和 ChatViewModel 都不建（见 Legal）。 */
     private var waitingConsent = false

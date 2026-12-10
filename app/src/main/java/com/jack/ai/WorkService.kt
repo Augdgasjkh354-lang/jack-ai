@@ -16,7 +16,7 @@ import com.jack.ai.data.Routines
 
 /**
  * 回答期间（Chat 和 Work 都是）开着的前台服务：App 切到后台也不会被系统停掉，通知栏显示进度。
- * 服务本身不干活，活还是 ChatViewModel 里的协程在干；它只是让进程活着。
+ * 应用进程里的回答引擎负责干活，服务负责保持进程运行和显示通知。
  */
 class WorkService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null

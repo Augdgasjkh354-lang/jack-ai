@@ -30,6 +30,20 @@ class SpendGateTest {
         assertEquals(1, asks)
     }
 
+    @Test fun resumeKeepsSpendAndNextLimit() = runBlocking {
+        val gate = SpendGate(4.0) { _, _ -> true }
+        gate.add(4.5)
+        assertNull(gate.check())
+
+        val resumed = SpendGate(4.0, gate.progress) { spent, over ->
+            assertEquals(8.5, spent, 0.0)
+            assertEquals(8.5, over, 0.0)
+            false
+        }
+        resumed.add(4.0)
+        assertEquals(SpendGate.STOP, resumed.check())
+    }
+
     @Test fun noLimitNeverAsks() = runBlocking {
         val gate = SpendGate(0.0) { _, _ -> error("不该问") }
         gate.add(1_000.0)

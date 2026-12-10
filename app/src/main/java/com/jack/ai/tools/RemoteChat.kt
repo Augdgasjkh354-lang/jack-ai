@@ -3,6 +3,7 @@ package com.jack.ai.tools
 import com.jack.ai.data.spaceOf
 import android.content.Context
 import android.net.Uri
+import com.jack.ai.KaviApp
 import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.chat.Agent
 import com.jack.ai.chat.ContextSlim
@@ -13,7 +14,6 @@ import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.GeneratedFile
 import com.jack.ai.data.InboxItem
-import com.jack.ai.data.Quota
 import com.jack.ai.data.Spill
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteFile
@@ -54,6 +54,7 @@ object RemoteChat {
     fun answered(id: String, ok: Boolean) { pending.remove(id)?.complete(ok) }
 
     suspend fun reply(ctx: Context, client: RemoteClient, m: RemoteMessage) = coroutineScope {
+        val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
         val s = store.loadSettings()
@@ -157,10 +158,7 @@ object RemoteChat {
                     maxRounds = { session.maxRounds },
                     maxToolCalls = { session.maxRounds },
                     execute = { name, args ->
-                        // 额度（5 小时 / 每周）用完、或花到上限用户没同意：不再调工具，让模型写出目前的结果
-                        val stop = Quota.blocked(ctx, s)?.let { Quota.message(it) + "。不要再调用工具，直接说明目前做到哪一步、还差什么，额度恢复后可以接着做。" }
-                            ?: gate.check()
-                        if (stop != null) { session.maxRounds = 0; stop } else session.execute(name, args)
+                        replyEngine.execute(ctx, s, session, gate, name, args)
                     },
                     images = { session.takeImages() },
                     retool = { tools(session.unlocked.toSet()) },
