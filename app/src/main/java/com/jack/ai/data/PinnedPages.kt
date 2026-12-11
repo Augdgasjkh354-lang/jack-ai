@@ -11,10 +11,10 @@ object PinnedPages {
     /** 最多放几个，多了侧边栏太长。 */
     const val MAX = 12
 
-    fun rel(ctx: Context, f: File): String = f.canonicalFile.relativeTo(Workspace.root(ctx).canonicalFile).path
+    fun rel(ctx: Context, f: File): String = if (MiniApps.installed(ctx, f)) "@app/" + f.relativeTo(MiniApps.root(ctx)).path else f.canonicalFile.relativeTo(Workspace.root(ctx).canonicalFile).path
 
     fun file(ctx: Context, rel: String): File? =
-        File(Workspace.root(ctx), rel).takeIf { it.isFile && !rel.contains("..") && it.extension.equals("html", true) }
+        (if (rel.startsWith("@app/")) File(MiniApps.root(ctx), rel.removePrefix("@app/")) else File(Workspace.root(ctx), rel)).takeIf { it.isFile && MiniApps.visible(ctx, it) && !rel.contains("..") && it.extension.equals("html", true) }
 
     fun title(rel: String) = rel.substringAfterLast('/').removeSuffix(".html")
 

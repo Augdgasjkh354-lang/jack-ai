@@ -1,5 +1,9 @@
 package com.jack.ai.ui
 
+import com.jack.ai.data.MiniApps
+import androidx.compose.runtime.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.ui.unit.dp
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -36,29 +40,60 @@ open class MiniAppActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val file = if (inApp) intent.getStringExtra(EXTRA_PATH)?.let(::File)?.takeIf { it.isFile && it.name.endsWith(".html", true) }
             else safeFile(this, intent.getStringExtra(EXTRA_PATH))
+        val game = file != null && runCatching { MiniApps.game(file) }.getOrDefault(false)
+        if (file != null && MiniApps.landscape(file)) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        else if (game) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        val title = file?.let { MiniApps.title(it) }.orEmpty()
+        if (file != null) runCatching { MiniApps.recent(file).apply { parentFile?.mkdirs(); writeText("") } }
         val settings = Store(this).loadSettings()
         setContent {
             JackTheme(settings.themeMode, settings.accent, settings.fontScale, settings.appIcon, settings.fontChoice, richFx = settings.richMotion) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     if (file == null) Text("这个小工具找不到了（可能对话被删了或文件改了名）。可以回到 Kavi 里重新放一次。", Modifier.padding(androidx.compose.ui.unit.Dp(24f)))
-                    else Scaffold(topBar = {
-                        TopAppBar(
-                            title = { Text(file.name.removeSuffix(".html"), maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
-                            navigationIcon = { if (inApp) IconButton(onClick = { finish() }) { Icon(Icons.Default.Close, "关闭") } },
-                            actions = {
-                                if (inApp) {
-                                    // 放到桌面：以后点桌面图标直接打开这个小工具
-                                    TextButton(onClick = {
-                                        if (!pin(this@MiniAppActivity, file)) android.widget.Toast.makeText(this@MiniAppActivity, "这个桌面不支持放快捷方式", android.widget.Toast.LENGTH_SHORT).show()
-                                    }) { Text("放到桌面") }
-                                    TextButton(onClick = {
-                                        shareFile(this@MiniAppActivity, com.jack.ai.data.GeneratedFile(file.name, file.absolutePath, "text/html", file.length()))
-                                    }) { Text("分享") }
+                    else {
+                        var compact by remember { mutableStateOf(game) }
+                        var paused by remember { mutableStateOf(false) }
+                        var error by remember { mutableStateOf<String?>(null) }
+                        var reload by remember { mutableIntStateOf(0) }
+                        fun pause() { paused = true; compact = false }
+                        androidx.activity.compose.BackHandler(game && !paused) { pause() }
+                        Scaffold(topBar = {
+                            if (!compact) TopAppBar(
+                                title = { Text(title, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                                navigationIcon = { IconButton(onClick = { finish() }) { Icon(Icons.Default.Close, "关闭") } },
+                                actions = {
+                                    if (inApp && MiniApps.visible(this@MiniAppActivity, file)) {
+                                        TextButton(onClick = {
+                                            if (!pin(this@MiniAppActivity, file)) android.widget.Toast.makeText(this@MiniAppActivity, "无法放到桌面", android.widget.Toast.LENGTH_SHORT).show()
+                                        }) { Text("桌面") }
+                                        if (!MiniApps.installed(this@MiniAppActivity, file)) TextButton(onClick = {
+                                            shareFile(this@MiniAppActivity, com.jack.ai.data.GeneratedFile(file.name, file.absolutePath, "text/html", file.length()))
+                                        }) { Text("分享") }
+                                    }
+                                    TextButton(onClick = { compact = true; paused = false }) { Text(if (paused) "继续" else "沉浸") }
+                                },
+                            )
+                        }) { p ->
+                            Column(Modifier.padding(p).fillMaxSize()) {
+                                error?.let { msg ->
+                                    Text(msg, color = MaterialTheme.colorScheme.error, maxLines = 2)
+                                    Row {
+                                        TextButton(onClick = { error = null; reload++ }) { Text("重新打开") }
+                                        TextButton(onClick = { error = null }) { Text("知道了") }
+                                    }
                                 }
-                            },
-                        )
-                    }) { p ->
-                        AppWebView(file, Modifier.padding(p).fillMaxSize(), inline = false)
+                                Box(Modifier.weight(1f)) {
+                                    key(reload) { AppWebView(file, Modifier.fillMaxSize(), inline = false, paused = paused, onError = { error = it }) }
+                                    if (compact) TextButton(onClick = { if (game) pause() else compact = false },
+                                        modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd)) { Text("•••") }
+                                    if (paused) Surface(Modifier.fillMaxSize()) {
+                                        Box(contentAlignment = androidx.compose.ui.Alignment.Center) {
+                                            Button(onClick = { compact = true; paused = false }) { Text("继续游戏") }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -76,16 +111,17 @@ open class MiniAppActivity : ComponentActivity() {
         fun safeFile(ctx: Context, path: String?): File? {
             val f = path?.let { File(it).canonicalFile } ?: return null
             val base = ctx.filesDir.canonicalPath + File.separator
-            return f.takeIf { it.path.startsWith(base) && it.isFile && it.name.endsWith(".html", true) }
+            return f.takeIf { it.path.startsWith(base) && MiniApps.visible(ctx, it) && it.isFile && it.name.endsWith(".html", true) }
         }
 
         /** 请桌面放一个图标；桌面不支持时返回 false。 */
         fun pin(ctx: Context, file: File): Boolean {
+            if (!MiniApps.visible(ctx, file)) return false
             if (!ShortcutManagerCompat.isRequestPinShortcutSupported(ctx)) return false
             val intent = Intent(ctx, MiniAppActivity::class.java).setAction(Intent.ACTION_VIEW)
                 .putExtra(EXTRA_PATH, file.absolutePath).addFlags(Intent.FLAG_ACTIVITY_NEW_DOCUMENT or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
             val info = ShortcutInfoCompat.Builder(ctx, "app-" + file.absolutePath.hashCode().toUInt().toString(16))
-                .setShortLabel(file.name.removeSuffix(".html").take(20))
+                .setShortLabel(MiniApps.title(file).take(20))
                 .setIcon(IconCompat.createWithResource(ctx, com.jack.ai.R.mipmap.ic_launcher_k))
                 .setIntent(intent).build()
             return ShortcutManagerCompat.requestPinShortcut(ctx, info, null)

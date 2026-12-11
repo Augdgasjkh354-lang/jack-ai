@@ -1,5 +1,9 @@
 package com.jack.ai.ui
 
+import com.jack.ai.data.MiniApps
+import com.jack.ai.data.AppSnapshot
+import kotlinx.coroutines.cancel
+import androidx.compose.runtime.*
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
@@ -47,7 +51,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.jack.ai.data.GeneratedFile
-import com.jack.ai.data.SafeFile
 import com.jack.ai.data.Verify
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -64,7 +67,7 @@ object AppTouch {
 }
 
 /** 小工具存的数据放在对话文件夹的 .appdata 里，跟着文件夹一起备份。 */
-private fun dataFile(app: File) = File(app.parentFile, ".appdata/${app.name}.json")
+private fun dataFile(app: File) = MiniApps.data(app)
 
 /**
  * 网页里能调用的 jack.save / jack.load，以及上报高度和报错。
@@ -84,6 +87,9 @@ private class AppBridge(
      * jack.ask 的上下文：按 seat 分开（牌桌上每个对手一份，互不相通），只往后加（缓存接得上）；
      * 这个 seat 的 system 或模型换了就重来。
      */
+    private val snapshot = AppSnapshot(dataFile(app))
+    @Volatile var active = true
+    fun close() { active = false; scope.cancel() }
     private val minds = HashMap<String, Pair<String, com.jack.ai.data.games.GameMind>>()
     private val inFlight = java.util.concurrent.atomic.AtomicInteger()
 
@@ -93,6 +99,7 @@ private class AppBridge(
      */
     @JavascriptInterface
     fun ask(id: String, prompt: String, opts: String) {
+        if (!active) return done(id, false, "页面已暂停")
         val c = ctx ?: return done(id, false, "这里不能问 Kavi")
         if (inFlight.incrementAndGet() > 2) { inFlight.decrementAndGet(); return done(id, false, "问得太快了，等上一个回完") }
         scope.launch {
@@ -147,14 +154,12 @@ private class AppBridge(
     }
 
     @JavascriptInterface
-    fun save(json: String) {
-        // 德州扑克这类存了手牌记录、训练记录的游戏，存档能到一两 MB
-        if (json.length > 8_000_000) return
-        runCatching { SafeFile.writeText(dataFile(app), json) }
+    fun save(json: String): Boolean {
+        return runCatching { snapshot.write(json) }.onFailure { error("未保存：" + it.message) }.isSuccess
     }
 
     @JavascriptInterface
-    fun load(): String = runCatching { SafeFile.readText(dataFile(app)) }.getOrNull().orEmpty()
+    fun load(): String = runCatching { snapshot.read() }.onFailure { error("存档读取失败") }.getOrDefault("")
 
     @JavascriptInterface
     fun height(px: Int) { main.post { onHeight(px) } }
@@ -165,12 +170,44 @@ private class AppBridge(
 
 /** 放在网页最前面：提供 jack.save / jack.load，报错和内容高度报给 App。 */
 private const val SHIM = """<script>
-window.jack={save:function(o){try{JackBridge.save(JSON.stringify(o))}catch(e){}},load:function(){try{var s=JackBridge.load();return s?JSON.parse(s):null}catch(e){return null}},
+if(window.kaviFull){
+  const audio=new Set();
+  if(window.AudioContext){
+    window.AudioContext=class extends window.AudioContext{
+      constructor(...args){super(...args);audio.add(this)}
+      close(){audio.delete(this);return super.close()}
+    };
+  }
+  const resumeAudio=new Set();
+  const delayed=new Map(), later=window.setTimeout.bind(window), clear=window.clearTimeout.bind(window);
+  let paused=false;
+  window.setTimeout=function(fn,ms,...args){
+    if(typeof fn!=='function')return later(fn,ms,...args);
+    const id=later(()=>{if(paused)delayed.set(id,()=>fn(...args));else fn(...args)},ms);
+    return id;
+  };
+  window.clearTimeout=id=>{delayed.delete(id);clear(id)};
+  const tick=window.setInterval.bind(window);
+  window.setInterval=(fn,ms,...args)=>typeof fn==='function'?tick(()=>{if(!paused)fn(...args)},ms):tick(fn,ms,...args);
+  const frame=window.requestAnimationFrame.bind(window);
+  window.requestAnimationFrame=fn=>frame(t=>{if(paused)delayed.set('f'+t+delayed.size,()=>frame(fn));else fn(t)});
+  addEventListener('kaviPause',()=>{
+    paused=true;
+    for(const a of audio)if(a.state==='running'){resumeAudio.add(a);a.suspend()}
+  });
+  addEventListener('kaviResume',()=>{
+    paused=false;
+    for(const a of resumeAudio)if(a.state==='suspended')a.resume();
+    resumeAudio.clear();
+    const pending=Array.from(delayed.values());delayed.clear();pending.forEach(fn=>later(fn,0))});
+}
+window.jack={records:function(op,id,v,n){return JSON.parse(AppRecords.request(op,id||0,v||"",n||0))},save:function(o){try{return JackBridge.save(JSON.stringify(o))}catch(e){JackBridge.error("存档格式不正确");return false}},load:function(){try{var s=JackBridge.load();return s?JSON.parse(s):null}catch(e){return null}},
 _n:0,_cb:{},ask:function(p,o){return new Promise(function(res,rej){var id='q'+(++jack._n);jack._cb[id]=[res,rej];try{JackBridge.ask(id,String(p),JSON.stringify(o||{}))}catch(e){delete jack._cb[id];rej(e)}})},
 models:function(){try{return JSON.parse(JackBridge.models())}catch(e){return {list:[],def:''}}},
 _done:function(id,ok,t){var c=jack._cb[id];if(!c)return;delete jack._cb[id];if(ok)c[0](t);else c[1](new Error(t))}};
+jack.load();
 window.addEventListener('error',function(e){try{JackBridge.error((e.message||'出错了')+(e.lineno?'（第 '+e.lineno+' 行）':''))}catch(_){}});
-(function(){var last=0;function h(){try{var v=Math.ceil(document.documentElement.scrollHeight);if(v!==last){last=v;JackBridge.height(v)}}catch(e){}}
+(function(){if(window.kaviFull)return;var last=0;function h(){try{var v=Math.ceil(document.documentElement.scrollHeight);if(v!==last){last=v;JackBridge.height(v)}}catch(e){}}
 window.addEventListener('load',h);setInterval(h,700);})();
 </script>"""
 
@@ -189,9 +226,50 @@ internal fun withShim(html: String): String {
  */
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
-fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560, onError: (String) -> Unit = {}) {
+fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560, paused: Boolean = false, onError: (String) -> Unit = {}) {
     var heightPx by remember(file.path) { mutableIntStateOf(0) }
-    val base = "https://app.jack.local/"
+    val context = LocalContext.current
+    val installed = MiniApps.installed(context, file)
+    val dir = file.parentFile!!
+    val base = if (installed) "https://a-${dir.parentFile!!.name}.jack.local/" else "https://app.jack.local/"
+    val page by produceState<String?>(null, file, inline) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val html = runCatching { file.readText() }.getOrDefault("<p>小工具文件已被删除</p>")
+            val policy = if (installed) """<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; form-action 'none'; worker-src blob:">""" else ""
+            val flags = if (inline) "" else "<script>window.kaviFull=true</script>"
+            withShim(html).replaceFirst(SHIM, policy + flags + SHIM)
+        }
+    }
+    val content = page ?: return
+    val owner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    var canBack by remember { mutableStateOf(false) }
+    var browser by remember { mutableStateOf<WebView?>(null) }
+    var bridge by remember { mutableStateOf<AppBridge?>(null) }
+    val records = remember(file) { if (installed) AppRecords(File(dir.parentFile, "records.db")) else null }
+    var background by remember { mutableStateOf(false) }
+    LaunchedEffect(paused, background, browser) {
+        val web = browser ?: return@LaunchedEffect
+        bridge?.active = !paused && !background
+        if (paused || background) {
+            web.evaluateJavascript("window.dispatchEvent(new Event('kaviPause'));document.querySelectorAll('audio,video').forEach(m=>m.pause())", null)
+            web.onPause()
+        } else {
+            web.onResume()
+            web.evaluateJavascript("window.dispatchEvent(new Event('kaviResume'))", null)
+        }
+    }
+    DisposableEffect(owner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> background = true
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> background = false
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose { owner.lifecycle.removeObserver(observer); bridge?.close(); records?.close() }
+    }
+    androidx.activity.compose.BackHandler(enabled = !inline && canBack) { browser?.goBack() }
     // 网页报的是 CSS 像素，加了 viewport 之后它就等于 dp
     val sized = if (inline) modifier.fillMaxWidth().height(heightPx.toFloat().coerceIn(160f, maxHeightDp.toFloat()).dp)
     else modifier.fillMaxSize()
@@ -207,7 +285,13 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                 settings.mediaPlaybackRequiresUserGesture = true
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 val web = this
-                addJavascriptInterface(AppBridge(file, { heightPx = it }, onError, ctx.applicationContext) { js -> web.evaluateJavascript(js, null) }, "JackBridge")
+                browser = web
+                records?.let { addJavascriptInterface(it, "AppRecords") }
+                val api = AppBridge(file, { heightPx = it }, onError,
+                    if (installed && !File(dir.parentFile, "copy").exists()) null else ctx.applicationContext
+                ) { js -> if (browser === web) web.evaluateJavascript(js, null) }
+                bridge = api
+                addJavascriptInterface(api, "JackBridge")
                 webChromeClient = object : WebChromeClient() {
                     override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                         if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) onError("${m.message()}（第 ${m.lineNumber()} 行）".take(300))
@@ -216,11 +300,30 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                 }
                 webViewClient = object : WebViewClient() {
                     // 网页进程没了（崩溃或内存紧被收回，和 Kavi 浏览器共用一个进程）：丢掉这个网页窗口，不接住的话整个 App 会被系统关掉
-                    override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean = view.dropAfterRendererGone()
+                    override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                        browser = null
+                        api.close()
+                        onError("页面已被系统回收，请重新打开")
+                        return view.dropAfterRendererGone()
+                    }
+                    override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) { canBack = view.canGoBack() }
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                         val url = request.url
                         if (url.scheme == "data" || url.scheme == "blob") return null
-                        if (url.scheme == "https" && url.host in Verify.APP_HOSTS) return null
+                        if (installed && url.toString().startsWith(base)) {
+                            val path = url.path.orEmpty().removePrefix("/")
+                            val resource = runCatching { File(dir, path).canonicalFile }.getOrNull()
+                            if (resource != null && path.split('/').none { it.startsWith(".") } && resource.path.startsWith(dir.canonicalPath + "/") && resource.isFile) {
+                                val type = when (resource.extension.lowercase()) {
+                                    "js", "mjs" -> "text/javascript"
+                                    "css" -> "text/css"
+                                    "wasm" -> "application/wasm"
+                                    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(resource.extension.lowercase()) ?: "application/octet-stream"
+                                }
+                                runCatching { resource.inputStream() }.getOrNull()?.let { return WebResourceResponse(type, null, it) }
+                            }
+                        }
+                        if (!installed && url.scheme == "https" && url.host in Verify.APP_HOSTS) return null
                         // 其余联网一律拦下：小工具不该偷偷往外发数据
                         return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
                     }
@@ -228,6 +331,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                         val url = request.url
                         if (url.toString().startsWith(base) && url.fragment != null) return false
+                        if (installed) return true
                         if (url.scheme == "http" || url.scheme == "https") Links.open(ctx, url.toString())
                         return true
                     }
@@ -239,11 +343,10 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                     }
                     false
                 }
-                val html = runCatching { file.readText() }.getOrDefault("<p>小工具文件已被删除</p>")
-                loadDataWithBaseURL(base, withShim(html), "text/html", "utf-8", null)
+                loadDataWithBaseURL(base, content, "text/html", "utf-8", null)
             }
         },
-        onRelease = { it.destroy() },
+        onRelease = { browser = null; it.destroy() },
     )
 }
 
@@ -274,7 +377,11 @@ fun AppCard(f: GeneratedFile, onFix: ((String) -> Unit)?) {
                 TextButton(onClick = { full = true }) { Text("全屏") }
                 TextButton(onClick = { shareFile(ctx, f) }) { Text("分享") }
             }
-            key(f.path, file.lastModified(), reload) {
+            val game by produceState<Boolean?>(null, f.path, reload) {
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { MiniApps.game(file) }.getOrDefault(true) }
+            }
+            if (game == true) TextButton(onClick = { full = true }) { Text("进入游戏 →") }
+            if (game == false && !full) key(f.path, file.lastModified(), reload) {
                 AppWebView(file, Modifier.padding(horizontal = 4.dp), onError = { error = it })
             }
             error?.let { e ->

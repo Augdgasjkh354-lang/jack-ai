@@ -39,6 +39,10 @@ fun PageScreen(vm: ChatViewModel, state: UiState, rel: String, onBack: () -> Uni
     // 文件没了（对话删了之类）：退回去，侧边栏里那一项也不会再显示
     LaunchedEffect(file) { if (file == null) onBack() }
     if (file == null) return
+    if (com.jack.ai.data.MiniApps.installed(ctx, file) || runCatching { com.jack.ai.data.MiniApps.game(file) }.getOrDefault(false)) {
+        AppViewer(file, onBack)
+        return
+    }
     var menu by remember { mutableStateOf(false) }
     Scaffold(
         topBar = {

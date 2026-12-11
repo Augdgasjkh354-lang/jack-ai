@@ -114,7 +114,7 @@ enum class SubPage(val id: String, val label: String, val group: KaviTab) {
     MEMORY("memory", "记忆", KaviTab.MEMORY),
     REVIEW("review", "复习卡片", KaviTab.MEMORY),
     SKILLS("skills", "技能", KaviTab.TOOLS),
-    APPS("apps", "小工具", KaviTab.TOOLS),
+    APPS("apps", "应用库", KaviTab.TOOLS),
     GAMES("games", "游戏", KaviTab.TOOLS);
 
     companion object {

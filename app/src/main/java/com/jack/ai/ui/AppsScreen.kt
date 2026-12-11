@@ -2,6 +2,10 @@ package com.jack.ai.ui
 
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.background
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -36,30 +40,52 @@ import com.jack.ai.data.Workspace
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import com.jack.ai.data.MiniApps
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** 做过的所有小工具，按最近改动排；点开全屏用，也能删。 */
+private data class LibraryItem(val file: File, val title: String, val game: Boolean, val opened: Long)
+
+/** 最近打开的排在前面，区分工作区原件与独立副本。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit = {}, onTogglePage: (File) -> Unit = {}) {
     val ctx = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
-    val apps by produceState(emptyList<File>(), refresh) {
+    val library by produceState(emptyList<LibraryItem>(), refresh) {
         value = withContext(Dispatchers.IO) {
-            Workspace.root(ctx).listFiles().orEmpty().filter { it.isDirectory }
-                // 设计图的底稿也是 .html，但不是小工具（聊天里也不显示它），不列
-                .flatMap { dir -> Workspace.files(dir).filter { it.extension.equals("html", true) && !com.jack.ai.data.design.DesignTemplates.isSource(it) } }
-                .sortedByDescending { it.lastModified() }
+            MiniApps.list(ctx).map { f ->
+                LibraryItem(f, MiniApps.title(f), runCatching { MiniApps.game(f) }.getOrDefault(false), MiniApps.recent(f).lastModified())
+            }
         }
     }
+    val apps = remember(library) { library.map { it.file } }
+    val details = remember(library) { library.associateBy { it.file } }
     var open by remember { mutableStateOf<File?>(null) }
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var busy by remember { mutableStateOf(false) }
+    fun install(make: () -> File) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            runCatching { withContext(Dispatchers.IO) { make() } }
+                .onSuccess { refresh++; open = it }
+                .onFailure { android.widget.Toast.makeText(ctx, "保存失败：" + it.message, android.widget.Toast.LENGTH_LONG).show() }
+            busy = false
+        }
+    }
+    val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) {
+        uri -> if (uri != null) install { MiniApps.importZip(ctx, uri) }
+    }
+    var filter by remember { mutableIntStateOf(0) }
     var deleting by remember { mutableStateOf<File?>(null) }
     // 做得多了一页翻不完：和下载页一样，多于 8 个出搜索框（按名字和来自哪个对话搜）
     var query by remember { mutableStateOf("") }
     /** 文件夹名是对话编号，或者 p_项目编号。 */
     fun from(f: File): String {
+        if (MiniApps.installed(ctx, f)) return "独立应用"
         val key = f.parentFile?.name.orEmpty()
         return if (key.startsWith("p_")) state.project(key.removePrefix("p_"))?.let { "项目「${it.name}」" } ?: ""
         else state.conversations.firstOrNull { it.id == key }?.let { "「${it.title}」" } ?: ""
@@ -71,7 +97,7 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
         topBar = {
             androidx.compose.material3.LargeTopAppBar(
                 scrollBehavior = bigBar,
-                title = { Text("小工具") },
+                title = { Text("应用库") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
             )
         },
@@ -81,6 +107,20 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("点应用旁的 ⋮ 保存独立副本，删除原对话后仍可使用。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Row {
+                        Button(onClick = { install { MiniApps.ledger(ctx) } }, enabled = !busy) { Text("新建账本") }
+                        TextButton(onClick = { picker.launch(arrayOf("application/zip", "application/x-zip-compressed")) }, enabled = !busy) { Text("导入 ZIP") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("全部", "独立应用", "游戏").forEachIndexed { index, label ->
+                            androidx.compose.material3.FilterChip(selected = filter == index, onClick = { filter = index }, label = { Text(label) })
+                        }
+                    }
+                }
+            }
             if (apps.isEmpty()) {
                 item {
                     Text(
@@ -91,14 +131,23 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
             }
             if (apps.size > 8 || query.isNotEmpty()) item { SearchField(query, { query = it }, placeholder = "搜小工具名字或对话") }
             val q = query.trim()
-            items(apps.filter { q.isEmpty() || it.name.contains(q, true) || from(it).contains(q, true) }, key = { it.absolutePath }) { f ->
+            val shown = apps.filter { (filter == 0 || filter == 1 && MiniApps.installed(ctx, it) || filter == 2 && details.getValue(it).game) && (q.isEmpty() || details.getValue(it).title.contains(q, true) || from(it).contains(q, true)) }
+            if (shown.isEmpty() && apps.isNotEmpty()) item { Text("暂无匹配的应用") }
+            items(shown, key = { it.absolutePath }) { f ->
                 Card(onClick = { open = f }, modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(f.name.removeSuffix(".html"), style = MaterialTheme.typography.titleSmall)
+                        val item = details.getValue(f)
+                        val color = if (item.game) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer
+                        Box(Modifier.size(44.dp).background(color, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
+                            Text(if (item.game) "✦" else item.title.take(1), style = MaterialTheme.typography.titleLarge,
+                                color = if (item.game) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer)
+                        }
+                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                            if (f == shown.first() && item.opened > 0) Text("最近使用", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+                            Text(item.title, style = MaterialTheme.typography.titleSmall)
                             Text(
-                                SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(f.lastModified())) +
-                                    from(f).let { if (it.isEmpty()) "" else " · 来自$it" },
+                                SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(item.opened.takeIf { it > 0 } ?: f.lastModified())) +
+                                    from(f).let { if (it.isEmpty()) "" else " · $it" },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -109,6 +158,10 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                         androidx.compose.foundation.layout.Box {
                             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "更多") }
                             androidx.compose.material3.DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                if (!MiniApps.installed(ctx, f)) androidx.compose.material3.DropdownMenuItem(text = { Text("保存为独立副本") }, onClick = {
+                                    menu = false
+                                    install { MiniApps.copy(ctx, f) }
+                                })
                                 convId?.let { id -> androidx.compose.material3.DropdownMenuItem(text = { Text("去对话") }, onClick = { menu = false; onOpenChat(id) }) }
                                 val inDrawer = com.jack.ai.data.PinnedPages.rel(ctx, f) in state.settings.pinnedPages
                                 androidx.compose.material3.DropdownMenuItem(text = { Text(if (inDrawer) "移出侧边栏" else "放进侧边栏") }, onClick = { menu = false; onTogglePage(f) })
@@ -116,7 +169,7 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                                     menu = false
                                     if (!MiniAppActivity.pin(ctx, f)) android.widget.Toast.makeText(ctx, "这个桌面不支持放快捷方式", android.widget.Toast.LENGTH_SHORT).show()
                                 })
-                                androidx.compose.material3.DropdownMenuItem(text = { Text("分享") }, onClick = {
+                                if (!MiniApps.installed(ctx, f)) androidx.compose.material3.DropdownMenuItem(text = { Text("分享") }, onClick = {
                                     menu = false; shareFile(ctx, com.jack.ai.data.GeneratedFile(f.name, f.absolutePath, "text/html"))
                                 })
                                 androidx.compose.material3.DropdownMenuItem(text = { Text("删除", color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; deleting = f })
@@ -129,11 +182,22 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
     }
     open?.let { f -> AppViewer(f) { open = null; refresh++ } }
     deleting?.let { f ->
-        ConfirmDeleteDialog("删除小工具？", "「${f.name.removeSuffix(".html")}」和它存的数据都会被删掉。", onDismiss = { deleting = null }) {
-            Workspace.delete(f)
-            File(f.parentFile, ".appdata/${f.name}.json").delete()
+        ConfirmDeleteDialog("删除应用？", "「${MiniApps.title(f)}」和它存的数据都会被删掉。", onDismiss = { deleting = null }) {
             deleting = null
-            refresh++
+            if (com.jack.ai.data.PinnedPages.rel(ctx, f) in state.settings.pinnedPages) onTogglePage(f)
+            scope.launch {
+                val removed = withContext(Dispatchers.IO) {
+                    if (MiniApps.installed(ctx, f)) f.parentFile!!.parentFile!!.deleteRecursively()
+                    else {
+                        Workspace.delete(f)
+                        MiniApps.recent(f).delete()
+                        MiniApps.data(f).delete()
+                        !f.exists()
+                    }
+                }
+                if (!removed) android.widget.Toast.makeText(ctx, "删除未完成", android.widget.Toast.LENGTH_SHORT).show()
+                refresh++
+            }
         }
     }
 }

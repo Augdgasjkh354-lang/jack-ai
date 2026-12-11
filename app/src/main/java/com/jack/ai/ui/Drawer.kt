@@ -141,11 +141,22 @@ fun HistoryDrawer(
     val colors = MaterialTheme.colorScheme
     // 写了一半没发的对话：像微信那样标一行红色的「草稿」
     val draftStore = remember { DraftStore(ctx) }
+    var removingApps by remember { mutableStateOf<Pair<Conversation, String>?>(null) }
+    removingApps?.let { (chat, names) ->
+        ConfirmDeleteDialog("对话中的应用也会删除", "下列原件及进度会一起删除，独立副本不受影响。可先去应用库保存独立副本。\n$names",
+            onDismiss = { removingApps = null }) { removingApps = null; deleteNow(chat) }
+    }
+    fun requestDelete(chat: Conversation) {
+        val names = if (chat.projectId != null) "" else com.jack.ai.data.Workspace.files(com.jack.ai.data.Workspace.dir(ctx, chat.id))
+            .filter { it.extension.equals("html", true) && !com.jack.ai.data.design.DesignTemplates.isSource(it) }
+            .joinToString("、", limit = 5) { it.nameWithoutExtension }
+        if (names.isEmpty()) deleteNow(chat) else removingApps = chat to names
+    }
     val draftTick = DraftStore.changes
     fun chatRow(c: Conversation): @Composable () -> Unit = {
         val draft = remember(c.id, draftTick) { draftStore.get(c.id).replace(Regex("""\s+"""), " ").trim() }
         // 「⋯」只在当前对话上显示，其他的长按出菜单，列表看着清爽些
-        ChatItem(c, c.id == state.currentId, { onSelect(c.id) }, { renaming = c }, { deleteNow(c) }, onPin = { onPin(c.id) },
+        ChatItem(c, c.id == state.currentId, { onSelect(c.id) }, { renaming = c }, { requestDelete(c) }, onPin = { onPin(c.id) },
             onMemory = { onMemory(c) }, showMore = c.id == state.currentId, answering = c.id in state.streamingIds, draft = draft)
     }
     ModalDrawerSheet(drawerContainerColor = colors.background, drawerShape = RoundedCornerShape(topEnd = 30.dp, bottomEnd = 30.dp)) {
@@ -222,7 +233,13 @@ fun HistoryDrawer(
                 val pages = state.settings.pinnedPages.filter { com.jack.ai.data.PinnedPages.file(ctx, it) != null }
                 if (pages.isNotEmpty()) {
                     item { SectionLabel("我的页面") }
-                    items(pages, key = { "page$it" }) { rel -> PageRow(com.jack.ai.data.PinnedPages.title(rel)) { onOpenPage(rel) } }
+                    items(pages, key = { "page$it" }) { rel ->
+                        val label = remember(rel) {
+                            com.jack.ai.data.PinnedPages.file(ctx, rel)?.let { com.jack.ai.data.MiniApps.title(it) }
+                                ?: com.jack.ai.data.PinnedPages.title(rel)
+                        }
+                        PageRow(label) { onOpenPage(rel) }
+                    }
                 }
                 if (pinned.isNotEmpty()) {
                     item { SectionLabel("置顶") }
