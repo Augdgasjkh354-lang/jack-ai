@@ -55,6 +55,7 @@ internal suspend fun ToolSession.studioTool(args: JsonObject): String = withCont
             "context" -> buildString {
                 appendLine("入口：${studio.entry.name}，当前版本：${studio.current}。以下为草稿，正式存档不可读。")
                 appendLine(studio.summary())
+                appendLine("""游戏在 head 前4096字符加 <meta name="kavi-sdk" content="1">，宿主自动注入 KaviGame。scene(name,assets=>({step(dt,pad){},draw(t){},button(i){},pause(){},resume(){},exit(){}})) 自动卸载旧场景，assets.image/json/sound(path) 异步加载，assets.signal 用于取消监听。canvas(node,w,h) 返回 ctx 和 point(event)。saves() 只建一次，read(id) 和 write(state,id) 默认 auto，另有 1/2/3。play(频率,秒)、haptic()、stats()、remember(actor,event)、speak(actor,world,离线回复)。试用和改版后的风屿商行只用离线角色。""")
                 appendLine(studio.log.take(800))
             }
             "read" -> studio.read(path, args["start"].text().toIntOrNull() ?: 0)

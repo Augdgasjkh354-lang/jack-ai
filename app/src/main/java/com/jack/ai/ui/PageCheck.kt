@@ -118,7 +118,7 @@ object PageCheck {
             w.measure(View.MeasureSpec.makeMeasureSpec(pxW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(pxH, View.MeasureSpec.EXACTLY))
             w.layout(0, 0, pxW, pxH)
             if (trial) {
-                val html = withContext(Dispatchers.IO) { runtimePage(page, true, false) }
+                val html = withContext(Dispatchers.IO) { runtimePage(ctx, page, true, false) }
                 w.loadDataWithBaseURL("https://$host/", html, "text/html", "utf-8", null)
             } else w.loadUrl("https://$HOST/" + page.relativeTo(root).path.replace(File.separatorChar, '/'))
             if (withTimeoutOrNull(20_000) { loaded.await() } == null) log += "[warning] 20 秒还没加载完，按现在的样子检查"

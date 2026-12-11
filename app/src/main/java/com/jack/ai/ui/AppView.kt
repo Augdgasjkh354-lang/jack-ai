@@ -223,11 +223,17 @@ internal fun withShim(html: String): String {
     else viewport + SHIM + html
 }
 
-internal fun runtimePage(file: File, installed: Boolean, inline: Boolean): String {
+private const val GAME_SDK = """<meta name="kavi-sdk" content="1">"""
+
+internal fun runtimePage(ctx: android.content.Context, file: File, installed: Boolean, inline: Boolean): String {
     val html = runCatching { file.readText() }.getOrDefault("<p>小工具文件已被删除</p>")
     val policy = if (installed) """<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; form-action 'none'; worker-src blob:">""" else ""
     val flags = if (inline) "" else "<script>window.kaviFull=true</script>"
-    return withShim(html).replaceFirst(SHIM, policy + flags + SHIM)
+    val sdk = if (installed && !inline && html.take(4096).contains(GAME_SDK)) {
+        val js = ctx.assets.open("games/sdk-v1.js").bufferedReader().use { it.readText() }
+        "<script>$js</script>"
+    } else ""
+    return withShim(html).replaceFirst(SHIM, policy + flags + SHIM + sdk)
 }
 
 /**
@@ -246,7 +252,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
     val base = if (installed) "https://a-${home.name}.jack.local/" else "https://app.jack.local/"
     val page by produceState<String?>(null, file, inline) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runtimePage(source, installed, inline)
+            runtimePage(context, source, installed, inline)
         }
     }
     val content = page ?: return
@@ -255,6 +261,12 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
     var browser by remember { mutableStateOf<WebView?>(null) }
     var bridge by remember { mutableStateOf<AppBridge?>(null) }
     val records = remember(file) { if (installed) AppRecords(File(home, "records.db")) else null }
+    var device by remember { mutableStateOf<GameDevice?>(null) }
+    val registered = device
+    DisposableEffect(registered) {
+        if (registered != null) context.applicationContext.registerComponentCallbacks(registered)
+        onDispose { if (registered != null) context.applicationContext.unregisterComponentCallbacks(registered) }
+    }
     var background by remember { mutableStateOf(false) }
     LaunchedEffect(paused, background, browser) {
         val web = browser ?: return@LaunchedEffect
@@ -296,9 +308,14 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                 setBackgroundColor(android.graphics.Color.TRANSPARENT)
                 val web = this
                 browser = web
+                if (installed && content.contains(GAME_SDK)) {
+                    val native = GameDevice(web, MiniApps.originalWind(file))
+                    device = native
+                    addJavascriptInterface(native, "KaviDevice")
+                }
                 records?.let { addJavascriptInterface(it, "AppRecords") }
                 val api = AppBridge(file, { heightPx = it }, onError,
-                    if (installed && !File(home, "copy").exists()) null else ctx.applicationContext
+                    if (installed && !File(home, "copy").exists() && !MiniApps.originalWind(file)) null else ctx.applicationContext
                 ) { js -> if (browser === web) web.evaluateJavascript(js, null) }
                 bridge = api
                 addJavascriptInterface(api, "JackBridge")
@@ -312,6 +329,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                     // 网页进程没了（崩溃或内存紧被收回，和 Kavi 浏览器共用一个进程）：丢掉这个网页窗口，不接住的话整个 App 会被系统关掉
                     override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
                         browser = null
+                        device = null
                         api.close()
                         onError("页面已被系统回收，请重新打开")
                         return view.dropAfterRendererGone()

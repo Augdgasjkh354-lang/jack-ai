@@ -75,6 +75,22 @@ object MiniApps {
         }
     }
 
+    fun isWind(f: File) = File(f.parentFile!!.parentFile, "wind-v1").isFile
+
+    /** 仅信任 APK 随附的首版。导入、检查、试用或改版后的代码没有模型权限。 */
+    fun originalWind(f: File) = isWind(f) && AppStudio(f).current == 0L
+
+    @Synchronized fun wind(c: Context): File {
+        list(c).firstOrNull { installed(c, it) && isWind(it) }?.let { return it }
+        return create(c) { web ->
+            for (name in c.assets.list("games/wind").orEmpty()) {
+                c.assets.open("games/wind/$name").use { src -> File(web, name).outputStream().use { src.copyTo(it) } }
+            }
+            File(web.parentFile, "wind-v1").createNewFile()
+            File(web, "index.html")
+        }
+    }
+
     fun ledger(c: Context) = create(c) { web ->
         for (name in listOf("index.html", "ledger.js", "ledger.css", "manifest.json")) {
             c.assets.open("ledger/$name").use { src -> File(web, name).outputStream().use { src.copyTo(it) } }

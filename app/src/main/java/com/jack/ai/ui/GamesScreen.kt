@@ -66,6 +66,8 @@ import com.jack.ai.UiState
 import com.jack.ai.data.Workspace
 import com.jack.ai.data.backgroundModelKey
 import com.jack.ai.data.modelChoices
+import kotlinx.coroutines.launch
+import com.jack.ai.data.MiniApps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -78,13 +80,15 @@ internal fun isGameHtml(head: String): Boolean = com.jack.ai.data.games.GameFile
 @Composable
 fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenChat: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    var launching by remember { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
     val games by produceState(emptyList<File>(), refresh) {
         value = withContext(Dispatchers.IO) {
             // 自带游戏本身在上面单列；它文件夹里别的游戏（换新版时留下的「（旧版）」）照常列在下面
             val builtin = com.jack.ai.data.games.BuiltinGame.entries.associate { it.convId to it.title + ".html" }
             com.jack.ai.data.MiniApps.list(ctx).filter { f ->
-                f.name != builtin[f.parentFile?.name] && runCatching { com.jack.ai.data.MiniApps.game(f) }.getOrDefault(false)
+                f.name != builtin[f.parentFile?.name] && !(MiniApps.installed(ctx, f) && MiniApps.isWind(f)) && runCatching { com.jack.ai.data.MiniApps.game(f) }.getOrDefault(false)
             }
         }
     }
@@ -115,6 +119,28 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item { GameSection("和 Kavi 一起玩") }
+            item {
+                Card(onClick = {
+                    if (!launching) {
+                        launching = true
+                        scope.launch {
+                            runCatching { withContext(Dispatchers.IO) { MiniApps.wind(ctx) } }
+                                .onSuccess { open = it }
+                                .onFailure { android.widget.Toast.makeText(ctx, "游戏启动失败：${it.message}", android.widget.Toast.LENGTH_LONG).show() }
+                            launching = false
+                        }
+                    }
+                }, modifier = Modifier.fillMaxWidth()) {
+                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text("⚓", fontSize = 28.sp, modifier = Modifier.width(48.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(if (launching) "正在装船…" else "风屿商行", style = MaterialTheme.typography.titleMedium)
+                            Text("海岛贸易 · 接委托、换新船，十八天振兴商行", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text("出航 ›", color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
             items(com.jack.ai.data.games.BuiltinGame.entries.toList(), key = { it.convId }) { game ->
                 Card(onClick = { open = vm.ensureGame(game) }, modifier = Modifier.fillMaxWidth()) {
                     Row(Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
