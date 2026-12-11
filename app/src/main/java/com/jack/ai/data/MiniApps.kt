@@ -10,11 +10,12 @@ import org.json.JSONObject
 /** 独立副本的 UUID 永不复用。程序、存档、最近使用时间分开，随全量备份走。 */
 object MiniApps {
     fun root(c: Context) = File(c.filesDir, "miniapps")
-    fun installed(c: Context, f: File) = f.parentFile?.parentFile?.parentFile == root(c)
+    fun preview(c: Context, f: File) = f.parentFile?.parentFile?.parentFile == File(c.cacheDir, "miniapps")
+    fun installed(c: Context, f: File) = f.parentFile?.parentFile?.parentFile == root(c) || preview(c, f)
     fun data(f: File) = File(f.parentFile, ".appdata/${f.name}.json")
     private fun manifest(f: File): JSONObject? {
         if (f.parentFile?.parentFile?.parentFile?.name != "miniapps") return null
-        val file = File(f.parentFile, "manifest.json")
+        val file = File(AppStudio(f).source().parentFile, "manifest.json")
         return if (file.length() in 1..65536) runCatching { JSONObject(file.readText()) }.getOrNull() else null
     }
     fun title(f: File) = manifest(f)?.optString("name")?.take(50)?.takeIf { it.isNotBlank() } ?: f.nameWithoutExtension
@@ -63,6 +64,15 @@ object MiniApps {
         File(web.parentFile, "copy").createNewFile()
         if (data(source).exists()) SafeFile.writeText(data(f), SafeFile.readText(data(source)))
         f
+    }
+
+    fun start(c: Context, title: String) = create(c) { web ->
+        File(web, "manifest.json").writeText(JSONObject().put("name", title).put("entry", "index.html").toString())
+        File(web, "style.css").writeText("body{font:16px system-ui;padding:20px}")
+        File(web, "main.js").writeText("document.querySelector('h1').textContent='从工作室开始制作应用'")
+        File(web, "index.html").apply {
+            writeText("""<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><script defer src="main.js"></script></head><body><h1></h1></body></html>""")
+        }
     }
 
     fun ledger(c: Context) = create(c) { web ->

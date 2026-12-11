@@ -194,6 +194,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------- 对话管理 ----------
 
+    fun openStudio(studio: com.jack.ai.data.AppStudio) {
+        val id = studio.chat.takeIf { it.isFile }?.readText()
+        if (_state.value.conversations.any { it.id == id }) { select(requireNotNull(id)); return }
+        val c = Conversation(title = "开发 · " + com.jack.ai.data.MiniApps.title(studio.entry),
+            skillTools = setOf(com.jack.ai.data.SkillIds.APP),
+            systemPrompt = "这是应用工作室专属开发对话。只用 app_studio 改此应用。先 context，再按需 read、replace、write。依赖全部本地化，保留入口和已有数据格式。新增快照字段可在 manifest.json 的 dataDefaults 给出默认值。不要清库。交付前 check 用 script 实测改动，失败先修复再检查。只能交付草稿，提醒用户回工作室试用和采用。",
+            messages = listOf(ChatMessage(role = "assistant", content = "想给这个应用增加什么功能？我会在草稿中修改和测试，试用满意后再由你采用。")))
+        com.jack.ai.data.SafeFile.writeText(studio.chat, c.id)
+        _state.update { it.copy(conversations = listOf(c) + it.conversations) }
+        select(c.id)
+        persist()
+    }
+
     fun newChat(projectId: String? = null) {
         handoff(_state.value.currentId)
         // 不打断别的对话里正在写的回答：它在后台写完，回去就能看到

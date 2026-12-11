@@ -34,12 +34,25 @@ import java.io.File
 open class MiniAppActivity : ComponentActivity() {
     /** 在 Kavi 里点开的（不是桌面图标）：顶栏多「关闭」「放到桌面」「分享」。 */
     protected open val inApp = false
+    private var studio: com.jack.ai.data.AppStudio? = null
+    private var trial: File? = null
+    private var trialFailed = false
+
+    override fun onDestroy() {
+        super.onDestroy()
+        studio?.running(false)
+        if (isFinishing) trial?.let { dir -> kotlin.concurrent.thread { dir.deleteRecursively() } }
+    }
 
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val file = if (inApp) intent.getStringExtra(EXTRA_PATH)?.let(::File)?.takeIf { it.isFile && it.name.endsWith(".html", true) }
             else safeFile(this, intent.getStringExtra(EXTRA_PATH))
+        if (file != null && MiniApps.installed(this, file)) {
+            if (MiniApps.preview(this, file)) trial = file.parentFile!!.parentFile
+            else studio = com.jack.ai.data.AppStudio(file).also { it.running(true) }
+        }
         val game = file != null && runCatching { MiniApps.game(file) }.getOrDefault(false)
         if (file != null && MiniApps.landscape(file)) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else if (game) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -51,7 +64,7 @@ open class MiniAppActivity : ComponentActivity() {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                     if (file == null) Text("这个小工具找不到了（可能对话被删了或文件改了名）。可以回到 Kavi 里重新放一次。", Modifier.padding(androidx.compose.ui.unit.Dp(24f)))
                     else {
-                        var compact by remember { mutableStateOf(game) }
+                        var compact by remember { mutableStateOf(game && trial == null) }
                         var paused by remember { mutableStateOf(false) }
                         var error by remember { mutableStateOf<String?>(null) }
                         var reload by remember { mutableIntStateOf(0) }
@@ -59,10 +72,10 @@ open class MiniAppActivity : ComponentActivity() {
                         androidx.activity.compose.BackHandler(game && !paused) { pause() }
                         Scaffold(topBar = {
                             if (!compact) TopAppBar(
-                                title = { Text(title, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
+                                title = { Text(if (trial == null) title else "试用 · $title", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                                 navigationIcon = { IconButton(onClick = { finish() }) { Icon(Icons.Default.Close, "关闭") } },
                                 actions = {
-                                    if (inApp && MiniApps.visible(this@MiniAppActivity, file)) {
+                                    if (inApp && trial == null && MiniApps.visible(this@MiniAppActivity, file)) {
                                         TextButton(onClick = {
                                             if (!pin(this@MiniAppActivity, file)) android.widget.Toast.makeText(this@MiniAppActivity, "无法放到桌面", android.widget.Toast.LENGTH_SHORT).show()
                                         }) { Text("桌面") }
@@ -83,7 +96,15 @@ open class MiniAppActivity : ComponentActivity() {
                                     }
                                 }
                                 Box(Modifier.weight(1f)) {
-                                    key(reload) { AppWebView(file, Modifier.fillMaxSize(), inline = false, paused = paused, onError = { error = it }) }
+                                    key(reload) { AppWebView(file, Modifier.fillMaxSize(), inline = false, paused = paused,
+                                        onReady = { if (trial != null && !trialFailed) setResult(RESULT_OK) },
+                                        onError = {
+                                            error = it
+                                            if (trial != null) {
+                                                trialFailed = true
+                                                setResult(RESULT_CANCELED)
+                                            }
+                                        }) }
                                     if (compact) TextButton(onClick = { if (game) pause() else compact = false },
                                         modifier = Modifier.align(androidx.compose.ui.Alignment.TopEnd)) { Text("•••") }
                                     if (paused) Surface(Modifier.fillMaxSize()) {

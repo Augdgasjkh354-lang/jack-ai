@@ -269,7 +269,7 @@ object PromptBuilder {
             }
             if (SkillIds.TRAIN in skillIds) add(SkillTools.QUERY_TRAINS)
             if (SkillIds.TONE in skillIds) add(SkillTools.CHECK_AI_TONE)
-            if (SkillIds.APP in skillIds) add(SkillTools.CREATE_APP)
+            if (SkillIds.APP in skillIds) { add(SkillTools.CREATE_APP); add(SkillTools.APP_STUDIO) }
             if (SkillIds.GITHUB in skillIds) add(SkillTools.GITHUB)
             if (SkillIds.NOTION in skillIds) { add(SkillTools.NOTION_SEARCH); add(SkillTools.NOTION_READ); add(SkillTools.NOTION_WRITE) }
             // 本对话记忆随时能存，所以记忆工具一直带着

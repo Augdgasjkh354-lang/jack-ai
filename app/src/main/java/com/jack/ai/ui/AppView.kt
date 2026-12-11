@@ -73,7 +73,7 @@ private fun dataFile(app: File) = MiniApps.data(app)
  * 网页里能调用的 jack.save / jack.load，以及上报高度和报错。
  * 这些方法在 WebView 的后台线程上被调用，改界面状态要切回主线程。
  */
-private class AppBridge(
+internal class AppBridge(
     private val app: File,
     private val onHeight: (Int) -> Unit,
     private val onError: (String) -> Unit,
@@ -159,7 +159,10 @@ private class AppBridge(
     }
 
     @JavascriptInterface
-    fun load(): String = runCatching { snapshot.read() }.onFailure { error("存档读取失败") }.getOrDefault("")
+    fun load(): String = runCatching {
+        val raw = snapshot.read()
+        if (app.parentFile?.parentFile?.parentFile?.name == "miniapps") com.jack.ai.data.AppStudio(app).migrate(raw) else raw
+    }.onFailure { error("存档读取失败") }.getOrDefault("")
 
     @JavascriptInterface
     fun height(px: Int) { main.post { onHeight(px) } }
@@ -220,24 +223,30 @@ internal fun withShim(html: String): String {
     else viewport + SHIM + html
 }
 
+internal fun runtimePage(file: File, installed: Boolean, inline: Boolean): String {
+    val html = runCatching { file.readText() }.getOrDefault("<p>小工具文件已被删除</p>")
+    val policy = if (installed) """<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; form-action 'none'; worker-src blob:">""" else ""
+    val flags = if (inline) "" else "<script>window.kaviFull=true</script>"
+    return withShim(html).replaceFirst(SHIM, policy + flags + SHIM)
+}
+
 /**
  * 显示一个小工具。inline 时高度跟着网页内容走（最高 maxHeightDp，超出就在里面滚动）；全屏时铺满。
  * 联网只放行几个前端库 CDN；点外部链接用浏览器打开；不能读手机文件。
  */
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
-fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560, paused: Boolean = false, onError: (String) -> Unit = {}) {
+fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560, paused: Boolean = false, onReady: () -> Unit = {}, onError: (String) -> Unit = {}) {
     var heightPx by remember(file.path) { mutableIntStateOf(0) }
     val context = LocalContext.current
     val installed = MiniApps.installed(context, file)
-    val dir = file.parentFile!!
-    val base = if (installed) "https://a-${dir.parentFile!!.name}.jack.local/" else "https://app.jack.local/"
+    val source = remember(file) { if (installed) com.jack.ai.data.AppStudio(file).source() else file }
+    val dir = source.parentFile!!
+    val home = file.parentFile!!.parentFile!!
+    val base = if (installed) "https://a-${home.name}.jack.local/" else "https://app.jack.local/"
     val page by produceState<String?>(null, file, inline) {
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val html = runCatching { file.readText() }.getOrDefault("<p>小工具文件已被删除</p>")
-            val policy = if (installed) """<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; form-action 'none'; worker-src blob:">""" else ""
-            val flags = if (inline) "" else "<script>window.kaviFull=true</script>"
-            withShim(html).replaceFirst(SHIM, policy + flags + SHIM)
+            runtimePage(source, installed, inline)
         }
     }
     val content = page ?: return
@@ -245,7 +254,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
     var canBack by remember { mutableStateOf(false) }
     var browser by remember { mutableStateOf<WebView?>(null) }
     var bridge by remember { mutableStateOf<AppBridge?>(null) }
-    val records = remember(file) { if (installed) AppRecords(File(dir.parentFile, "records.db")) else null }
+    val records = remember(file) { if (installed) AppRecords(File(home, "records.db")) else null }
     var background by remember { mutableStateOf(false) }
     LaunchedEffect(paused, background, browser) {
         val web = browser ?: return@LaunchedEffect
@@ -278,6 +287,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
         factory = { ctx ->
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
+                if (installed) settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
                 settings.domStorageEnabled = true
                 settings.allowFileAccess = false
                 settings.allowContentAccess = false
@@ -288,7 +298,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                 browser = web
                 records?.let { addJavascriptInterface(it, "AppRecords") }
                 val api = AppBridge(file, { heightPx = it }, onError,
-                    if (installed && !File(dir.parentFile, "copy").exists()) null else ctx.applicationContext
+                    if (installed && !File(home, "copy").exists()) null else ctx.applicationContext
                 ) { js -> if (browser === web) web.evaluateJavascript(js, null) }
                 bridge = api
                 addJavascriptInterface(api, "JackBridge")
@@ -306,6 +316,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                         onError("页面已被系统回收，请重新打开")
                         return view.dropAfterRendererGone()
                     }
+                    override fun onPageFinished(view: WebView, url: String) { onReady() }
                     override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) { canBack = view.canGoBack() }
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                         val url = request.url
@@ -406,12 +417,17 @@ fun AppCard(f: GeneratedFile, onFix: ((String) -> Unit)?) {
  */
 @Composable
 fun AppViewer(file: File, onDismiss: () -> Unit) {
+    AppViewerResult(file) { onDismiss() }
+}
+
+@Composable
+internal fun AppViewerResult(file: File, onDismiss: (Boolean) -> Unit) {
     val ctx = LocalContext.current
     val dismiss by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
-    ) { dismiss() }
+    ) { dismiss(it.resultCode == android.app.Activity.RESULT_OK) }
     androidx.compose.runtime.LaunchedEffect(file.absolutePath) {
-        runCatching { launcher.launch(MiniAppActivity.viewIntent(ctx, file)) }.onFailure { dismiss() }
+        runCatching { launcher.launch(MiniAppActivity.viewIntent(ctx, file)) }.onFailure { dismiss(false) }
     }
 }

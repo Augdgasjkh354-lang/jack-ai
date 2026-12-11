@@ -56,14 +56,21 @@ object PageCheck {
 
     @SuppressLint("SetJavaScriptEnabled")
     /** [frames] 张截图、每隔 [intervalMs] 拍一张（看动画、游戏到底动没动），并排拼成一张。 */
-    suspend fun run(ctx: Context, dir: File, page: File, script: String?, waitMs: Long = 1500, frames: Int = 1, intervalMs: Long = 500): Result = withContext(Dispatchers.Main) {
+    suspend fun run(ctx: Context, dir: File, page: File, script: String?, waitMs: Long = 1500, frames: Int = 1, intervalMs: Long = 500, trial: Boolean = false): Result = withContext(Dispatchers.Main) {
         val log = mutableListOf<String>()
         val failed = mutableListOf<String>()
         val loaded = CompletableDeferred<Unit>()
         val density = ctx.resources.displayMetrics.density.coerceAtLeast(1f)
         val pxW = (CSS_W * density).toInt()
         val pxH = (CSS_H * density).toInt()
+        val host = if (trial) "a-${dir.parentFile!!.name}.jack.local" else HOST
+        val records = if (trial) AppRecords(File(dir.parentFile, "records.db")) else null
+        val api = if (trial) AppBridge(page, {}, { log += "[error] $it" }) else null
         val w = WebView(ctx.applicationContext)
+        if (trial) {
+            w.addJavascriptInterface(api!!, "JackBridge")
+            w.addJavascriptInterface(records!!, "AppRecords")
+        }
         suspend fun js(code: String): String = suspendCancellableCoroutine { c -> w.evaluateJavascript(code) { if (c.isActive) c.resume(it ?: "null") } }
         fun str(raw: String) = runCatching { (Json.parseToJsonElement(raw) as? JsonPrimitive)?.content }.getOrNull().orEmpty()
         try {
@@ -88,7 +95,10 @@ object PageCheck {
                 override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean = view.dropAfterRendererGone()
                 override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                     val url = request.url
-                    if (url.scheme != "https" || url.host != HOST) return null
+                    if (url.scheme != "https" || url.host != host || (trial && url.path.orEmpty().split('/').any { it.startsWith(".") })) {
+                        if (!trial || url.scheme in setOf("blob", "data")) return null
+                        return WebResourceResponse("text/plain", "utf-8", 403, "Blocked", null, "".byteInputStream())
+                    }
                     val f = resolve(root, url.path.orEmpty())
                         ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, "".byteInputStream())
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
@@ -103,11 +113,14 @@ object PageCheck {
                 }
                 override fun onPageFinished(view: WebView, url: String) { loaded.complete(Unit) }
                 // 页面里点链接跳去别处：不跟
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = request.url.host != HOST
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = request.url.host != host || (trial && request.url.fragment == null)
             }
             w.measure(View.MeasureSpec.makeMeasureSpec(pxW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(pxH, View.MeasureSpec.EXACTLY))
             w.layout(0, 0, pxW, pxH)
-            w.loadUrl("https://$HOST/" + page.relativeTo(root).path.replace(File.separatorChar, '/'))
+            if (trial) {
+                val html = withContext(Dispatchers.IO) { runtimePage(page, true, false) }
+                w.loadDataWithBaseURL("https://$host/", html, "text/html", "utf-8", null)
+            } else w.loadUrl("https://$HOST/" + page.relativeTo(root).path.replace(File.separatorChar, '/'))
             if (withTimeoutOrNull(20_000) { loaded.await() } == null) log += "[warning] 20 秒还没加载完，按现在的样子检查"
             delay(waitMs.coerceIn(0, 10_000))
             var scriptResult: String? = null
@@ -158,6 +171,8 @@ object PageCheck {
             sheet.recycle()
             Result(log, failed, info, scriptResult, "data:image/jpeg;base64," + Base64.encodeToString(bytes, Base64.NO_WRAP), blank)
         } finally {
+            api?.close()
+            records?.close()
             w.stopLoading()
             w.destroy()
         }

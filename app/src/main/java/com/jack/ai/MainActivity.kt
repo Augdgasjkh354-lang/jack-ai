@@ -433,7 +433,7 @@ class MainActivity : FragmentActivity() {
                         Screen.Library -> LibraryScreen(vm = vm, state = state, onBack = back)
                         Screen.Tables -> TablesScreen(onBack = back)
                         Screen.Review -> ReviewScreen(vm = vm, state = state, onBack = back)
-                        Screen.Apps -> com.jack.ai.ui.AppsScreen(state = state, onBack = back, onOpenChat = { id -> vm.select(id); stack.clear() }, onTogglePage = vm::togglePage)
+                        Screen.Apps -> com.jack.ai.ui.AppsScreen(state = state, onBack = back, onOpenChat = { id -> vm.select(id); stack.clear() }, onTogglePage = vm::togglePage, onDevelop = { vm.openStudio(it); stack.clear() })
                         Screen.Downloads -> com.jack.ai.ui.DownloadsScreen(onBack = back)
                         Screen.Games -> com.jack.ai.ui.GamesScreen(vm = vm, state = state, onBack = back, onOpenChat = { stack.clear() })
                         is Screen.Page -> com.jack.ai.ui.PageScreen(vm = vm, state = state, rel = screen.rel, onBack = back, onOpenChat = { stack.clear() })

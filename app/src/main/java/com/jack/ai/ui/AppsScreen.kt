@@ -51,9 +51,14 @@ private data class LibraryItem(val file: File, val title: String, val game: Bool
 /** 最近打开的排在前面，区分工作区原件与独立副本。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit = {}, onTogglePage: (File) -> Unit = {}) {
+fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit = {}, onTogglePage: (File) -> Unit = {}, onDevelop: (com.jack.ai.data.AppStudio) -> Unit = {}) {
     val ctx = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
+    var studio by remember { mutableStateOf<com.jack.ai.data.AppStudio?>(null) }
+    studio?.let { session ->
+        StudioScreen(session, { studio = null; refresh++ }) { onDevelop(session) }
+        return
+    }
     val library by produceState(emptyList<LibraryItem>(), refresh) {
         value = withContext(Dispatchers.IO) {
             MiniApps.list(ctx).map { f ->
@@ -66,15 +71,27 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
     var open by remember { mutableStateOf<File?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    fun install(make: () -> File) {
+    fun install(develop: Boolean = false, make: () -> File) {
         if (busy) return
         busy = true
         scope.launch {
             runCatching { withContext(Dispatchers.IO) { make() } }
-                .onSuccess { refresh++; open = it }
+                .onSuccess { refresh++; if (develop) studio = com.jack.ai.data.AppStudio(it) else open = it }
                 .onFailure { android.widget.Toast.makeText(ctx, "保存失败：" + it.message, android.widget.Toast.LENGTH_LONG).show() }
             busy = false
         }
+    }
+    var creating by remember { mutableStateOf(false) }
+    if (creating) {
+        var name by remember { mutableStateOf("") }
+        androidx.compose.material3.AlertDialog(onDismissRequest = { creating = false },
+            title = { Text("新建多文件应用") },
+            text = { androidx.compose.material3.OutlinedTextField(name, { name = it.take(50) }, label = { Text("应用名") }, singleLine = true) },
+            confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = {
+                creating = false
+                install(true) { MiniApps.start(ctx, name.trim()) }
+            }) { Text("进入工作室") } },
+            dismissButton = { TextButton(onClick = { creating = false }) { Text("取消") } })
     }
     val picker = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.OpenDocument()) {
         uri -> if (uri != null) install { MiniApps.importZip(ctx, uri) }
@@ -111,7 +128,8 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text("点应用旁的 ⋮ 保存独立副本，删除原对话后仍可使用。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     Row {
-                        Button(onClick = { install { MiniApps.ledger(ctx) } }, enabled = !busy) { Text("新建账本") }
+                        Button(onClick = { creating = true }, enabled = !busy) { Text("新建应用") }
+                        TextButton(onClick = { install { MiniApps.ledger(ctx) } }, enabled = !busy) { Text("新建账本") }
                         TextButton(onClick = { picker.launch(arrayOf("application/zip", "application/x-zip-compressed")) }, enabled = !busy) { Text("导入 ZIP") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -158,7 +176,11 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                         androidx.compose.foundation.layout.Box {
                             IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "更多") }
                             androidx.compose.material3.DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                                if (!MiniApps.installed(ctx, f)) androidx.compose.material3.DropdownMenuItem(text = { Text("保存为独立副本") }, onClick = {
+                                if (MiniApps.installed(ctx, f)) androidx.compose.material3.DropdownMenuItem(text = { Text("应用工作室") }, onClick = {
+                                    menu = false
+                                    studio = com.jack.ai.data.AppStudio(f)
+                                })
+                                else androidx.compose.material3.DropdownMenuItem(text = { Text("保存为独立副本") }, onClick = {
                                     menu = false
                                     install { MiniApps.copy(ctx, f) }
                                 })

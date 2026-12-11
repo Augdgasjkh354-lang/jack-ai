@@ -452,6 +452,7 @@ class ToolSession(
             name == "install_pack" && SkillIds.PACK_DEV in skillIds -> packInstall(args)
             name == "query_trains" && SkillIds.TRAIN in skillIds -> queryTrains(args)
             name == "check_ai_tone" && SkillIds.TONE in skillIds -> checkAiTone(args)
+            name == "app_studio" && SkillIds.APP in skillIds -> studioTool(args)
             name == "create_app" && SkillIds.APP in skillIds -> makeApp(args)
             name == "design" && SkillIds.DESIGN in skillIds -> design(args)
             name == "github" && SkillIds.GITHUB in skillIds -> github(args)
