@@ -3,6 +3,7 @@ package com.jack.ai
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Project
 import com.jack.ai.ui.draftKey
+import com.jack.ai.ui.quickDraftKey
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -23,6 +24,7 @@ class NavigationStateTest {
         val b = state.restoreChat(null, "b", false)
         assertTrue(a.draftWork)
         assertNotEquals(draftKey(null, a.currentProjectId), draftKey(null, b.currentProjectId))
+        assertNotEquals(draftKey(null, "a"), quickDraftKey("a"))
         assertNull(draftKey(null, null))
         assertEquals("c", state.restoreChat("c", "b", true).currentId)
         assertSame(state, state.restoreChat("已删除", "b", true))

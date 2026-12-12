@@ -64,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import com.jack.ai.ChatViewModel
 import com.jack.ai.openSavedConversation
+import com.jack.ai.startProjectChat
 import com.jack.ai.UiState
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Conversation
@@ -107,7 +108,12 @@ fun ProjectScreen(
     var deletingProject by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Conversation?>(null) }
     var memoryOf by remember { mutableStateOf<Conversation?>(null) }
-    var draft by remember(projectId) { mutableStateOf("") }
+    // 快捷输入会直接发起 Chat，不能把聊天页里还没发的 Work 草稿填到这里。
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val drafts = remember { DraftStore(ctx) }
+    val quickKey = quickDraftKey(projectId)
+    var draft by remember(projectId) { mutableStateOf(drafts.get(quickKey)) }
+    SaveOnLeave(quickKey) { drafts.put(quickKey, draft) }
     val chats = state.conversations.filter { it.projectId == projectId && it.messages.isNotEmpty() }
     // 删对话、移除资料都不先问：直接做，底下出一条「撤销」（和侧边栏一样）
     val undoBar = remember { androidx.compose.material3.SnackbarHostState() }
@@ -181,7 +187,7 @@ fun ProjectScreen(
                     // 没打字时是「新对话」：先进空白的项目对话再发图、发文件、说话，不用先随便打两个字
                     Surface(
                         onClick = {
-                            vm.newChat(projectId)
+                            if (!vm.startProjectChat(projectId)) return@Surface
                             if (!canSend) { ChatFocus.request = true; onOpenChat() } else if (vm.send(draft)) { draft = ""; onOpenChat() }
                         },
                         shape = CircleShape,
@@ -239,8 +245,7 @@ fun ProjectScreen(
     }
 
     // 第一次打开项目：带一遍项目里有什么、指令在哪、怎么在项目里开对话
-    val tourCtx = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(Unit) { Tour.autoStart(tourCtx, Tour.PROJECT, state.settings.tourAsked) }
+    LaunchedEffect(Unit) { Tour.autoStart(ctx, Tour.PROJECT, state.settings.tourAsked) }
     androidx.activity.compose.BackHandler(enabled = Tour.step >= 0 && Tour.name == Tour.PROJECT) { Tour.step = -1 }
     TourOverlay(Tour.PROJECT)
     memoryOf?.let { c -> ConversationMemoryDialog(vm, c) { memoryOf = null } }
@@ -277,6 +282,8 @@ fun ProjectScreen(
             onDismiss = { deletingProject = false },
         ) {
             deletingProject = false
+            draft = ""
+            drafts.clearProject(projectId, state.conversations.filter { it.projectId == projectId }.map { it.id })
             vm.deleteProject(projectId)
             onBack()
         }

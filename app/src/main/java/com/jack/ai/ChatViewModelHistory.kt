@@ -89,6 +89,18 @@ internal fun ChatViewModel.openSavedConversation(id: String, projectId: String? 
     return true
 }
 
+/** 项目页快捷输入会另开对话，不能带走或清掉原输入框的附件。 */
+internal fun ChatViewModel.startProjectChat(projectId: String): Boolean {
+    val latest = state.value
+    if (latest.project(projectId) == null) return false
+    if (latest.importing || latest.pending.isNotEmpty()) {
+        core.toast("先处理输入框里未发送的附件，再切换对话")
+        return false
+    }
+    newChat(projectId)
+    return true
+}
+
 /**
  * 重新生成最后一条回答。旧回答像样的话留成一个版本（[Branches]），能切回去看；
  * 对话文件夹先退回这一轮开始前的样子（[Checkpoints]），旧版本做完时的文件也存一份，切回去时跟着回来。
