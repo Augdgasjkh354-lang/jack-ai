@@ -140,7 +140,10 @@ class SmoothStreamTest {
         var text by mutableStateOf("开始")
         val (ls, _) = chat { text }
         frames()
-        repeat(10) { text += "新的一行字。".repeat(20) + "\n"; frames(50) }
+        repeat(10) {
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { text += "新的一行字。".repeat(20) + "\n" }
+            frames(50)
+        }
         frames()
         assertFalse("在底部时没跟上", ls().canScrollForward)
     }
@@ -155,7 +158,10 @@ class SmoothStreamTest {
         assertFalse(fb().on)
         val index = ls().firstVisibleItemIndex
         val offset = ls().firstVisibleItemScrollOffset
-        repeat(10) { text += "新的一行字。".repeat(20) + "\n"; frames(50) }
+        repeat(10) {
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { text += "新的一行字。".repeat(20) + "\n" }
+            frames(50)
+        }
         frames()
         // 正在看的那段不动：不被拽到底，也不跳
         assertEquals(index, ls().firstVisibleItemIndex)

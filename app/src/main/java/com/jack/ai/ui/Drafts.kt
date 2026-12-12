@@ -4,9 +4,13 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
+/** 新对话还没有编号。项目之间分开保存；普通新对话沿用旧键。 */
+internal fun draftKey(convId: String?, projectId: String?): String? =
+    convId ?: projectId?.let { "_project/$it" }
+
 /**
  * 每个对话没发出去的草稿，存在手机上：App 被系统清掉、重开之后，写了一半的话还在。
- * 还没建出来的新对话用 [NEW] 这个键。
+ * 还没建出来的普通新对话用 [NEW] 这个键。
  */
 internal class DraftStore(ctx: Context) {
     private val prefs = ctx.applicationContext.getSharedPreferences("drafts", Context.MODE_PRIVATE)
