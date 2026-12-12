@@ -84,7 +84,11 @@ class WorkService : Service() {
         )
 
         /** 通知的标题和文字：一个回答就照旧；几个同时进行就写「N 个在回答」，下面一行一个。点开最新开始的那个。 */
-        internal fun summaryText(list: List<Pair<String, Triple<String, String, Boolean>>>): Pair<String, String> {
+        internal fun summaryText(runs: List<Pair<String, Triple<String, String, Boolean>>>,
+                                 preview: (String) -> Boolean = { true }): Pair<String, String> {
+            val list = runs.map { (id, row) ->
+                id to if (preview(id)) row else Triple(if (row.third) "Work" else "Chat", "打开 Kavi 查看进度", row.third)
+            }
             if (list.size == 1) {
                 val (title, text, work) = list.single().second
                 return ((if (work) "正在工作：" else "正在回答：") + title) to text.ifBlank { "进行中…" }
@@ -96,8 +100,11 @@ class WorkService : Service() {
             channel(ctx)
             val list = runs.entries.sortedBy { it.value.at }.map { it.key to Triple(it.value.title, it.value.text, it.value.work) }
                 .ifEmpty { listOf("" to Triple("", "", false)) }
-            val (title, text) = summaryText(list)
+            val state = (ctx.applicationContext as? KaviApp)?.loadedState
+            val locked = ctx.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true
+            val (title, text) = summaryText(list) { !locked && state?.canPreviewTask(it) == true }
             NotificationCompat.Builder(ctx, CHANNEL)
+                .publicTask(ctx, CHANNEL, "Kavi 正在处理任务")
                 .setSmallIcon(R.drawable.ic_widget_chat)
                 .setContentTitle(title)
                 .setContentText(text.lineSequence().first())
@@ -117,6 +124,10 @@ class WorkService : Service() {
             }
         }
 
+        internal fun refreshPrivacy(ctx: Context) {
+            if (runs.isNotEmpty()) post(ctx)
+        }
+
         fun start(ctx: Context, convId: String, title: String, work: Boolean) {
             runs[convId] = Run(title, "", work, System.currentTimeMillis())
             keepAwake(ctx)
@@ -126,8 +137,7 @@ class WorkService : Service() {
 
         /** 更新通知上的进度文字（最多每秒一次）。 */
         fun progress(ctx: Context, convId: String, title: String, text: String, work: Boolean) {
-            val old = runs[convId] ?: return
-            runs[convId] = old.copy(title = title, text = text, work = work)
+            runs.computeIfPresent(convId) { _, old -> old.copy(title = title, text = text, work = work) } ?: return
             keepAwake(ctx)
             val now = System.currentTimeMillis()
             if (now - lastUpdate < 1000) return
@@ -153,3 +163,10 @@ class WorkService : Service() {
         }
     }
 }
+
+/** 系统隐藏通知详情时仍能看到状态，不带对话名称、工具参数或回答。 */
+internal fun NotificationCompat.Builder.publicTask(ctx: Context, channel: String, label: String): NotificationCompat.Builder =
+    setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(
+        NotificationCompat.Builder(ctx, channel).setSmallIcon(R.drawable.ic_widget_chat)
+            .setContentTitle(label).setContentText("打开 Kavi 查看详情").build(),
+    )

@@ -120,6 +120,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jack.ai.ChatViewModel
+import com.jack.ai.openSavedConversation
 import com.jack.ai.UiState
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Conversation
@@ -428,7 +429,7 @@ internal fun ChatScreen(
             scope.launch { drawerState.close() }
             next()
         }
-        TaskCenter(state, tasks, onOpen = { id -> if (vm.openSavedConversation(ctx, id)) leaveTasks() },
+        TaskCenter(state, tasks, onOpen = { id -> if (vm.openSavedConversation(id)) leaveTasks() },
             onDismiss = { showTasks = false }, onRemote = { leaveTasks { onOpenSettingsPage("REMOTE") } },
             onDownloads = { leaveTasks(onOpenDownloads) }, onReview = { leaveTasks(onOpenReview) },
             onRoutines = { leaveTasks(onOpenRoutines) })

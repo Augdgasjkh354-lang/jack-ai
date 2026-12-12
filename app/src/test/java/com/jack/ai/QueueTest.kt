@@ -26,6 +26,22 @@ class QueueTest {
         assertNull(vm.state.value.queued["c1"])
     }
 
+    @Test fun returningToWorkCannotDiscardPendingFilesOrOpenAStaleProjectLink() {
+        val vm = vm()
+        val file = com.jack.ai.data.Attachment(kind = "file", name = "笔记")
+        val chats = listOf(com.jack.ai.data.Conversation(id = "a"), com.jack.ai.data.Conversation(id = "b"))
+        vm._state.update { it.copy(conversations = chats, currentId = "a", pending = listOf(file)) }
+        assertFalse(vm.openSavedConversation("b"))
+        assertEquals(true, vm.openSavedConversation("a"))
+        assertEquals(listOf(file), vm.state.value.pending)
+        vm._state.update { it.copy(pending = emptyList()) }
+        assertFalse(vm.openSavedConversation("b", "old-project"))
+        assertFalse(vm.openSavedConversation("removed"))
+        assertEquals("a", vm.state.value.currentId)
+        assertEquals(true, vm.openSavedConversation("b"))
+        assertEquals("b", vm.state.value.currentId)
+    }
+
     @Test fun takesInOrderAndUndoRemovesOne() {
         val vm = vm()
         vm._state.update { it.copy(queued = mapOf("c1" to listOf("a", "b", "c"), "c2" to listOf("x"))) }

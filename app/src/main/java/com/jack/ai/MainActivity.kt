@@ -53,7 +53,6 @@ import com.jack.ai.ui.ProjectScreen
 import com.jack.ai.ui.RenameDialog
 import com.jack.ai.ui.ReviewScreen
 import com.jack.ai.ui.RoutinesScreen
-import com.jack.ai.ui.openSavedConversation
 import com.jack.ai.ui.SettingsScreen
 import com.jack.ai.ui.SkillsScreen
 import com.jack.ai.ui.UsageScreen
@@ -452,17 +451,17 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                         Screen.Routines -> RoutinesScreen(vm = vm, state = state, onBack = back, onOpenWorkflows = { stack.add(Screen.Workflows) },
-                            onOpenChat = { id -> if (vm.openSavedConversation(this@MainActivity, id)) stack.clear() },
+                            onOpenChat = { id -> if (vm.openSavedConversation(id)) stack.clear() },
                             onOpenReview = { stack.add(Screen.Review) })
                         Screen.Workflows -> com.jack.ai.ui.WorkflowsScreen(onBack = back)
                         Screen.Library -> LibraryScreen(vm = vm, state = state, onBack = back)
                         Screen.Tables -> TablesScreen(onBack = back)
                         Screen.Review -> ReviewScreen(vm = vm, state = state, onBack = back)
-                        Screen.Apps -> com.jack.ai.ui.AppsScreen(state = state, onBack = back, onOpenChat = { id -> vm.select(id); stack.clear() }, onTogglePage = vm::togglePage, onDevelop = { vm.openStudio(it); stack.clear() })
+                        Screen.Apps -> com.jack.ai.ui.AppsScreen(state = state, onBack = back, onOpenChat = { id -> if (vm.openSavedConversation(id)) stack.clear() }, onTogglePage = vm::togglePage, onDevelop = { vm.openStudio(it); stack.clear() })
                         Screen.Downloads -> com.jack.ai.ui.DownloadsScreen(onBack = back)
                         Screen.Games -> com.jack.ai.ui.GamesScreen(vm = vm, state = state, onBack = back, onOpenChat = { stack.clear() })
                         is Screen.Page -> com.jack.ai.ui.PageScreen(vm = vm, state = state, rel = screen.rel, onBack = back, onOpenChat = { stack.clear() })
-                        Screen.Files -> com.jack.ai.ui.FileLibraryScreen(state = state, onBack = back, onOpenChat = { id -> vm.select(id); stack.clear() })
+                        Screen.Files -> com.jack.ai.ui.FileLibraryScreen(state = state, onBack = back, onOpenChat = { id -> if (vm.openSavedConversation(id)) stack.clear() })
                         Screen.Memory -> MemoryScreen(vm = vm, state = state, onBack = back)
                         Screen.Skills -> SkillsScreen(vm = vm, settings = state.settings, onBack = back)
                         Screen.Usage -> UsageScreen(vm = vm, state = state, onBack = back)

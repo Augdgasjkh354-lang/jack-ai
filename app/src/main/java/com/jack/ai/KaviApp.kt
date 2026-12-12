@@ -16,9 +16,12 @@ import kotlinx.coroutines.SupervisorJob
 class KaviApp : Application(), ViewModelStoreOwner {
     // 回答还通过现有对话状态保存和显示。界面重建时重新订阅同一份状态和确认请求。
     override val viewModelStore = ViewModelStore()
-    internal val chatViewModel: ChatViewModel by lazy {
+    private val chat = lazy {
         ViewModelProvider(this, ViewModelProvider.AndroidViewModelFactory.getInstance(this))[ChatViewModel::class.java]
     }
+    internal val chatViewModel: ChatViewModel by chat
+    /** 后台通知只看已加载的状态，不能为读隐私设置提前启动主界面。 */
+    internal val loadedState: UiState? get() = if (chat.isInitialized()) chat.value.state.value else null
     internal val replyEngine = ReplyEngine(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
 
     override fun onCreate() {

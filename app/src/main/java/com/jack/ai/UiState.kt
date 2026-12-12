@@ -126,6 +126,14 @@ data class UiState(
     val currentProjectId: String? get() = current?.projectId ?: if (currentId == null) draftProjectId else null
     fun project(id: String?): Project? = id?.let { pid -> projects.firstOrNull { it.id == pid } }
 
+    /** 项目外的进度入口也要核对定时任务的来源。结果对话有自己的编号。 */
+    internal fun privateTask(c: Conversation): Boolean =
+        (c.projectId != null && project(c.projectId)?.isolated != false) ||
+            routines.any { r -> r.convId == c.id && r.sourceProjects.orEmpty().any { project(it)?.isolated != false } }
+
+    internal fun canPreviewTask(id: String): Boolean =
+        !settings.appLock && conversations.firstOrNull { it.id == id }?.let { !privateTask(it) } == true
+
     /** 后台回看期间可能删掉了对话或改了隐私范围，旧结果不能再写回。 */
     internal fun acceptsReview(before: UiState, source: Conversation): Boolean {
         val live = conversations.firstOrNull { it.id == source.id } ?: return false

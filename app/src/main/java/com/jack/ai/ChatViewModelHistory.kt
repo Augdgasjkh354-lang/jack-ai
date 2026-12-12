@@ -71,6 +71,24 @@ import com.jack.ai.ChatViewModel.Deleted
 
 // 改写对话历史：重新回答、改消息重发、切版本、删消息和撤销、接着写（从 ChatViewModel.kt 拆出来，是 ChatViewModel 的扩展函数）。
 
+/** 从任务、通知、回顾或来源进对话时，重新核对对象和输入框，不丢失正在导入的附件。 */
+internal fun ChatViewModel.openSavedConversation(id: String, projectId: String? = null): Boolean {
+    val latest = state.value
+    val target = latest.conversations.firstOrNull { it.id == id }
+    val reason = when {
+        target == null -> "对话已移除"
+        projectId != null && (target.projectId != projectId || latest.project(projectId) == null) -> "来源对话已不在这个项目"
+        id != latest.currentId && (latest.importing || latest.pending.isNotEmpty()) -> "先处理输入框里未发送的附件，再切换对话"
+        else -> null
+    }
+    if (reason != null) {
+        core.toast(reason)
+        return false
+    }
+    if (id != latest.currentId) select(id)
+    return true
+}
+
 /**
  * 重新生成最后一条回答。旧回答像样的话留成一个版本（[Branches]），能切回去看；
  * 对话文件夹先退回这一轮开始前的样子（[Checkpoints]），旧版本做完时的文件也存一份，切回去时跟着回来。

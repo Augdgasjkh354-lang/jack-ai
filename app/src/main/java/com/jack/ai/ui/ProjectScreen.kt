@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import com.jack.ai.ChatViewModel
+import com.jack.ai.openSavedConversation
 import com.jack.ai.UiState
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Conversation
@@ -98,8 +99,7 @@ fun ProjectScreen(
         return
     }
     val colors = MaterialTheme.colorScheme
-    val context = androidx.compose.ui.platform.LocalContext.current
-    fun open(id: String) { if (vm.openSavedConversation(context, id, projectId)) onOpenChat() }
+    fun open(id: String) { if (vm.openSavedConversation(id, projectId)) onOpenChat() }
     var tab by androidx.compose.runtime.saveable.rememberSaveable(projectId) { mutableStateOf(ProjectTab.CHATS) }
     var menu by remember { mutableStateOf(false) }
     var editingProject by remember { mutableStateOf(false) }

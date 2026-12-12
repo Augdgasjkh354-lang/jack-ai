@@ -1182,5 +1182,5 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun saveRoutine(r: Routine) = routines.saveRoutine(r)
     fun deleteRoutine(id: String) = routines.deleteRoutine(id)
     fun reloadRoutines() = routines.reloadRoutines()
-    fun mergeInbox(openId: String? = null) = routines.mergeInbox(openId) { if (it != _state.value.currentId) select(it) }
+    fun mergeInbox(openId: String? = null) = routines.mergeInbox(openId) { openSavedConversation(it) }
 }

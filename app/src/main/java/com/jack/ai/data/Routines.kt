@@ -21,6 +21,8 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.jack.ai.MainActivity
+import com.jack.ai.KaviApp
+import com.jack.ai.publicTask
 import com.jack.ai.R
 import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.chat.Agent
@@ -311,25 +313,44 @@ object Routines {
         if (nm.getNotificationChannel(CHANNEL) == null) {
             nm.createNotificationChannel(NotificationChannel(CHANNEL, "提醒和定时任务", NotificationManager.IMPORTANCE_HIGH))
         }
-        val quiet = !important && runCatching {
-            val s = Store(ctx).loadSettings()
-            quietNow(s.quietStart, s.quietEnd, java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY))
-        }.getOrDefault(false)
+        if (!canNotify(ctx)) return
+        val state = (ctx.applicationContext as? KaviApp)?.loadedState
+        val settings = state?.settings ?: runCatching { Store(ctx).loadSettings() }.getOrNull()
+        val quiet = !important && settings != null &&
+            quietNow(settings.quietStart, settings.quietEnd, java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY))
+        val label = when {
+            important -> "Kavi 提醒"
+            id.startsWith("confirm-") || id.startsWith("work-ask-") -> "Kavi 等你确认"
+            id.startsWith("work-") -> "Kavi 的回答已结束"
+            id.startsWith("goal-") -> "目标状态已更新"
+            else -> "Kavi 有新消息"
+        }
+        val routine = if (important || openChat != null) (state?.routines ?: Store(ctx).loadRoutines())
+            .firstOrNull { it.id == id } else null
+        val preview = when {
+            settings?.appLock != false || ctx.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true -> false
+            routine?.sourceProjects.orEmpty().any { state?.project(it)?.isolated != false } -> false
+            openChat != null && (routine == null || state?.conversations?.any { it.id == openChat } == true) ->
+                state?.canPreviewTask(openChat) == true
+            else -> true
+        }
         if (quiet && nm.getNotificationChannel(QUIET_CHANNEL) == null) {
             nm.createNotificationChannel(NotificationChannel(QUIET_CHANNEL, "定时任务（免打扰时段）", NotificationManager.IMPORTANCE_LOW))
         }
-        if (!canNotify(ctx)) return
         val open = PendingIntent.getActivity(
             ctx, id.hashCode(),
             open ?: Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN_CHAT)
                 .putExtra("convId", openChat).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val n = NotificationCompat.Builder(ctx, if (quiet) QUIET_CHANNEL else CHANNEL)
+        val channel = if (quiet) QUIET_CHANNEL else CHANNEL
+        val detail = if (preview) text else "打开 Kavi 查看详情"
+        val n = NotificationCompat.Builder(ctx, channel)
+            .publicTask(ctx, channel, label)
             .setSmallIcon(R.drawable.ic_widget_chat)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentTitle(if (preview) title else label)
+            .setContentText(detail)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
             .setSilent(quiet)
             .setAutoCancel(true)
@@ -599,15 +620,19 @@ class AlarmReceiver : BroadcastReceiver() {
 }
 
 class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    private fun foregroundInfo(title: String, text: String = "进行中…"): androidx.work.ForegroundInfo {
+    private fun foregroundInfo(routine: Routine, title: String, text: String = "进行中…"): androidx.work.ForegroundInfo {
         val nm = applicationContext.getSystemService(NotificationManager::class.java)
         if (nm.getNotificationChannel("work") == null) {
             nm.createNotificationChannel(NotificationChannel("work", "回答和任务进度", NotificationManager.IMPORTANCE_LOW))
         }
+        val state = (applicationContext as? KaviApp)?.loadedState
+        val preview = state != null && !state.settings.appLock && routine.sourceProjects.orEmpty().all { state.project(it)?.isolated == false } &&
+            applicationContext.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked != true
         val n = NotificationCompat.Builder(applicationContext, "work")
+            .publicTask(applicationContext, "work", "Kavi 正在执行任务")
             .setSmallIcon(com.jack.ai.R.drawable.ic_widget_chat)
-            .setContentTitle(title)
-            .setContentText(text)
+            .setContentTitle(if (preview) title else "Kavi 正在执行任务")
+            .setContentText(if (preview) text else "打开 Kavi 查看进度")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setProgress(0, 0, true)
@@ -630,9 +655,9 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         val result = try {
             if (r.work) {
                 // Work 可能跑很久，超过 WorkManager 的 10 分钟，要以前台方式运行
-                runCatching { setForeground(foregroundInfo("正在执行：${r.title}")) }
+                runCatching { setForeground(foregroundInfo(r, "正在执行：${r.title}")) }
                 com.jack.ai.tools.runBackgroundWork(ctx, r, log = log, runId = id.toString(), keepCheckpoint = true) { label ->
-                    runCatching { setForegroundAsync(foregroundInfo("正在执行：${r.title}", label)) }
+                    runCatching { setForegroundAsync(foregroundInfo(r, "正在执行：${r.title}", label)) }
                 }
             } else Routines.runTask(ctx, r, log = log).let {
                 com.jack.ai.tools.TaskResult(it.text, status = when (it.status) {
@@ -735,8 +760,8 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         val outcome = try {
             // 要用浏览器等技能的监控走 Work（可能跑得久，以前台方式运行）；只是搜一搜的走轻量的
             if (r.work) {
-                runCatching { setForeground(foregroundInfo("正在检查：${r.title}")) }
-                Routines.runWatchWork(ctx, r, log = log) { label -> runCatching { setForegroundAsync(foregroundInfo("正在检查：${r.title}", label)) } }
+                runCatching { setForeground(foregroundInfo(r, "正在检查：${r.title}")) }
+                Routines.runWatchWork(ctx, r, log = log) { label -> runCatching { setForegroundAsync(foregroundInfo(r, "正在检查：${r.title}", label)) } }
             } else Routines.runTask(ctx, r, watch = true, log = log)
         } catch (e: kotlinx.coroutines.CancellationException) {
             RunLog.finish(ctx, run, "failed", error = "被系统中途停掉了", retry = true)
@@ -791,9 +816,9 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
     private suspend fun followUp(store: Store, r: Routine, text: String, run: String, stop: Boolean = !r.keep, log: (RunStep) -> Unit) {
         val ctx = applicationContext
         val follow = if (r.then.isBlank()) null else try {
-            runCatching { setForeground(foregroundInfo("条件满足，正在接着做：${r.title}")) }
+            runCatching { setForeground(foregroundInfo(r, "条件满足，正在接着做：${r.title}")) }
             com.jack.ai.tools.runBackgroundWork(ctx, r.copy(work = true, prompt = followPrompt(r, text)), log = log, runId = id.toString()) { label ->
-                runCatching { setForegroundAsync(foregroundInfo("正在接着做：${r.title}", label)) }
+                runCatching { setForegroundAsync(foregroundInfo(r, "正在接着做：${r.title}", label)) }
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             RunLog.finish(ctx, run, "failed", error = "被系统中途停掉了，下次接着做", retry = true)
