@@ -393,9 +393,15 @@ internal suspend fun JackBrowser.pinned(): Tab? = kotlin.coroutines.coroutineCon
 internal fun JackBrowser.closeTab(t: Tab) { tabs.indexOf(t).takeIf { it >= 0 }?.let { closeTab(it) } }
 
 /** 标签页清单（给 Kavi 看）：第几个、标题、网址、是不是当前。 */
-internal fun JackBrowser.tabList(): String = tabs.mapIndexed { i, t ->
-    "${i + 1}. ${t.badge}${t.title.ifBlank { if (t.address.isEmpty()) "起始页" else BrowserPages.host(t.address) }} ${t.address}" + if (t === tab) "（当前）" else ""
-}.joinToString("\n")
+internal fun JackBrowser.taskTabs(ids: Set<Int>): List<Tab> = tabs.filter { t ->
+    (t === tab || (t.id in ids && !t.incognito)) &&
+        (pinLocal.get()?.t === t || !com.jack.ai.tools.BrowserLock.isAgentTab(t))
+}
+
+internal fun JackBrowser.tabList(ids: Set<Int>): String = taskTabs(ids).joinToString("\n") { t ->
+    val label = if (t.incognito) "隐身页" else t.title.takeUnless { "://" in it }.orEmpty().ifBlank { BrowserPages.host(t.address).ifEmpty { "起始页" } }
+    "${t.id + 1}. ${t.badge}$label" + if (t === tab) "（当前）" else ""
+}
 
 /** 关掉挡着网页的弹窗（下 App、领券、Cookie 提示），返回关掉了什么。 */
 internal suspend fun JackBrowser.dismissPopups(ctx: Context): List<String> {

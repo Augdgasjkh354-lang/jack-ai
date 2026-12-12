@@ -76,6 +76,20 @@ object JackBrowser {
     /** account：分身（1 到 [ACCOUNTS]），和主账号、别的分身的登录状态分开，同一个网站能登不同的账号；0 是平常的。 */
     class Tab(val id: Int, val incognito: Boolean = false, val account: Int = 0) {
         var mediaFromUser = false
+        var lastAudibleAt = 0L
+        var navigation = 0L
+        var failedUrl by mutableStateOf<String?>(null)
+        var translation: kotlinx.coroutines.Job? = null
+
+        fun invalidateLoad() {
+            navigation++
+            pageDone?.complete(Unit)
+            if (loading == STARTING) loading = 100
+            translation?.cancel()
+        }
+        var saved by mutableStateOf<Downloads.Saved?>(null)
+        var pending by mutableStateOf<BrowserDownload.Pending?>(null)
+        val ordinary get() = !incognito && account == 0
         val mediaFrames = mutableMapOf<String, Pair<Boolean, Long>>()
         val audible get() = mediaFrames.values.any { it.first && System.currentTimeMillis() - it.second < 5000 }
         var web: WebView? = null
@@ -152,7 +166,7 @@ object JackBrowser {
          */
         var fresh by mutableStateOf(true)
 
-        fun clearError() { error = null; pageFailed = false }
+        fun clearError() { error = null; pageFailed = false; failedUrl = null }
     }
 
     val tabs = androidx.compose.runtime.mutableStateListOf<Tab>()
@@ -223,13 +237,19 @@ object JackBrowser {
     var route by mutableStateOf(BrowserNet.AUTO)
         internal set
     /** 网页要下载、还没决定下不下的文件。 */
-    var pending by mutableStateOf<BrowserDownload.Pending?>(null)
+    fun dismissDownload(p: BrowserDownload.Pending): Boolean {
+        val source = tabById(p.tab) ?: return false
+        if (source.pending !== p) return false
+        source.pending = null
+        return true
+    }
     /** 这一页（Kavi 钉住的那页，或当前页）要下载的文件；别的标签页的不算（几个回答同时用浏览器时各管各的）。 */
-    fun pendingHere(): BrowserDownload.Pending? = pending?.takeIf { it.tab < 0 || it.tab == tab.id }
+    fun pendingHere(): BrowserDownload.Pending? = tab.pending
     /** 正在下载的进度文字（null = 没在下）。 */
-    var downloading by mutableStateOf<String?>(null)
-    /** 刚存到手机「下载」文件夹的文件，浏览器页给个「打开」按钮。 */
-    var saved by mutableStateOf<Downloads.Saved?>(null)
+    val downloading: String? get() = com.jack.ai.data.browser.BrowserDownloads.tasks.count {
+        (if (it.incognito) it.request.tab == tab.id else !tab.incognito) &&
+            (it.state == com.jack.ai.api.BrowserQueue.State.RUNNING || it.state == com.jack.ai.api.BrowserQueue.State.QUEUED)
+    }.takeIf { it > 0 }?.let { "正在下载 $it 个 · 点这里看" }
 
     /** 网页里的视频要全屏：全屏的画面和退出用的回调。 */
     var fullscreen by mutableStateOf<Pair<View, WebChromeClient.CustomViewCallback>?>(null)
@@ -481,6 +501,18 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
     suspend fun translate(ctx: Context): String? {
         val t = tab
         val w = web ?: return "还没打开网页"
+        val owner = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]
+        if (t.translation != null) return null
+        t.translating = "正在读取网页"
+        t.translation = owner
+        try {
+            return translatePage(ctx, t, w)
+        } finally {
+            if (t.translation === owner) { t.translation = null; t.translating = null }
+        }
+    }
+
+    private suspend fun translatePage(ctx: Context, t: Tab, w: WebView): String? {
         val url = t.address
         val s = com.jack.ai.data.Store(ctx).let { it to it.loadSettings() }
         val ep = s.second.backgroundEndpoint() ?: return "翻译要用模型：先到设置里填好 DeepSeek Key（或别的模型服务）"
@@ -492,7 +524,7 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         val gate = kotlinx.coroutines.sync.Semaphore(3)
         var done = 0
         var failed = 0
-        withContext(Dispatchers.Main) { t.translating = "正在翻译 0/${batches.size}"; t.translated = true }
+        withContext(Dispatchers.Main) { t.translating = "正在翻译 0/${batches.size}" }
         try {
             kotlinx.coroutines.coroutineScope {
                 batches.forEach { ids ->
@@ -507,7 +539,10 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
                             }.getOrNull()?.let { BrowserTranslate.parse(it, ids) }.orEmpty()
                             withContext(Dispatchers.Main) {
                                 // 用户已经去了别的网页：不往新网页上写
-                                if (t.address == url && t.translated && out.isNotEmpty()) w.evaluateJavascript(BrowserTranslate.applyJs(out), null)
+                                if (t.address == url && t.web === w && out.isNotEmpty()) {
+                                    w.evaluateJavascript(BrowserTranslate.applyJs(out), null)
+                                    t.translated = true
+                                }
                                 if (out.isEmpty()) failed++
                                 done++
                                 t.translating = "正在翻译 $done/${batches.size}"
@@ -558,12 +593,15 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
     /** 边缘滑到底松手：后退或前进。 */
     fun edgeGo(side: Int) {
         val w = web ?: return
+        if (side == 0 || (if (side < 0) !w.canGoBack() else !w.canGoForward())) return
+        tab.invalidateLoad()
         clearError()
-        if (side < 0 && w.canGoBack()) w.goBack() else if (side > 0 && w.canGoForward()) w.goForward()
+        if (side < 0) w.goBack() else w.goForward()
     }
 
     /** 拍当前标签页的缩略图（标签页列表用）：按三分之一大小画，没显示出来的不拍。 */
     fun snap(t: Tab = tab) {
+        if (t.incognito) return
         val w = t.web ?: return
         if (w.width <= 0 || w.height <= 0 || !w.isAttachedToWindow || t.address.isEmpty()) return
         val s = 0.25f
@@ -820,24 +858,39 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         // 并行抓取时在指定的标签页里开，平时在当前页
         val t = withContext(Dispatchers.Main) { pinned()?.also { wake(it) } ?: webView(ctx).let { tab } }
         // 恢复的标签页等真开始加载了才算恢复完：半路被打断（页面关掉、代理没起来）下次切过来还会再开，不会一直空白
-        withContext(Dispatchers.Main) { t.clearError() }
+        val request = withContext(Dispatchers.Main) {
+            t.invalidateLoad()
+            t.clearError()
+            t.navigation
+        }
         when (BrowserNet.classify(url)) {
             BrowserNet.Kind.OPEN -> {}
             BrowserNet.Kind.EXTERNAL -> return "这是打开别的 App 的链接，浏览器里打不开：$url"
-            BrowserNet.Kind.BLOCKED -> return "不能打开这个地址（本机、局域网和文件地址都不开）：$url"
+            BrowserNet.Kind.BLOCKED -> {
+                val reason = "不能打开这个地址（本机、局域网和文件地址都不开）：$url"
+                if (!agent) withContext(Dispatchers.Main) { if (t.navigation == request) t.error = reason }
+                return reason
+            }
         }
         // 设代理、起代理内核可能要几秒，这期间网页窗口还没动静：先让进度条露出来，不然像是点了没反应
-        withContext(Dispatchers.Main) { if (t.loading >= 100) t.loading = STARTING }
+        withContext(Dispatchers.Main) { if (t.navigation == request && t.loading >= 100) t.loading = STARTING }
         try {
-            return loadPrepared(ctx, t, url, timeoutMs, agent)
+            return loadPrepared(ctx, t, url, timeoutMs, agent, request)
         } finally {
             // 没真开始加载就结束了（代理没起来、被取消）：进度条收回去
-            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) { if (t.loading == STARTING) t.loading = 100 }
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) { if (t.navigation == request && t.loading == STARTING) t.loading = 100 }
         }
     }
 
-    private suspend fun loadPrepared(ctx: Context, t: Tab, url: String, timeoutMs: Long, agent: Boolean): String? {
-        prepare(ctx)?.let { reason -> withContext(Dispatchers.Main) { t.error = reason; t.pageFailed = true }; return reason }
+    private suspend fun loadPrepared(ctx: Context, t: Tab, url: String, timeoutMs: Long, agent: Boolean, request: Long): String? {
+        val interrupted = "页面已关闭或已开始新的跳转"
+        val reason = prepare(ctx)
+        if (!withContext(Dispatchers.Main) {
+            if (t.navigation != request || t !in tabs) return@withContext false
+            if (reason != null) { t.error = reason; t.pageFailed = true; t.failedUrl = url }
+            true
+        }) return interrupted
+        if (reason != null) return reason
         // 节奏和停手只管 Kavi 自己的操作；用户在地址栏打开网页（包括去处理验证）不拦也不等
         if (agent) {
             if (BrowserPacing.blocked(t, url) != null) return "网站已提示访问受限，先交给用户处理，暂停同站打开新页面。"
@@ -845,8 +898,9 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         }
         BrowserCdp.observeNetwork(t)
         val done = withContext(Dispatchers.Main) {
+            if (t.navigation != request || t !in tabs) return@withContext null
+            val w = t.web ?: return@withContext null
             CompletableDeferred<Unit>().also { d ->
-                val w = t.web ?: webView(ctx)
                 // 休眠醒来：连前进后退记录一起恢复（恢复不了就直接打开）
                 val state = t.sleepState?.takeIf { t.restore == url }
                 t.pageDone = d; t.restore = null; t.sleepState = null
@@ -855,9 +909,18 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
                 if (state == null || runCatching { w.restoreState(state) }.getOrNull() == null) w.loadUrl(go)
             }
         }
-        withTimeoutOrNull(timeoutMs) { done.await() }
-        BrowserPacing.seen(t, withContext(Dispatchers.Main) { t.address })
-        return withContext(Dispatchers.Main) { t.error }
+        if (done == null) return interrupted
+        val finished = withTimeoutOrNull(timeoutMs) { done.await() }
+        return withContext(Dispatchers.Main) {
+            if (t.navigation != request || t !in tabs) return@withContext interrupted
+            if (finished == null) {
+                val message = t.error ?: "网页加载超时，请重试"
+                if (!agent) { t.error = message; t.pageFailed = true; t.failedUrl = url; t.loading = 100; t.web?.stopLoading() }
+                return@withContext message
+            }
+            BrowserPacing.seen(t, t.address)
+            t.error
+        }
     }
 
     /** [load] 刚开始、网页窗口还没报进度时给进度条的值（网页窗口自己报的从 10 起）。 */
@@ -877,6 +940,8 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         }
         @Suppress("DEPRECATION")
         WebViewDatabase.getInstance(app).apply { clearHttpAuthUsernamePassword(); clearFormData() }
+        tab.invalidateLoad()
+        tabs.forEach { it.pending = null; it.thumb = null; it.saved = null }
         w.clearCache(true)
         w.clearHistory()
         w.clearFormData()
@@ -1014,6 +1079,7 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
             if (t === tab) barsHidden = false
             t.diag.add("开始打开 ${url.take(160)}")
             if (t.pageDone?.isCompleted != false) t.pageDone = CompletableDeferred()
+            t.translation?.cancel()
             t.translated = false
             t.media.clear()
             t.mediaFrames.clear()
@@ -1041,6 +1107,7 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         }
 
         override fun onPageFinished(view: WebView, url: String) {
+            if (view !== t.web || view.url?.substringBefore("#")?.let { it != url.substringBefore("#") } == true) return
             t.fresh = false
             if (!t.pageFailed && url == t.httpsTry) t.httpsTry = null
             view.evaluateJavascript(BrowserPages.KEEP_PLAYING_JS + BrowserPages.MEDIA_JS + if (t.rate != 1f) BrowserPages.rateJs(t.rate) else "", null)
@@ -1091,6 +1158,7 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
                         val wasPlaying = t.audible
                         t.mediaFrames.entries.removeAll { System.currentTimeMillis() - it.value.second > 5000 }
                         t.mediaFrames[id] = ((o["on"] as? JsonPrimitive)?.content == "true") to System.currentTimeMillis()
+                        if (t.audible) t.lastAudibleAt = System.currentTimeMillis()
                         if (t.audible && userViewing && t === tab) t.mediaFromUser = true
                         if (!wasPlaying && t.audible && t.mediaFromUser && !userViewing) com.jack.ai.BrowserPlaybackService.start(app, t)
                     }
@@ -1108,7 +1176,7 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
             val url = view.url.orEmpty()
             // 空白页的「标题」就是 about:blank，不显示
             t.title = if (shownAddress(t, url).isEmpty() && url.isNotEmpty()) "" else newTitle.orEmpty()
-            if (newTitle != null && newTitle != url) BrowserPages.retitle(visits, url, newTitle).let { if (it !== visits) { visits = it; saveLists() } }
+            if (!t.incognito && newTitle != null && newTitle != url) BrowserPages.retitle(visits, url, newTitle).let { if (it !== visits) { visits = it; saveLists() } }
         }
         /** 网页要弹新窗口：用户点的、或 Kavi 刚点过（登录窗口）才开，开在新标签页并切过去；网页自己弹的（多半是广告）不开。 */
         override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message): Boolean {
@@ -1132,9 +1200,9 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         override fun onCloseWindow(window: WebView) {
             val closed = tabs.firstOrNull { it.web === window } ?: return
             val back = tabs.firstOrNull { it.id == closed.openedBy }
-            val agentTab = com.jack.ai.tools.BrowserLock.isAgentTab(closed)
+            val active = closed === tabs.getOrNull(current) && !com.jack.ai.tools.BrowserLock.isAgentTab(closed)
             closeTab(closed)
-            if (!agentTab) back?.let { b -> tabs.indexOf(b).takeIf { it >= 0 }?.let { switchTo(it) } }
+            if (active) back?.let { b -> tabs.indexOf(b).takeIf { it >= 0 }?.let { switchTo(it) } }
         }
 
         // 视频全屏：交给浏览器页盖满屏幕

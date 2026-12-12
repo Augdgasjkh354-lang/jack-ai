@@ -61,6 +61,18 @@ object BrowserChat {
     /** 上次把哪一页的正文给了模型：换了页才再给。 */
     private var pageSent = ""
     private var job: Job? = null
+    private var turn = 0L
+    private var profile = 0
+
+    // 隐身和分身不沿用其他身份的小窗对话。
+    fun changedTab(t: JackBrowser.Tab) {
+        val next = if (t.incognito) -1 else t.account
+        if (profile != next) {
+            clear()
+            open = false
+            profile = next
+        }
+    }
 
     /** 历史最多留几条（太长了贵，也慢）。 */
     private const val MAX_HISTORY = 40
@@ -79,6 +91,8 @@ object BrowserChat {
     }
 
     fun stop() {
+        if (busy) patchLast(turn) { it.copy(text = it.text.ifBlank { "（停下了）" }) }
+        turn++
         job?.cancel(); job = null
         asking?.answer?.complete(false); asking = null
         busy = false; progress = null
@@ -90,17 +104,20 @@ object BrowserChat {
     fun send(ctx: Context, text: String) {
         val q = text.trim()
         if (q.isEmpty() || busy) return
+        changedTab(JackBrowser.tab)
+        val id = ++turn
+        val source = JackBrowser.tab
         lines += Line("user", q)
         lines += Line("kavi", "")
         busy = true
         lateinit var me: Job
         me = scope.launch {
             try {
-                answer(ctx.applicationContext, q)
-                if (!JackBrowser.userViewing) notifyUser(ctx.applicationContext, "浏览器里的 Kavi 做完了", lines.lastOrNull()?.text.orEmpty().ifBlank { "回来看看结果" })
+                answer(ctx.applicationContext, q, id, source)
+                if (id == turn && !source.incognito && !JackBrowser.userViewing) notifyUser(ctx.applicationContext, "浏览器里的 Kavi 做完了", lines.lastOrNull()?.text.orEmpty().ifBlank { "回来看看结果" })
             }
-            catch (e: CancellationException) { patchLast { it.copy(text = it.text.ifBlank { "（停下了）" }) }; throw e }
-            catch (e: Exception) { patchLast { it.copy(error = ToolSession.errorText(e)) } }
+            catch (e: CancellationException) { throw e }
+            catch (e: Exception) { patchLast(id) { it.copy(error = ToolSession.errorText(e)) } }
             finally {
                 // 停下后马上又发了一句：新的那次已经接手，别把它的状态清掉
                 if (job === me) { busy = false; progress = null; job = null }
@@ -109,16 +126,17 @@ object BrowserChat {
         job = me
     }
 
-    private fun patchLast(f: (Line) -> Line) {
+    private fun patchLast(id: Long, f: (Line) -> Line) {
+        if (id != turn) return
         val i = lines.lastIndex
         if (i >= 0 && lines[i].role == "kavi") lines[i] = f(lines[i])
     }
 
-    private suspend fun answer(ctx: Context, q: String) {
+    private suspend fun answer(ctx: Context, q: String, id: Long, source: JackBrowser.Tab) {
         val store = Store(ctx)
         val s = withContext(Dispatchers.IO) { store.loadSettings() }
         val ep = s.endpoint(s.chatModel.ifBlank { s.model })?.takeIf { it.apiKey.isNotBlank() } ?: s.backgroundEndpoint()
-            ?: run { patchLast { it.copy(error = "还没有填 API Key，到设置里填好再来。") }; return }
+            ?: run { patchLast(id) { it.copy(error = "还没有填 API Key，到设置里填好再来。") }; return }
         val active = s.activeSkills()
         val skills = active.filter { it.id == SkillIds.BROWSER || it.id == SkillIds.FLOWS || it.id == SkillIds.WEB }
             .ifEmpty { s.allSkills().filter { it.id == SkillIds.BROWSER } }
@@ -128,13 +146,22 @@ object BrowserChat {
 
         // 换了一页：把这一页的正文带上（只带一次，同一页接着问不重复发）
         val b = JackBrowser
-        val url = b.address
-        val page = if (url.isNotEmpty() && url != pageSent) {
-            pageSent = url
-            val body = runCatching { b.pageText(ctx) }.getOrNull().orEmpty().substringAfter("\n\n").take(8000)
-            "【Page being viewed】${b.title}\n$url\n" + (if (body.isBlank()) "(no readable text)" else "Start of the main text:\n$body") + "\n\n"
+        val url = source.address
+        val body = if (source === b.tab && url.isNotEmpty()) {
+            runCatching { b.pageText(ctx) }.getOrNull().orEmpty().substringAfter("\n\n").take(8000)
         } else ""
-        history += buildJsonObject { put("role", "user"); put("content", page + q) }
+        if (id != turn) return
+        if (source !== b.tab || source.address != url) {
+            patchLast(id) { it.copy(error = "页面已经切换，请在目标页面重新提问") }
+            return
+        }
+        val snapshot = "${source.id}\n$url\n${source.title}\n$body"
+        val page = when {
+            url.isEmpty() || snapshot == pageSent -> ""
+            body.isBlank() -> "【Page being viewed】${source.title}\n$url\n(no readable text)\n\n"
+            else -> "【Page being viewed】${source.title}\n$url\nStart of the main text:\n$body\n\n"
+        }
+        val question = buildJsonObject { put("role", "user"); put("content", page + q) }
 
         // 浏览器里的小窗口也是 Kavi：「你是谁」、名字、保密照旧，做事只讲浏览器
         val system = com.jack.ai.data.Persona.fill(
@@ -146,22 +173,22 @@ object BrowserChat {
                 (if (web) "Use web_search for information beyond the page. " else "") + "\n\nHow to use the browser:\n",
             s,
         ) + browserRules
-        val messages = mutableListOf(buildJsonObject { put("role", "system"); put("content", system) }).apply { addAll(history) }
+        val messages = mutableListOf(buildJsonObject { put("role", "system"); put("content", system) }).apply { addAll(history); add(question) }
 
         val steps = mutableListOf<String>()
         val conv = Conversation(id = "browser-chat", title = "浏览器里的 Kavi")
         val session = ToolSession(BackgroundToolHost(ctx), s, conv, null, skills, object : ToolUi {
-            override fun started(label: String) { progress = label }
+            override fun started(label: String) { if (id == turn) progress = label }
             override fun finished(label: String, record: SearchRecord) {
                 steps += label + (record.error?.let { "（出错）" } ?: "")
-                patchLast { it.copy(steps = steps.toList()) }
+                patchLast(id) { it.copy(steps = steps.toList()) }
             }
-            override fun attach(file: File) { patchLast { it.copy(files = it.files.filterNot { f -> f.path == file.path } + file) } }
+            override fun attach(file: File) { patchLast(id) { it.copy(files = it.files.filterNot { f -> f.path == file.path } + file) } }
             override suspend fun confirm(title: String, body: String, action: String): Boolean {
                 val d = CompletableDeferred<Boolean>()
-                if (!JackBrowser.userViewing) notifyUser(ctx, "Kavi 需要你确认", title)
-                withContext(Dispatchers.Main) { asking = Ask(title, body, action, d) }
-                return try { d.await() } finally { withContext(Dispatchers.Main) { asking = null } }
+                if (!source.incognito && !JackBrowser.userViewing) notifyUser(ctx, "Kavi 需要你确认", title)
+                withContext(Dispatchers.Main) { if (id == turn) asking = Ask(title, body, action, d) else d.complete(false) }
+                return try { d.await() } finally { withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) { if (asking?.answer === d) asking = null } }
             }
         })
         session.canSee = ep.vision
@@ -177,7 +204,7 @@ object BrowserChat {
                 execute = { name, args -> session.execute(name, args) },
                 onText = {
                     val now = System.currentTimeMillis()
-                    if (now - last > 80) { last = now; val c = agent.content.toString(); patchLast { it.copy(text = c) } }
+                    if (now - last > 80) { last = now; val c = agent.content.toString(); patchLast(id) { it.copy(text = c) } }
                 },
                 onUsage = { ev -> runCatching { store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens, exact = ev.exactCost) } },
                 images = { session.takeImages() },
@@ -185,8 +212,10 @@ object BrowserChat {
         } finally {
             session.releaseBrowser()
         }
+        if (id != turn) return
+        pageSent = if (body.isBlank()) "" else snapshot
         val reply = agent.lastRound.trim().ifBlank { agent.content.toString().trim() }
-        patchLast { it.copy(text = agent.content.toString().trim().ifBlank { reply.ifBlank { "（没有回答）" } }) }
+        patchLast(id) { it.copy(text = agent.content.toString().trim().ifBlank { reply.ifBlank { "（没有回答）" } }) }
         // 留下这次的往来，太长就从头裁掉（只在用户消息那里裁，工具调用和结果不拆开）
         history.clear()
         // 截图（图片消息）不留着：每轮都重发太贵，换成一句话

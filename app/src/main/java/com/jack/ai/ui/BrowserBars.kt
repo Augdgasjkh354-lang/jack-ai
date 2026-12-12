@@ -125,16 +125,20 @@ internal fun BrowserActivity.NavBar() {
     val colors = MaterialTheme.colorScheme
     @Composable
     fun androidx.compose.foundation.layout.RowScope.Btn(desc: String, enabled: Boolean = true, onLong: (() -> Unit)? = null, onClick: () -> Unit, content: @Composable () -> Unit) {
-        Box(Modifier.weight(1f).height(56.dp).clip(androidx.compose.foundation.shape.CircleShape)
-            .combinedClickable(enabled = enabled, onClickLabel = desc, onClick = onClick, onLongClick = onLong),
+        val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        Box(Modifier.weight(1f).height(48.dp).pressScale(press, if (richFx()) 0.88f else 1f)
+            .clip(androidx.compose.foundation.shape.CircleShape)
+            .combinedClickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current,
+                enabled = enabled, onClickLabel = desc, onClick = onClick, onLongClick = onLong),
             contentAlignment = Alignment.Center) {
             androidx.compose.runtime.CompositionLocalProvider(androidx.compose.material3.LocalContentColor provides
                 if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.35f)) { content() }
         }
     }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Btn("后退", b.canBack, onClick = { b.clearError(); b.webView(this@NavBar).goBack() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "后退", Modifier.size(26.dp)) }
-        Btn("前进", b.canForward, onClick = { b.clearError(); b.webView(this@NavBar).goForward() }) { Icon(Icons.AutoMirrored.Filled.ArrowForward, "前进", Modifier.size(26.dp)) }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp)
+        .glass(androidx.compose.foundation.shape.CircleShape).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Btn("后退", b.canBack, onClick = { b.edgeGo(-1) }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "后退", Modifier.size(26.dp)) }
+        Btn("前进", b.canForward, onClick = { b.edgeGo(1) }) { Icon(Icons.AutoMirrored.Filled.ArrowForward, "前进", Modifier.size(26.dp)) }
         Btn("起始页", b.address.isNotEmpty(), onClick = { finding = null; b.home(); editing = "" }) { Icon(Icons.Default.Home, "起始页", Modifier.size(26.dp)) }
         Btn("标签页", onLong = { if (b.tabs.size < JackBrowser.MAX_TABS) openInNewTab(null) }, onClick = { b.snap(); showTabs = true }) {
             Text(b.tabs.size.coerceAtLeast(1).toString(),

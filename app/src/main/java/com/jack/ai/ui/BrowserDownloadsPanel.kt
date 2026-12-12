@@ -15,9 +15,9 @@ import com.jack.ai.data.browser.BrowserDownloads
 
 /** 浏览器面板和侧边栏下载页共用同一套进度和按钮。 */
 @Composable
-fun BrowserDownloadRows(includeCompleted: Boolean = true) {
+fun BrowserDownloadRows(includeCompleted: Boolean = true, privateTab: Int? = null) {
     val ctx = LocalContext.current
-    BrowserDownloads.tasks.filter { it.state != State.CANCELLED && (includeCompleted || it.state != State.COMPLETE) }.asReversed().forEach { t ->
+    BrowserDownloads.tasks.filter { (if (it.incognito) it.request.tab == privateTab else privateTab == null) && it.state != State.CANCELLED && (includeCompleted || it.state != State.COMPLETE) }.asReversed().forEach { t ->
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             Text(t.request.name.ifBlank { "下载文件" }, style = MaterialTheme.typography.bodyMedium)
             Text(when (t.state) {
@@ -53,7 +53,7 @@ fun BrowserDownloadsPanel(close: () -> Unit) {
     Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
         Column {
             Row { TextButton(onClick = close) { Text("收起") }; Text("下载", Modifier.padding(16.dp), style = MaterialTheme.typography.titleMedium) }
-            Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) { BrowserDownloadRows() }
+            Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) { BrowserDownloadRows(privateTab = JackBrowser.tab.takeIf { it.incognito }?.id) }
         }
     }
 }

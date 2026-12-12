@@ -345,7 +345,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
         if (restored) { if (linked != null) openInNewTab(linked) }
         else {
             // 被系统回收后回来：只记网址，先按线路设好代理再打开（直接恢复网页会在代理设好之前就直连出去）
-            val url = savedInstanceState?.getString(EXTRA_URL) ?: intent?.getStringExtra(EXTRA_URL)
+            val url = if (savedInstanceState == null) linked else savedInstanceState.getString(EXTRA_URL)?.takeIf { JackBrowser.address.isEmpty() }
             if (url != null) open(url)
         }
     }
@@ -417,7 +417,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        if (JackBrowser.address.isNotEmpty()) outState.putString(EXTRA_URL, JackBrowser.address)
+        if (JackBrowser.tab.ordinary && JackBrowser.address.isNotEmpty()) outState.putString(EXTRA_URL, JackBrowser.address)
     }
 
     /** 全屏看视频时按 Home 或切走：缩成画中画小窗接着放。 */
@@ -497,7 +497,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
     }
 
     internal fun reload() {
-        val url = JackBrowser.address.ifEmpty { editing }
+        val url = JackBrowser.tab.failedUrl ?: JackBrowser.address.ifEmpty { editing }
         if (url.isNotBlank()) open(url)
     }
 
@@ -528,10 +528,11 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
         val colors = MaterialTheme.colorScheme
         val b = JackBrowser
         // 网页跳转后地址栏跟着变（用户正在改的时候除外：改完按前往才算）
-        LaunchedEffect(b.address) { editing = b.address }
+        LaunchedEffect(b.tab.id) { editing = b.address }
+        LaunchedEffect(b.address, typing) { if (!typing) editing = b.address }
         // 切到恢复回来、还没加载的标签页：这时才打开
         // （眼前这页的网页窗口被重建时 fresh 会变，也再看一眼：位置没变但窗口换了的情况）
-        LaunchedEffect(b.current, b.tabs.size, b.tab.fresh) { b.tab.restore?.let { url -> open(url) } }
+        LaunchedEffect(b.tab.id, b.tab.fresh) { b.tab.restore?.let { url -> open(url) } }
         val focus = LocalFocusManager.current
         // 视频全屏时藏起状态栏和导航栏
         val full = b.fullscreen
@@ -546,6 +547,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
         BackHandler {
             when {
                 b.fullscreen != null -> exitFullscreen()
+                typing -> { editing = b.address; focus.clearFocus() }
                 finding != null -> closeFind()
                 showTabs -> showTabs = false
                 showDownloads -> showDownloads = false
@@ -559,7 +561,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
                 else -> {
                     val w = b.webView(this)
                     when {
-                        w.canGoBack() -> { b.clearError(); w.goBack() }
+                        w.canGoBack() -> b.edgeGo(-1)
                         // 退到这个标签页的头了：关掉它，回到别的标签页
                         b.tabs.size > 1 -> b.closeTab(b.current)
                         else -> finish()
@@ -576,7 +578,13 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
                 AnimatedVisibility(bars) { AddressRow() }
                 Suggestions(reversed = false)
             }
-            if (b.loading < 100) LinearProgressIndicator(progress = { b.loading / 100f }, Modifier.fillMaxWidth().height(2.dp))
+            if (b.loading < 100) {
+                val progress by androidx.compose.animation.core.animateFloatAsState(
+                    b.loading.coerceIn(0, 100) / 100f, androidx.compose.animation.core.tween(if (richFx()) 140 else 0), label = "load",
+                )
+                LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth().height(2.dp),
+                    color = auroraColors().first(), trackColor = colors.surfaceVariant)
+            }
             finding?.let { FindBar(it) }
             b.tab.translating?.let { msg ->
                 Text(msg, Modifier.fillMaxWidth().background(colors.secondaryContainer).padding(horizontal = 12.dp, vertical = 6.dp),
@@ -656,11 +664,17 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
             }
         }
         if (menu) MenuSheet()
-        if (showTabs) Box(Modifier.fillMaxSize().safeDrawingPadding()) { TabsPanel() }
+        val tabMotion = if (richFx()) 180 else 0
+        androidx.compose.animation.AnimatedVisibility(
+            visible = showTabs,
+            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(tabMotion)) +
+                androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(tabMotion), initialScale = 0.96f),
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(tabMotion / 2)),
+        ) { Box(Modifier.fillMaxSize().safeDrawingPadding()) { TabsPanel() } }
         if (showDownloads && b.userViewing) Box(Modifier.fillMaxSize().safeDrawingPadding()) { BrowserDownloadsPanel { showDownloads = false } }
         if (showLater && b.userViewing) Box(Modifier.fillMaxSize().safeDrawingPadding()) { LaterPanel() }
-        LaunchedEffect(b.pageFailed, b.address) {
-            if (!b.pageFailed || !b.userViewing || b.tab.incognito) return@LaunchedEffect
+        LaunchedEffect(b.pageFailed, b.address, b.tab.id) {
+            if (!b.pageFailed || !b.userViewing || b.tab.incognito || b.tab.failedUrl?.let { it != b.address } == true) return@LaunchedEffect
             // 存过整页的先用整页，没有再用阅读列表存的正文
             val page = b.offline.firstOrNull { it.url == b.address && b.offlineFile(it).exists() }
             if (page != null) { offlineView = page; b.notice = "网络打不开，显示存下的离线网页" }
@@ -922,10 +936,10 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
             )
         }
         // Kavi 在操作时网页要下载的，等 Kavi 用 download 确认；用户自己点的才在这里问
-        b.pending?.takeIf { it.byUser }?.let { p ->
+        b.pendingHere()?.takeIf { it.byUser }?.let { p ->
             val big = p.size > BrowserDownload.ASK_ABOVE
             AlertDialog(
-                onDismissRequest = { b.pending = null },
+                onDismissRequest = { b.dismissDownload(p) },
                 title = { Text("下载这个文件？") },
                 text = {
                     Text("「${p.name}」" + (if (p.size > 0) "，${BrowserDownload.sizeText(p.size)}" else "（网站没说多大）") +
@@ -934,23 +948,23 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
                         (if (p.name.endsWith(".apk", true)) "\n这是安卓安装包，只装信得过的来源。" else ""))
                 },
                 confirmButton = { TextButton(onClick = { b.saveToPhone(this@BrowserActivity, p) }) { Text("下载") } },
-                dismissButton = { TextButton(onClick = { b.pending = null }) { Text("取消") } },
+                dismissButton = { TextButton(onClick = { b.dismissDownload(p) }) { Text("取消") } },
             )
         }
-        b.saved?.let { f ->
+        b.tab.saved?.let { f ->
             AlertDialog(
-                onDismissRequest = { b.saved = null },
+                onDismissRequest = { b.tab.saved = null },
                 title = { Text("下载好了") },
                 text = { Text("「${f.name}」已存到${f.where}。") },
                 confirmButton = {
                     TextButton(onClick = {
-                        b.saved = null
+                        b.tab.saved = null
                         runCatching {
                             startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(f.uri, f.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
                         }.onFailure { b.notice = "手机上没有能打开它的 App，可以在文件管理器的「下载/Kavi」里找到它。" }
                     }) { Text("打开") }
                 },
-                dismissButton = { TextButton(onClick = { b.saved = null }) { Text("好") } },
+                dismissButton = { TextButton(onClick = { b.tab.saved = null }) { Text("好") } },
             )
         }
         b.notice?.let { msg ->
@@ -968,6 +982,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
         val b = JackBrowser
         val colors = MaterialTheme.colorScheme
         val focus = LocalFocusManager.current
+        val shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp)
         var field by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(editing)) }
         LaunchedEffect(typing) { if (typing) field = androidx.compose.ui.text.input.TextFieldValue(editing, androidx.compose.ui.text.TextRange(0, editing.length)) }
         LaunchedEffect(editing) { if (typing && field.text != editing) field = androidx.compose.ui.text.input.TextFieldValue(editing, androidx.compose.ui.text.TextRange(editing.length)) }
@@ -979,10 +994,10 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
                 onValueChange = { field = it; editing = it.text },
                 placeholder = { Text("搜索或输入网址") },
                 singleLine = true,
-                shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
+                shape = shape,
                 colors = androidx.compose.material3.TextFieldDefaults.colors(
                     focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent, disabledIndicatorColor = Color.Transparent,
-                    focusedContainerColor = colors.surfaceVariant, unfocusedContainerColor = colors.surfaceVariant),
+                    focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent),
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
                 keyboardActions = KeyboardActions(onGo = { focus.clearFocus(); open(editing) }),
                 textStyle = MaterialTheme.typography.bodyLarge,
@@ -1004,11 +1019,11 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
                             IconButton(onClick = { focus.clearFocus(); startVoice() }) { Icon(AppIcons.Mic, "语音输入", Modifier.size(22.dp)) }
                             IconButton(onClick = { focus.clearFocus(); startScan() }) { Icon(AppIcons.QrScan, "扫二维码", Modifier.size(22.dp)) }
                         } else if (b.loading < 100) {
-                            IconButton(onClick = { b.webView(this@BrowserActivity).stopLoading() }) { Icon(Icons.Default.Close, "停止加载", Modifier.size(22.dp)) }
+                            IconButton(onClick = { b.tab.invalidateLoad(); b.webView(this@BrowserActivity).stopLoading() }) { Icon(Icons.Default.Close, "停止加载", Modifier.size(22.dp)) }
                         } else IconButton(onClick = { reload() }) { Icon(Icons.Default.Refresh, "刷新", Modifier.size(22.dp)) }
                     }
                 },
-                modifier = Modifier.weight(1f).focusRequester(addressFocus).onFocusChanged { typing = it.isFocused },
+                modifier = Modifier.weight(1f).inputLight(typing, 0, shape).glass(shape).focusRequester(addressFocus).onFocusChanged { typing = it.isFocused },
             )
             if (typing) TextButton(onClick = { editing = b.address; focus.clearFocus() }) { Text("取消") }
         }

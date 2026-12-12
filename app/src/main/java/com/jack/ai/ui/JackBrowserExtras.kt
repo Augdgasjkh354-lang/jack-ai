@@ -259,8 +259,10 @@ internal fun JackBrowser.setDark(allowed: Boolean) {
 /** 回到起始页（书签、最近访问）。能后退回刚才的网页。 */
 internal fun JackBrowser.home() {
     val w = web ?: return
+    tab.invalidateLoad()
     clearError()
     tab.restore = null
+    tab.thumb = null
     w.loadUrl("about:blank")
     address = ""; title = ""
 }
@@ -273,7 +275,7 @@ internal fun JackBrowser.home() {
 internal fun JackBrowser.shownAddress(t: Tab, url: String): String = if (url == "about:blank" && t.openedBy == null) "" else url
 
 /** 用户或 Kavi 开始一次新的跳转：上一页的出错提示不再适用。 */
-internal fun JackBrowser.clearError() { error = null; pageFailed = false }
+internal fun JackBrowser.clearError() { tab.clearError() }
 
 /** 长按链接或图片：记下来让浏览器页弹菜单；长按文字照旧选字。Kavi 在操作时不弹。 */
 internal fun JackBrowser.longPress(w: WebView): Boolean {
@@ -296,8 +298,8 @@ internal fun JackBrowser.longPress(w: WebView): Boolean {
 /** 长按图片选了「下载」：和网页里点下载一样，先弹窗问。 */
 internal fun JackBrowser.downloadImage(url: String) {
     if (!BrowserPages.isWeb(url)) { notice = "这张图片是网页内嵌的，没法单独下载。可以截屏保存。"; return }
-    pending = BrowserDownload.Pending(url, BrowserDownload.nameFor(url, null, "image/jpeg"), "", -1,
-        web?.settings?.userAgentString.orEmpty(), address, byUser = true)
+    tab.pending = BrowserDownload.Pending(url, BrowserDownload.nameFor(url, null, "image/jpeg"), "", -1,
+        web?.settings?.userAgentString.orEmpty(), address, byUser = true, tab = tab.id)
 }
 
 /** 放进某个界面：先从原来的地方拿出来。ctx 是那个界面所在的页面。 */

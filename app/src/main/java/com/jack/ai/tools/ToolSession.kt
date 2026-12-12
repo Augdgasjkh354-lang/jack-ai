@@ -283,6 +283,8 @@ class ToolSession(
     val unlocked: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     /** 这次回答里每个标签页上一步看到的页面：浏览器下一步只告诉模型变了什么。 */
+    // 只允许通过编号操作这个回答使用过的页面，编号不随其他标签关闭而变化。
+    internal val browserTabIds: MutableSet<Int> = java.util.concurrent.ConcurrentHashMap.newKeySet()
     internal val browserSeen = java.util.concurrent.ConcurrentHashMap<Int, JackBrowser.Page>()
     /** 这次回答里已经提醒过「这个网站存了流程」的网站，只提醒一次。 */
     internal val flowHinted: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
@@ -300,7 +302,7 @@ class ToolSession(
      * 拿到后调用方要在 finally 里 BrowserLock.exit。
      */
     internal suspend fun claimBrowser(): Boolean {
-        val viewing = JackBrowser.userViewing
+        val viewing = JackBrowser.userViewing || !JackBrowser.tab.ordinary
         if (!BrowserLock.enter(this, browserVisible, viewing)) {
             val label = "等浏览器空出来（" + (BrowserLock.holderTitle() ?: "别的回答") + "正在用）"
             ui.started(label)
