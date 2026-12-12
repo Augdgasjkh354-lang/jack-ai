@@ -148,6 +148,7 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
         val target = selected.coerceIn(0, items.lastIndex) * cellPx
         val start = TabMemory.last.coerceIn(0, items.lastIndex) * cellPx
         val still = reduceMotion()
+        val rich = richFx()
         val x = remember { Animatable(if (still) target else start) }
         LaunchedEffect(target) {
             TabMemory.last = selected
@@ -203,8 +204,7 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                     }
                     .shadow(if (isDarkSurface) 0.dp else 3.dp, CircleShape, clip = false)
                     .clip(CircleShape)
-                    .background(if (isDarkSurface) Color.White.copy(alpha = 0.16f) else Color.White)
-                    .hairline(CircleShape),
+                    .lensFill(),
             )
             Row {
                 items.forEachIndexed { i, t ->
@@ -223,7 +223,15 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                     ) {
                         // 图标下面一行小字：光看月亮、地球猜不出是「记忆」「浏览器」
                         androidx.compose.foundation.layout.Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Icon(t.icon, t.label, Modifier.size(20.dp), tint = ink)
+                            // 玻璃滑到图标下面时轻轻托起，长按拖动时也跟手。
+                            Icon(t.icon, t.label, Modifier.size(20.dp).graphicsLayer {
+                                if (rich) {
+                                    val near = (1f - abs(x.value / cellPx - i)).coerceIn(0f, 1f)
+                                    translationY = -1.5.dp.toPx() * near
+                                    scaleX = 1f + 0.08f * near
+                                    scaleY = scaleX
+                                }
+                            }, tint = ink)
                             Text(t.label, color = ink, fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1,
                                 fontWeight = if (on) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
                                 // 读屏只读图标的描述，这行字别再读一遍

@@ -345,6 +345,7 @@ internal fun InputBar(
     var field by remember { mutableStateOf(TextFieldValue(text, TextRange(text.length))) }
     if (field.text != text) field = TextFieldValue(text, TextRange(text.length))
     val focus = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
     val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(focusRequest) {
         if (focusRequest > 0) {
@@ -379,10 +380,16 @@ internal fun InputBar(
     }
     val showClip = clipShown != null && editing == null
     // 发出去的字：有引用就带在前面；发出去了引用条跟着收起
+    // 只在本地成功发送时触发扫光和按钮光环，切到正在回答的对话不重播。
+    var launched by remember { androidx.compose.runtime.mutableIntStateOf(0) }
     fun sendNow(): Boolean {
         val q = quote.takeIf { editing == null }
         val ok = vm.send(withQuote(q, text))
-        if (ok) { onTextChange(""); if (q != null) onClearQuote() }
+        if (ok) {
+            launched++
+            onTextChange("")
+            if (q != null) onClearQuote()
+        }
         return ok
     }
     // 附件还在读就点了发送：先记下，读完自动发出去，不用盯着等它亮了再点一次
@@ -464,7 +471,9 @@ internal fun InputBar(
             // 浮在消息上面的一个毛玻璃大胶囊：左边加号，中间打字，右边一个圆按钮（话筒 / 发送 / 停止）
             color = Color.Transparent,
             // Kavi 在干活：胶囊的边变成一圈缓缓流动的极光，外面晕着柔光（挂在 glass 前面，光才晕得出去）
-            modifier = Modifier.fillMaxWidth().auroraEdge(state.streamingHere, Radii.xl).glass(Radii.xl).tourTarget("input"),
+            modifier = Modifier.fillMaxWidth()
+                .inputLight(focused && !state.streamingHere, launched, Radii.xl)
+                .auroraEdge(state.streamingHere, Radii.xl).glass(Radii.xl).tourTarget("input"),
         ) {
             // 加了附件、打字换行时胶囊平滑地长高，不是一下子跳上去
             Column(Modifier.animateContentSize(androidx.compose.animation.core.spring(stiffness = 700f)).padding(6.dp)) {
@@ -588,7 +597,7 @@ internal fun InputBar(
                         textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
                         cursorBrush = androidx.compose.ui.graphics.SolidColor(colors.primary),
                         modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp, top = 10.dp, bottom = 10.dp).focusRequester(focus)
-                            .onFocusChanged { if (it.isFocused) checkClip() },
+                            .onFocusChanged { focused = it.isFocused; if (it.isFocused) checkClip() },
                         decorationBox = { inner ->
                             Box {
                                 if (field.text.isEmpty()) Text("问 Kavi…", color = colors.outline, style = MaterialTheme.typography.bodyLarge)
@@ -642,15 +651,6 @@ internal fun InputBar(
                         state.streamingHere -> SendAction.STOP
                         text.isBlank() && state.pending.isEmpty() && quote == null -> SendAction.MIC
                         else -> SendAction.SEND
-                    }
-                    // 发出去的那一下（开始回答）：按钮那里迸出一圈光环和几颗光点
-                    var launched by remember { androidx.compose.runtime.mutableIntStateOf(0) }
-                    // 换到一个正在回答的对话不算「发出去」；新对话发第一句时对话 id 从无到有，照样算
-                    var was by remember { mutableStateOf(state.currentId to state.streamingHere) }
-                    LaunchedEffect(state.currentId, state.streamingHere) {
-                        val (id, busy) = was
-                        if (state.streamingHere && !busy && (id == state.currentId || id == null)) launched++
-                        was = state.currentId to state.streamingHere
                     }
                     androidx.compose.animation.AnimatedContent(
                         targetState = action,

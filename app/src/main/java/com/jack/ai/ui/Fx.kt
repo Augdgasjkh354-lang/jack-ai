@@ -138,6 +138,38 @@ fun Modifier.auroraEdge(active: Boolean, shape: Shape, width: Dp = 1.5.dp, glow:
     }
 }
 
+/** 聚焦时留一道淡色玻璃边，开始回答时沿边缘向发送键扫一次。 */
+internal fun Modifier.inputLight(focused: Boolean, launched: Int, shape: Shape): Modifier = composed {
+    if (!richFx()) return@composed this
+    val focus by animateFloatAsState(if (focused) 1f else 0f, tween(240), label = "inputFocus")
+    val sweep = remember { Animatable(1f) }
+    val initial = remember { launched }
+    LaunchedEffect(launched) {
+        if (launched != initial) {
+            sweep.snapTo(0f)
+            sweep.animateTo(1f, tween(440))
+        }
+    }
+    val hues = auroraColors()
+    drawWithCache {
+        val outline = shape.createOutline(size, layoutDirection, this)
+        val rim = Brush.horizontalGradient(listOf(hues.first(), hues[1], hues.last()))
+        val line = Stroke(1.dp.toPx())
+        val flash = Stroke(2.dp.toPx())
+        onDrawWithContent {
+            drawContent()
+            if (focus > 0f) drawOutline(outline, rim, alpha = focus * 0.58f, style = line)
+            if (sweep.value < 1f) {
+                val band = size.width * 0.29f
+                val x = (size.width + 2 * band) * sweep.value - band
+                val shine = Brush.horizontalGradient(listOf(Color.Transparent, hues.last(), Color.White,
+                    hues.first(), Color.Transparent), startX = x - band, endX = x + band)
+                drawOutline(outline, shine, style = flash)
+            }
+        }
+    }
+}
+
 /**
  * 一道亮带从左往右扫过：「思考中…」「正在搜索」这类在忙的字用。字平时淡一点，亮带扫到的地方是原色。
  * 只在绘制时读动画，不会每帧重组；不忙了、特效关了就是原样。

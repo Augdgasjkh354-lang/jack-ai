@@ -229,19 +229,37 @@ private fun DrawScope.drawAuroraBlobs(time: Float, hues: List<Color>, alpha: Flo
  * 开着特效时：一层极光在飘、光圈微微呼吸、星星闪、夜里偶尔一颗流星；关了就是进来时慢慢亮起来，之后静止。
  */
 @Composable
-fun SkyBackdrop(modifier: Modifier, key: Any? = Unit) {
+internal fun SkyBackdrop(modifier: Modifier, key: Any?, empty: Boolean, streaming: Boolean) {
+    // 首次发送沿用同一片极光，收至顶栏。回答结束后移出画布，让绘制时钟停下来。
+    val rich = richFx()
+    val target = if (empty) 1f else if (streaming && rich) 0.42f else 0f
+    val appear = remember { Animatable(0f) }
+    LaunchedEffect(target) {
+        val duration = when {
+            target == 0f -> 720
+            !empty -> 480
+            rich -> 1400
+            else -> 900
+        }
+        appear.animateTo(target, tween(duration))
+    }
+    val visible = remember { androidx.compose.runtime.derivedStateOf { appear.value > 0f } }
+    if (!visible.value || (!empty && !rich)) return
+    val height = androidx.compose.animation.core.animateFloatAsState(
+        if (empty) 1f else 0.36f, tween(520), label = "skyHeight",
+    )
     val dark = isDarkSurface
     val ink = MaterialTheme.colorScheme.onSurface
     val hour = remember(key) { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
     val glow = remember(hour) { Color(skyGlow(hour)) }
     val hues = remember(hour) { auroraHues(hour).map { Color(it) } }
-    val rich = richFx()
     val clock = rememberFxClock(rich)
     val aurora = remember(rich) { if (rich) AuroraCache.get() else null }
-    val appear = remember(key) { Animatable(0f) }
-    LaunchedEffect(key) { appear.animateTo(1f, tween(if (rich) 1400 else 900)) }
     // 自己一层：每帧只重画这片天，不连带整页
-    Canvas(modifier.graphicsLayer()) {
+    Canvas(modifier.graphicsLayer {
+        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
+        scaleY = height.value
+    }) {
         val a = appear.value
         val t = if (rich) clock.value else null
         if (t != null) {

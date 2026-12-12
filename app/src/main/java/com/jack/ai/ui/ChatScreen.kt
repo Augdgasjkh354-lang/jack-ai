@@ -386,9 +386,9 @@ fun ChatScreen(
             GlassSource(glass, Modifier.fillMaxSize().swipeToOpen { scope.launch { drawerState.open() } }) {
                 // Kavi 在用浏览器、回答里的实时画面又不在屏幕上时，网页窗口的落点（看不见，垫在消息下面、顶栏后面）
                 BrowserHiddenHost(Modifier.align(Alignment.TopStart).padding(top = padding.calculateTopPadding() / 2), working = state.streaming, convId = conv?.id.orEmpty())
+                SkyBackdrop(Modifier.fillMaxWidth().height(320.dp), conv?.id,
+                    empty = conv?.messages.isNullOrEmpty(), streaming = state.streamingHere)
                 if (conv == null || conv.messages.isEmpty()) {
-                    // 和记忆页同一片天：右上角一轮跟着钟点变色的光，深色模式下有星星
-                    SkyBackdrop(Modifier.fillMaxWidth().height(320.dp), key = conv?.id)
                     Box(Modifier.padding(padding)) { EmptyState(vm, state, conv, onOpenMemory, onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() }, onOpenGuide = onOpenGuide) }
                 } else {
                     MessageList(vm, conv, state.streamingHere, padding, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,

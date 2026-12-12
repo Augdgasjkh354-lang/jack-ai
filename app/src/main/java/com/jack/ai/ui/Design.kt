@@ -524,6 +524,20 @@ fun OutlinedButton(
     }
 }
 
+/** 分段按钮和底部导航共用的玻璃滑块，顶部留一线高光。 */
+internal fun Modifier.lensFill(): Modifier = composed {
+    val dark = isDarkSurface
+    val fill = if (!richFx()) {
+        background(if (dark) Color.White.copy(alpha = 0.16f) else Color.White)
+    } else {
+        val tint = auroraColors().first()
+        background(Brush.verticalGradient(if (dark) listOf(
+            Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.15f), tint.copy(alpha = 0.18f),
+        ) else listOf(Color.White, Color.White, tint.copy(alpha = 0.12f))))
+    }
+    fill.hairline(CircleShape)
+}
+
 /**
  * 几个并排的页签（项目页的「聊天 / 资料 / 记忆」这类）：一条玻璃胶囊，选中的那格有一块实心的底，
  * 换页签时那块底弹着滑过去，不是一格一格闪。
@@ -534,9 +548,19 @@ fun GlassTabs(labels: List<String>, selected: Int, modifier: Modifier = Modifier
     val haptics = rememberHaptics()
     androidx.compose.foundation.layout.BoxWithConstraints(modifier.fillMaxWidth().glass(CircleShape).padding(4.dp)) {
         val cell = maxWidth / labels.size.coerceAtLeast(1)
-        val x by androidx.compose.animation.core.animateDpAsState(cell * selected, spring(dampingRatio = 0.75f, stiffness = 500f), label = "tab")
-        Box(Modifier.offset(x = x).width(cell).heightIn(min = 36.dp).clip(CircleShape)
-            .background(if (isDarkSurface) Color.White.copy(alpha = 0.16f) else Color.White).hairline(CircleShape))
+        val rich = richFx()
+        val position by animateFloatAsState(selected.toFloat(),
+            spring(dampingRatio = 0.75f, stiffness = 500f), label = "tab")
+        Box(Modifier.offset { androidx.compose.ui.unit.IntOffset((cell * position).roundToPx(), 0) }
+            .width(cell).heightIn(min = 36.dp)
+            .graphicsLayer {
+                // 经过两格交界时拉长，落到格子中央时恢复原形。
+                val fraction = position - kotlin.math.floor(position)
+                val stretch = if (rich) 4f * fraction * (1f - fraction) else 0f
+                scaleX = 1f + 0.22f * stretch
+                scaleY = 1f - 0.08f * stretch
+            }
+            .clip(CircleShape).lensFill())
         Row {
             labels.forEachIndexed { i, label ->
                 val on = i == selected
