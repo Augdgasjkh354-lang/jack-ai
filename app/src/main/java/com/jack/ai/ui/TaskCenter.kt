@@ -50,7 +50,7 @@ internal fun TaskPill(tasks: TaskOverview, compact: Boolean, onOpen: () -> Unit)
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (tasks.remoteFailed) Icon(AppIcons.Cloud, null, Modifier.size(18.dp), tint = Hue.ORANGE.color)
+        if (tasks.remoteFailed || tasks.remote.unsent > 0) Icon(AppIcons.Cloud, null, Modifier.size(18.dp), tint = Hue.ORANGE.color)
         else if (count > 0) BreathingStar(size = 20.dp, color = if (tasks.waiting > 0 || tasks.remote.load.waiting) Hue.ORANGE.color else Hue.BLUE.color)
         else Icon(AppIcons.Radar, null, Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         Text(if (!compact) tasks.summary else if (count == 0) "任务中心" else "任务中心 · $count",
@@ -95,7 +95,7 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
             style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         LazyColumn(contentPadding = PaddingValues(top = 16.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            val remoteFirst = tasks.remoteFailed || tasks.remote.load.waiting
+            val remoteFirst = tasks.remoteFailed || tasks.remote.load.waiting || tasks.remote.unsent > 0
             if (remoteFirst) item { RemoteRow(tasks.remote, onRemote) }
             items(tasks.active, key = { it.id }) { row -> TaskRow(row, row.id == currentId, onOpen) }
             if (tasks.downloads.visible) item { DownloadsRow(tasks.downloads, onDownloads) }
@@ -157,6 +157,7 @@ private fun RemoteRow(remote: RemoteActivity, onOpen: () -> Unit) {
         load.waiting -> "等待确认"
         load.busy -> "回答中"
         load.queued > 0 -> "排队中"
+        remote.unsent > 0 -> "待补发"
         else -> "在线"
     }
     val mode = when (load.mode) {
@@ -167,10 +168,11 @@ private fun RemoteRow(remote: RemoteActivity, onOpen: () -> Unit) {
     val detail = buildList {
         if (failed && remote.lastSync > 0) add("上次同步 " + stampWhen(remote.lastSync))
         if (load.waiting) add("请在发起任务的设备上确认")
+        if (remote.unsent > 0) add("${remote.unsent} 条回答未送达，将自动补发")
         if (load.queued > 0) add("${load.queued} 条消息排队")
         if (failed) add("查看连接设置")
     }.joinToString(" · ")
-    TaskCard(AppIcons.Cloud, if (failed || load.waiting) Hue.ORANGE else Hue.BLUE, "$mode$phase",
+    TaskCard(AppIcons.Cloud, if (failed || load.waiting || remote.unsent > 0) Hue.ORANGE else Hue.BLUE, "$mode$phase",
         "远程连接", detail, "查看远程连接", onOpen)
 }
 

@@ -20,6 +20,7 @@ import com.jack.ai.data.integrations.RemoteModels
 import com.jack.ai.data.integrations.RemoteActivity
 import com.jack.ai.data.integrations.RemoteLink
 import com.jack.ai.data.integrations.RemoteTurns
+import com.jack.ai.data.integrations.RemoteOutbox
 import com.jack.ai.data.Settings
 import com.jack.ai.data.Store
 import com.jack.ai.tools.RemoteChat
@@ -43,6 +44,7 @@ import kotlinx.coroutines.launch
 class RemoteService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var turns = RemoteTurns(scope) { update() }
+    @Volatile private var outbox: RemoteOutbox? = null
     private var lastSync = 0L
     private var failure: String? = null
     private var wake: PowerManager.WakeLock? = null
@@ -60,7 +62,8 @@ class RemoteService : Service() {
             }
             ServiceCompat.startForeground(this, ID, notice(text), type())
         } catch (e: Exception) {
-            _status.value = "开不了常驻通知：${e.message}"
+            startFailed = true
+            cannotStart("开不了远程连接的常驻通知，请在应用内重新连接")
             stopSelf()
             return START_NOT_STICKY
         }
@@ -69,6 +72,7 @@ class RemoteService : Service() {
     }
 
     private var loop: Job? = null
+    private var startFailed = false
 
     private fun start() {
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kavi:remote").apply { setReferenceCounted(false); acquire() }
@@ -79,6 +83,8 @@ class RemoteService : Service() {
             var signedIn = false
             var refreshAt = 0L
             var advertising: Job? = null
+            var sending: Job? = null
+            var retryAt = 0L
             var connection: Pair<String, String>? = null
             while (isActive) {
                 val store = Store(this@RemoteService)
@@ -92,13 +98,19 @@ class RemoteService : Service() {
                         if (connection != null) {
                             advertising?.cancel()
                             advertising = null
+                            sending?.cancel()
+                            sending = null
+                            retryAt = 0L
                             lastSettings = null
                             turns.stopAll()
                             turns = RemoteTurns(scope) { update() }
                             update(RemoteLink.CONNECTING)
                         }
                         connection = endpoint
+                        outbox = RemoteOutbox(noBackupFilesDir, s.remoteUrl, s.remoteKey,
+                            { scope.isActive && !stoppedByUser && store.stillConnected(s) }) { update() }
                     }
+                    client.outbox = outbox
                     val prev = lastSettings
                     val session = turns
                     val negotiated = session.lease
@@ -120,6 +132,11 @@ class RemoteService : Service() {
                             runCatching { client.capabilities(RemoteModels(s, loggedIn).capabilities()) }
                                 .onSuccess { negotiated.advertised(it, now) }
                         }
+                    }
+                    // 补发不能阻塞轮询，否则其他任务的停止和确认也会被卡住。
+                    if ((outbox?.count ?: 0) > 0 && sending?.isActive != true && (fails > 0 || now >= retryAt)) {
+                        retryAt = now + 30_000L
+                        sending = scope.launch { client.resendReplies() }
                     }
                     fails = 0
                     update(RemoteLink.ONLINE)
@@ -165,13 +182,15 @@ class RemoteService : Service() {
         if (poll == RemoteLink.ONLINE) lastSync = System.currentTimeMillis()
         if (link != RemoteLink.FAILED || error != null) failure = error
         val load = turns.load
-        _activity.value = RemoteActivity(link, load, if (link == RemoteLink.FAILED) lastSync else 0)
+        val unsent = outbox?.count ?: 0
+        _activity.value = RemoteActivity(link, load, if (link == RemoteLink.FAILED) lastSync else 0, unsent)
         val text = when {
             link == RemoteLink.FAILED -> "暂时连不上站点"
             link == RemoteLink.CONNECTING -> "正在连站点…"
             load.waiting -> "等待你在远程设备上确认"
             load.busy -> "正在回答远程消息" + if (load.queued > 0) "，另有 ${load.queued} 条排队" else ""
             load.queued > 0 -> "有 ${load.queued} 条远程消息排队"
+            unsent > 0 -> "在线，$unsent 条回答待补发"
             else -> "在线，等别的设备发消息"
         }
         val detail = failure?.let { "$text：$it" } ?: text
@@ -204,8 +223,10 @@ class RemoteService : Service() {
         loop?.cancel()
         scope.cancel()
         runCatching { wake?.release() }
-        _status.value = "没开"
-        _activity.value = RemoteActivity()
+        if (!startFailed) {
+            _status.value = "没开"
+            _activity.value = RemoteActivity()
+        }
         // 通知栏点了「断开」：设置里也关掉，免得下次开 App 又连上
         if (stoppedByUser) runCatching {
             Store(this).updateSettings { if (it.remoteOn) it.copy(remoteOn = false) else it }
@@ -232,12 +253,24 @@ class RemoteService : Service() {
             else -> 0
         }
 
+        private fun cannotStart(message: String) {
+            _status.value = message
+            _activity.value = RemoteActivity(RemoteLink.FAILED)
+        }
+
         /** 按设置开或关（开 App、改设置时调）。 */
         fun sync(ctx: Context) {
             val s = Store(ctx).loadSettings()
             val i = Intent(ctx, RemoteService::class.java)
-            if (s.remoteOn && s.remoteUrl.isNotBlank() && s.remoteKey.isNotBlank()) runCatching { ContextCompat.startForegroundService(ctx, i) }
-            else ctx.stopService(i)
+            if (s.remoteOn && s.remoteUrl.isNotBlank() && s.remoteKey.isNotBlank()) {
+                runCatching { ContextCompat.startForegroundService(ctx, i) }.onFailure {
+                    if (_activity.value.link == RemoteLink.OFF) cannotStart("系统未能启动远程连接，请在应用内重新连接")
+                }
+            } else {
+                ctx.stopService(i)
+                _status.value = "没开"
+                _activity.value = RemoteActivity()
+            }
         }
 
     }

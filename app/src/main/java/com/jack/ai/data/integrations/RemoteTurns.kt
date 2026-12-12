@@ -20,7 +20,7 @@ import kotlinx.coroutines.yield
 internal data class RemoteLoad(val busy: Boolean = false, val waiting: Boolean = false, val queued: Int = 0, val mode: String? = null)
 internal enum class RemoteLink { OFF, CONNECTING, ONLINE, FAILED }
 internal data class RemoteActivity(val link: RemoteLink = RemoteLink.OFF, val load: RemoteLoad = RemoteLoad(),
-                                   val lastSync: Long = 0)
+                                   val lastSync: Long = 0, val unsent: Int = 0)
 
 /** 每条连接自己的确认。站点可能在 ask 响应回到手机前就收到了用户的决定，登记与投递要按序。 */
 internal class RemoteApprovals(private val timeoutMs: Long = 10 * 60_000L) {

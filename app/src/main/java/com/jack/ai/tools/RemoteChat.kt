@@ -206,7 +206,12 @@ object RemoteChat {
         }
         // 收尾：存对话、传文件、写最后一版回答（被停下也要写完）
         withContext(NonCancellable + Dispatchers.IO) {
-            val uploaded = made.mapNotNull { f -> runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull() }
+            // 旧站点也能工作：等最后一次进度写完，不能让迟到的进度盖住最终回复。
+            pusher.join()
+            val uploaded = made.mapNotNull { f ->
+                if (!store.stillConnected(s)) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
+            }
+            if (uploaded.size < made.size) notices += "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。"
             val body = agent.content.toString().ifBlank { agent.lastRound } +
                 (if (stopped) "\n\n（已停止）" else "") +
                 (error?.let { "\n\n出错了：$it" } ?: "") +

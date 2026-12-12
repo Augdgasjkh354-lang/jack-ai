@@ -57,6 +57,7 @@ data class RemotePoll(val messages: List<RemoteMessage>, val answers: Map<String
  * 走 App 的网络（开着 Kavi 专用代理时国外站点自动走代理）。所有请求带 Authorization: Bearer <密钥>。
  */
 class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
+    internal var outbox: RemoteOutbox? = null
     private val base = base.trim().trimEnd('/')
     private val client = http.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
     private val jsonType = "application/json; charset=utf-8".toMediaType()
@@ -73,6 +74,7 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
         client.newCall(req).execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (r.code == 401) throw IOException(if ("尚未认领" in text) "站点还没被认领：点「连接站点」" else "站点不认这把密钥：可能站点重新部署过、被站长移出了，或者还没加入")
+            if (path == "/api/device/reply" && r.code in listOf(400, 404, 410, 413, 422)) throw RemoteOutbox.Rejected(r.code)
             if (r.code == 404 && path == "/api/device/capabilities") return "{}" // 旧站点明确不支持
             if (!r.isSuccessful) throw IOException("站点返回 ${r.code}：" + text.take(200))
             return text
@@ -165,13 +167,27 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
 
     /** 写回答（同一条消息反复写，网页上实时更新）。state：running / done / error。 */
     fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String, actualModel: Pair<String, String>? = null) {
-        post("/api/device/reply", buildJsonObject {
+        val payload = buildJsonObject {
             put("reply_to", replyTo); put("text", text); put("state", state)
             actualModel?.let { (ref, label) -> put("actualModelRef", ref); put("actualModelLabel", label) }
             put("steps", buildJsonArray { steps.forEach { add(JsonPrimitive(it)) } })
             put("files", buildJsonArray { files.forEach { add(json.encodeToJsonElement(RemoteFile.serializer(), it)) } })
-        })
+        }
+        val queue = outbox
+        if (queue != null && (state == "done" || state == "error")) queue.finish(replyTo, payload, ::postReply)
+        else postReply(payload)
     }
+
+    private fun postReply(payload: JsonObject) {
+        val response = post("/api/device/reply", payload)
+        // 旧站点用 HTTP 成功和空对象确认。网关错误页不能算送达。
+        if (response.isBlank()) return
+        val result = runCatching { json.parseToJsonElement(response).jsonObject }.getOrNull()
+        if (result == null || "error" in result || ("ok" in result && result["ok"] != JsonPrimitive(true)))
+            throw IOException("站点没有确认收到回答")
+    }
+
+    internal fun resendReplies() = outbox?.flush(::postReply)
 
     /** 请用户在网页上确认一件事，返回确认的 id（答案下次 poll 时拿到）。 */
     fun ask(msg: Long, title: String, body: String, action: String): String =

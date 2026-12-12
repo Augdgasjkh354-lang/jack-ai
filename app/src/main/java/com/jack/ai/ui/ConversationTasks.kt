@@ -44,7 +44,7 @@ internal data class TaskOverview(
 ) {
     val remoteFailed = remote.link == RemoteLink.FAILED
     val count = active.size + downloads.active + remote.load.queued + if (remote.load.busy) 1 else 0
-    val showOnHome = count > 0 || remoteFailed
+    val showOnHome = count > 0 || remoteFailed || remote.unsent > 0
     val waiting = active.count { it.phase == TaskPhase.CONFIRM }
     val running = active.count { it.phase == TaskPhase.RUNNING }
     val queued = active.sumOf { it.queued }
@@ -53,6 +53,7 @@ internal data class TaskOverview(
         if (remoteFailed) add(if (remote.lastSync > 0) "远程连接中断" else "远程未连上")
         else if (remote.load.waiting) add("远程待确认")
         else if (remote.load.busy) add("远程回答中")
+        if (remote.unsent > 0) add("${remote.unsent} 条远程回答待补发")
         if (running > 0) add("$running 个对话进行中")
         if (queued + remote.load.queued > 0) add("${queued + remote.load.queued} 条消息排队")
         if (downloads.active > 0) add("${downloads.active} 项下载")
