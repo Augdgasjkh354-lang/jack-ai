@@ -30,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
@@ -466,9 +467,12 @@ internal fun ProjectMemoryTab(vm: ChatViewModel, project: Project, chats: List<C
                                 }
                                 val label = listOfNotNull(from, source?.let { shortWhen(it.at) },
                                     chat?.title ?: source?.conversationId?.let { "来源对话不可用" }).joinToString(" · ")
-                                Text(label, Modifier.padding(vertical = 4.dp),
-                                    color = if (chat == null) colors.onSurfaceVariant else colors.primary,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                                Row(Modifier.padding(top = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(label, Modifier.weight(1f, fill = false),
+                                        color = if (chat == null) colors.onSurfaceVariant else Hue.BLUE.color,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                                    if (chat != null) Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = Hue.BLUE.color)
+                                }
                             }
                             IconButton(onClick = { removing = note }) {
                                 Icon(Icons.Default.Close, "移除这条项目记忆", Modifier.size(18.dp), tint = colors.outline)
@@ -480,10 +484,10 @@ internal fun ProjectMemoryTab(vm: ChatViewModel, project: Project, chats: List<C
         }
         item {
             GlassTabs(ChatMemory.SECTIONS, ChatMemory.SECTIONS.indexOf(section).coerceAtLeast(0)) { section = ChatMemory.SECTIONS[it] }
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 fun add() { if (adding.isNotBlank()) change("【$section】" + adding.trim(), false) }
                 OutlinedTextField(adding, { adding = it }, placeholder = { Text("加一条$section") }, singleLine = true,
-                    modifier = Modifier.weight(1f), keyboardOptions = DoneKeyboard,
+                    modifier = Modifier.weight(1f), shape = Radii.m, keyboardOptions = DoneKeyboard,
                     keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { add() }))
                 TextButton(enabled = adding.isNotBlank(), onClick = ::add) { Text("添加") }
             }
