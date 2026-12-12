@@ -178,6 +178,8 @@ data class Conversation(
     val recap: String = "",
     /** 后台回看记忆（[MemoryReview]）看到哪了：这之后的消息还没回看过。 */
     val memReviewedAt: Long = 0,
+    /** 远程对话首次指定的模式；null 是旧版远程或本机对话。 */
+    val remoteMode: String? = null,
 )
 
 /** 项目：一组对话共享同一份说明和资料。 */
@@ -230,8 +232,8 @@ val GPT_STARTER = setOf(SkillIds.WEB, SkillIds.CHATS, SkillIds.RESEARCH, SkillId
 /** 现在用的是不是 GPT（ChatGPT 套餐）：是的话工具说明按 [GPT_STARTER] 精简。 */
 fun Settings.slimTools(): Boolean = endpoint()?.chatgpt == true
 
-/** 用户自己开的 Chat 对话（不是 Work、不是收件箱、不是从别的设备远程来的）。 */
-fun Conversation.isChat(): Boolean = !work && id != INBOX_ID && !id.startsWith("remote-")
+/** 本机 Chat 和明确选了 Chat 的远程对话；旧版远程保留原来的行为。 */
+fun Conversation.isChat(): Boolean = !work && id != INBOX_ID && (!id.startsWith("remote-") || remoteMode == "chat")
 
 /**
  * Chat 用轻量的提示词和工具：只留身份、个人设定、记忆、联网、文件读写、问题卡片和存记忆，技能清单只列名字；

@@ -3,6 +3,7 @@ package com.jack.ai.data.integrations
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -25,7 +26,7 @@ import java.util.concurrent.TimeUnit
 data class RemoteFile(val key: String, val name: String, val size: Long = 0, val type: String = "")
 
 /** 用户在别的设备上发来的一条消息。 */
-data class RemoteMessage(val id: Long, val conv: String, val text: String, val files: List<RemoteFile>)
+data class RemoteMessage(val id: Long, val conv: String, val text: String, val files: List<RemoteFile>, val modelRef: String? = null, val mode: String? = null)
 
 /** 配过对的一台设备（iPhone、电脑上的浏览器）。时间是毫秒。 */
 data class RemoteDevice(val id: String, val name: String, val created: Long, val lastSeen: Long)
@@ -72,6 +73,7 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
         client.newCall(req).execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (r.code == 401) throw IOException(if ("尚未认领" in text) "站点还没被认领：点「连接站点」" else "站点不认这把密钥：可能站点重新部署过、被站长移出了，或者还没加入")
+            if (r.code == 404 && path == "/api/device/capabilities") return "{}" // 旧站点明确不支持
             if (!r.isSuccessful) throw IOException("站点返回 ${r.code}：" + text.take(200))
             return text
         }
@@ -140,11 +142,19 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     /** 测试连接：密钥对不对、站点代码是第几版（不取消息）。 */
     fun ping(): Int = json.parseToJsonElement(call("/api/device/ping")).jsonObject.str("version").toIntOrNull() ?: 0
 
-    fun poll(): RemotePoll {
-        val o = json.parseToJsonElement(call("/api/device/poll")).jsonObject
+    internal fun capabilities(body: JsonObject): Boolean {
+        val result = json.parseToJsonElement(post("/api/device/capabilities", body)).jsonObject
+        return result["ok"] == JsonPrimitive(true) &&
+            (result["features"] as? JsonArray)?.contains(JsonPrimitive("conversationModes")) == true
+    }
+
+    fun poll(modes: Boolean = false): RemotePoll {
+        val o = json.parseToJsonElement(call("/api/device/poll", null, "protocol" to (if (modes) "5" else "4"))).jsonObject
         val msgs = (o["messages"] as? JsonArray).orEmpty().map { it.jsonObject }.map { m ->
             RemoteMessage(
                 id = m.str("id").toLong(), conv = m.str("conv"), text = m.str("text"),
+                mode = m["mode"]?.takeUnless { it is JsonNull }?.let { if (modes) m.str("mode") else "" },
+                modelRef = m["modelRef"]?.takeUnless { it is JsonNull }?.let { m.str("modelRef") },
                 files = (m["files"] as? JsonArray).orEmpty().mapNotNull { runCatching { json.decodeFromJsonElement(RemoteFile.serializer(), it) }.getOrNull() },
             )
         }
@@ -154,9 +164,10 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     }
 
     /** 写回答（同一条消息反复写，网页上实时更新）。state：running / done / error。 */
-    fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String) {
+    fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String, actualModel: Pair<String, String>? = null) {
         post("/api/device/reply", buildJsonObject {
             put("reply_to", replyTo); put("text", text); put("state", state)
+            actualModel?.let { (ref, label) -> put("actualModelRef", ref); put("actualModelLabel", label) }
             put("steps", buildJsonArray { steps.forEach { add(JsonPrimitive(it)) } })
             put("files", buildJsonArray { files.forEach { add(json.encodeToJsonElement(RemoteFile.serializer(), it)) } })
         })

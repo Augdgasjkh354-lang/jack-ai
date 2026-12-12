@@ -18,6 +18,10 @@ import com.jack.ai.data.Spill
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteFile
 import com.jack.ai.data.integrations.RemoteMessage
+import com.jack.ai.data.integrations.RemoteModels
+import com.jack.ai.data.integrations.RemoteModes
+import com.jack.ai.data.SkillIds
+import com.jack.ai.data.isChat
 import com.jack.ai.data.SearchRecord
 import com.jack.ai.data.ThinkLevel
 import com.jack.ai.data.ThinkStep
@@ -34,9 +38,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -57,7 +58,12 @@ object RemoteChat {
         val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
-        val s = store.loadSettings()
+        val catalog = RemoteModels(store.loadSettings())
+        val s = catalog.forTurn(m.modelRef)
+        if (s == null) {
+            client.reply(m.id, "所选模型在手机上已不可用，请重新选择。", emptyList(), emptyList(), "error")
+            return@coroutineScope
+        }
         val steps = java.util.concurrent.CopyOnWriteArrayList<String>()
         val notices = java.util.concurrent.CopyOnWriteArrayList<String>()
         val made = java.util.concurrent.CopyOnWriteArrayList<File>()
@@ -68,9 +74,19 @@ object RemoteChat {
             client.reply(m.id, "手机上的 Kavi 还没配好模型的 Key，到手机的 设置 里填好再来。", emptyList(), emptyList(), "error")
             return@coroutineScope
         }
+        if (m.modelRef != null && !ep.vision && m.files.any { it.isImage() }) {
+            client.reply(m.id, "所选模型不能看图，请选择支持图片的模型。", emptyList(), emptyList(), "error")
+            return@coroutineScope
+        }
         val convId = "remote-" + m.conv
         val stored = store.loadRemoteConvs().firstOrNull { it.id == convId }
-        var conv = stored ?: Conversation(id = convId, title = m.text.replace(Regex("\\s+"), " ").take(30).ifBlank { "远程对话" })
+        val resolved = RemoteModes.conversation(stored, m)
+        if (resolved == null) {
+            client.reply(m.id, "对话模式不匹配，请新建对话。", emptyList(), emptyList(), "error")
+            return@coroutineScope
+        }
+        var conv: Conversation = resolved
+        val chat = conv.isChat()
         val wsDir = com.jack.ai.data.Workspace.dir(ctx, com.jack.ai.data.Workspace.key(conv))
 
         // 用户传的文件：取下来，和手机上发图、发文件一样处理
@@ -78,29 +94,32 @@ object RemoteChat {
             runCatching {
                 // 文件名是网页端传来的：先清洗，免得 ../ 把文件写到 remote_in 之外（比如 shared_prefs）
                 val local = client.download(f, File(ctx.cacheDir, "remote_in/${System.nanoTime()}/${com.jack.ai.data.Workspace.safeName(f.name)}"))
-                val image = f.type.startsWith("image/") || Regex("\\.(png|jpe?g|gif|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(f.name)
-                if (image) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
+                if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
             }.onFailure { notices += "文件「${f.name}」没取到：${it.message}" }.getOrNull()
         }
         val user = ChatMessage(role = "user", content = m.text, attachments = atts)
         conv = conv.copy(messages = conv.messages + user, updatedAt = System.currentTimeMillis())
         saveConv(store, conv)
 
-        val skills = s.activeSkills()
+        val skills = s.activeSkills().filter { !chat || it.id == SkillIds.WEB }
         val project: com.jack.ai.data.Project? = null
-        fun tools(unlocked: Set<String>) = PromptBuilder.toolSet(s, skills, conv, project, unlocked)?.let { all ->
-            // 「操作其他 App」远程用要用户单独允许
-            if (s.remotePhone) all else JsonArray(all.filter { t -> toolName(t) != "phone" })
-        }
+        fun tools(unlocked: Set<String>) = RemoteModes.tools(conv.remoteMode, s.remotePhone,
+            PromptBuilder.toolSet(s, skills, conv, project, unlocked))
         val toolSet = tools(conv.skillTools)
+        var offered = toolSet
         val thinking = level
         val thinkingOn = ep.deepseek && thinking.effort != null
         val memories = if (s.memoryEnabled && conv.globalAllowed(project)) store.loadMemories() else emptyList()
-        val note = runCatching { ContextNote.build(ctx, store, conv, skills.map { it.id }.toSet()) }.getOrDefault("") +
-            (if (s.memoryEnabled) runCatching { com.jack.ai.data.memory.DeepRecall.note(ctx, s, m.text, s.spaceOf(conv)) }.getOrDefault("") else "") +
-            "【Remote】{user} is asking from another device (iPhone or computer) through the Kavi remote site, not on this phone. " +
-            "Files you create are sent to that device. Anything that needs confirmation is asked on that device." +
-            (if (s.remotePhone) "" else " Operating other apps on the phone is turned off for remote use.") + "\n"
+        val note = if (chat) {
+            "【Remote Chat】{user} is on another device. Answer here. If a task needs actions, suggest opening a new Work conversation; do not claim to transfer it.\n"
+        } else {
+            runCatching { ContextNote.build(ctx, store, conv, skills.map { it.id }.toSet()) }.getOrDefault("") +
+                (if (s.memoryEnabled) runCatching { com.jack.ai.data.memory.DeepRecall.note(ctx, s, m.text, s.spaceOf(conv)) }.getOrDefault("") else "") +
+                "【Remote】{user} is asking from another device (iPhone or computer) through the Kavi remote site, not on this phone. " +
+                "Files you create are sent to that device. Anything that needs confirmation is asked on that device." +
+                (if (conv.work) " Ask questions in text. Do not promise automatic resumption or local goal tracking." else "") +
+                (if (s.remotePhone) "" else " Operating other apps on the phone is turned off for remote use.") + "\n"
+        }
         val input = PromptBuilder.Input(s, conv, project, memories, skills, vision = ep.vision, sendReasoning = thinkingOn,
             contextNote = com.jack.ai.data.Persona.fill(note, s), appVersion = com.jack.ai.data.appVersion(ctx))
         // 按当初一轮轮瘦身的样子重放一遍（和手机上的对话一样，见 ContextSlim.replay），追问时缓存照样命中
@@ -148,6 +167,7 @@ object RemoteChat {
                 if (sig != last) { last = sig; runCatching { client.reply(m.id, text, st, emptyList(), "running") } }
             }
         }
+        var actualKey: String? = null
         var error: String? = null
         var stopped = false
         try {
@@ -158,13 +178,18 @@ object RemoteChat {
                     maxRounds = { session.maxRounds },
                     maxToolCalls = { session.maxRounds },
                     execute = { name, args ->
-                        replyEngine.execute(ctx, s, session, gate, name, args)
+                        if (!RemoteModes.canExecute(conv.remoteMode, offered, name)) "这个远程对话没有开放这项工具，请直接用文字回答。"
+                        else if (conv.remoteMode == RemoteModes.WORK && name == "phone" &&
+                            store.loadSettings().let { !it.remotePhone || !it.phoneApps.containsAll(s.phoneApps) }
+                        ) "手机上的远程操作授权已变更，请停止操作。"
+                        else replyEngine.execute(ctx, s, session, gate, name, args)
                     },
                     images = { session.takeImages() },
-                    retool = { tools(session.unlocked.toSet()) },
+                    retool = { tools(session.unlocked.toSet()).also { offered = it } },
                     // 长任务压掉旧的大段工具结果（全文存进对话文件夹，要细看读回来）
                     slim = { msgs -> ContextSlim.slim(msgs) { Spill.save(wsDir, it) } },
                     onUsage = { ev ->
+                        actualKey = (ev.endpoint ?: ep).key
                         store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "远程", exact = ev.exactCost)
                             ?.let(gate::add)
                     },
@@ -185,9 +210,10 @@ object RemoteChat {
                 (if (stopped) "\n\n（已停止）" else "") +
                 (error?.let { "\n\n出错了：$it" } ?: "") +
                 (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
-            runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done") }
+            runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
+                actualKey?.let(catalog::receipt)) }
             val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
-            val answer = ChatMessage(role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = model,
+            val answer = ChatMessage(role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = actualKey ?: model,
                 trail = agent.trail.toList(), files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
                 appVersion = com.jack.ai.data.appVersion(ctx))
             val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
@@ -197,11 +223,10 @@ object RemoteChat {
         }
     }
 
+    private fun RemoteFile.isImage() = type.startsWith("image/") || Regex("\\.(png|jpe?g|gif|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)
+
     private fun saveConv(store: com.jack.ai.data.Store, c: Conversation) = synchronized(this) {
         val list = store.loadRemoteConvs()
         store.saveRemoteConvs(if (list.any { it.id == c.id }) list.map { if (it.id == c.id) c else it } else list + c)
     }
-
-    private fun toolName(t: kotlinx.serialization.json.JsonElement): String =
-        (((t as? JsonObject)?.get("function") as? JsonObject)?.get("name") as? JsonPrimitive)?.content.orEmpty()
 }

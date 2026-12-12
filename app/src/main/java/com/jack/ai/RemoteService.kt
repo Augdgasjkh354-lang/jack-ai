@@ -14,7 +14,11 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.jack.ai.api.sharedHttp
+import com.jack.ai.data.integrations.ChatGptAuth
 import com.jack.ai.data.integrations.RemoteClient
+import com.jack.ai.data.integrations.RemoteModels
+import com.jack.ai.data.integrations.RemoteModeLease
+import com.jack.ai.data.Settings
 import com.jack.ai.data.Store
 import com.jack.ai.tools.RemoteChat
 import kotlinx.coroutines.CoroutineScope
@@ -64,12 +68,36 @@ class RemoteService : Service() {
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kavi:remote").apply { setReferenceCounted(false); acquire() }
         loop = scope.launch {
             var fails = 0
+            var lastSettings: Settings? = null
+            var signedIn = false
+            var refreshAt = 0L
+            var advertising: Job? = null
+            var lease = RemoteModeLease()
             while (isActive) {
                 val s = Store(this@RemoteService).loadSettings()
                 if (!s.remoteOn || s.remoteUrl.isBlank() || s.remoteKey.isBlank()) { stopSelf(); return@launch }
                 val client = RemoteClient(s.remoteUrl, s.remoteKey, sharedHttp)
                 try {
-                    val p = client.poll()
+                    // 只有当前连接的目录上报明确获得站点确认后才领带模式的任务。
+                    val prev = lastSettings
+                    if (prev == null || prev.remoteUrl != s.remoteUrl || prev.remoteKey != s.remoteKey) lease = RemoteModeLease()
+                    val negotiated = lease
+                    val p = client.poll(negotiated.enabled(android.os.SystemClock.elapsedRealtime()))
+                    // 旧站点没有目录接口。单独上报，超时或 404 都不影响取消息、停止和确认。
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val loggedIn = ChatGptAuth.account != null
+                    val changed = prev == null || s.model != prev.model || s.providers != prev.providers ||
+                        s.apiKey != prev.apiKey || s.baseUrl != prev.baseUrl || s.remoteUrl != prev.remoteUrl ||
+                        s.remoteKey != prev.remoteKey || loggedIn != signedIn
+                    if (advertising?.isActive != true && (now >= refreshAt || changed)) {
+                        lastSettings = s
+                        signedIn = loggedIn
+                        refreshAt = now + 60_000L
+                        advertising = scope.launch {
+                            runCatching { client.capabilities(RemoteModels(s, loggedIn).capabilities()) }
+                                .onSuccess { negotiated.advertised(it, now) }
+                        }
+                    }
                     fails = 0
                     p.answers.forEach { (id, ok) -> RemoteChat.answered(id, ok) }
                     p.stops.forEach { id -> running.remove(id)?.cancel() }
@@ -91,6 +119,11 @@ class RemoteService : Service() {
                                 running.remove(m.id)
                                 lastWork = System.currentTimeMillis()
                                 update()
+                            }
+                        }.also { job ->
+                            if (m.mode != null) {
+                                negotiated.started()
+                                job.invokeOnCompletion { negotiated.finished() }
                             }
                         }
                     }
