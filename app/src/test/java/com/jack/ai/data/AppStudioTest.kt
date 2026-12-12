@@ -93,5 +93,14 @@ class AppStudioTest {
         assertTrue(runCatching { studio.publish(token) }.isFailure)
         assertEquals(listOf(0L), studio.versions())
         assertEquals("[1,2]", MiniApps.data(studio.entry).readText())
+        studio.keepSave()
+        val old = studio.savePoints().single()
+        SafeFile.writeText(MiniApps.data(studio.entry), """{"level":3}""")
+        studio.publish(token)
+        assertTrue(runCatching { studio.restoreSave(old) }.isFailure)
+        assertEquals("""{"level":3}""", MiniApps.data(studio.entry).readText())
+        studio.switch(0)
+        studio.restoreSave(old)
+        assertEquals("[1,2]", MiniApps.data(studio.entry).readText())
     }
 }

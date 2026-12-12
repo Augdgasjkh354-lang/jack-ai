@@ -199,6 +199,11 @@ class AppStudio(val entry: File) {
         check(saved.length() in 1..AppSnapshot.MAX_CHARS * 3L) { "存档大小异常" }
         val raw = SafeFile.readText(saved)
         check(raw.length <= AppSnapshot.MAX_CHARS && digest(raw) == point.digest) { "存档副本已损坏，当前进度没有改动" }
+        // 副本本身完整，不代表当前程序能读它，先按实际打开时的规则试读。
+        val migrated = try { migrate(raw) } catch (_: org.json.JSONException) {
+            error("当前版本不能读取这份存档，请先恢复兼容的程序版本")
+        }
+        check(migrated.length <= AppSnapshot.MAX_CHARS) { "这份存档在当前版本中太大，现有进度没有改动" }
         val target = MiniApps.data(entry)
         if (target.isFile) keep(SafeFile.readText(target))
         SafeFile.writeText(target, raw)
