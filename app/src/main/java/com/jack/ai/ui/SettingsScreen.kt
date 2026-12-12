@@ -434,7 +434,7 @@ fun SettingsScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
                             Text("动态特效", style = MaterialTheme.typography.bodyLarge)
-                            Text("会飘的极光和星空、Kavi 干活时输入框的流光、卡片跟着手指倾斜。关了只留基本的过渡，更省电",
+                            Text("极光、流光和卡片倾斜。关闭后首页建议可手动横滑。省电模式下自动暂停特效",
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Spacer(Modifier.width(12.dp))

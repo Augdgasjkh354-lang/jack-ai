@@ -596,7 +596,7 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
     val scope = rememberCoroutineScope()
     val lastId = conv.messages.last().id
     val lastUserId = conv.messages.lastOrNull { it.role == "user" }?.id
-    val follow = rememberFollowBottom(listState, conv.id, lastUserId, moving = streaming || StreamReveal.pending)
+    val follow = rememberFollowBottom(listState, conv.id, lastUserId, moving = streaming || StreamReveal.pending.containsKey(lastId))
     // 回答还在写时点了「改成我想要的说法」：先存着，这条答完自动交给 Kavi，不用等着再点一次
     var restyleLater by remember(conv.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(streaming, restyleLater) {

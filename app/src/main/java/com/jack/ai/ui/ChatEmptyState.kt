@@ -83,7 +83,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
+import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -253,11 +253,11 @@ internal fun danmakuLanes(
 /**
  * 弹幕：几条轨道各自从右往左匀速慢飘，速度、起点错开；手指按在上面时全部停住，好点准。
  * 点一下发出去；按住左右拖，那一行跟着手走，松手顺着甩的劲儿滑一段再接着飘。
- * 系统关了动画就不飘，每条轨道改成能左右划的一行。两头淡出，不是硬生生切断。
+ * 特效停用时不飘，每条轨道改成能左右划的一行。两头淡出，不是硬生生切断。
  */
 @Composable
 private fun Danmaku(lanes: List<List<com.jack.ai.data.BizStarts.Start>>, onPick: (com.jack.ai.data.BizStarts.Start) -> Unit) {
-    val still = reduceMotion()
+    val still = !richFx()
     var held by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth()
@@ -307,9 +307,10 @@ private fun DanmakuLane(
         shift = (start % 1f) * half
         var last = 0L
         while (true) {
-            withFrameNanos { t ->
+            withInfiniteAnimationFrameNanos { t ->
                 if (last != 0L && !dragging) {
-                    val dt = (t - last) / 1e9f
+                    // 从后台回来时，不把离开的时间算成一大步。
+                    val dt = ((t - last) / 1e9f).coerceAtMost(0.05f)
                     // 松手后甩出去的速度慢慢衰减（大约半秒停下），再回到平常的飘速
                     val drift = if (held()) 0f else speedPx
                     shift = wrapShift(shift + (drift + fling) * dt, half)

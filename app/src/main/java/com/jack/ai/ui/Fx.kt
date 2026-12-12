@@ -68,7 +68,15 @@ val LocalRichFx = staticCompositionLocalOf { true }
 /** 特效开着：设置里开了，系统也没关动画。 */
 @Composable
 @ReadOnlyComposable
-fun richFx(): Boolean = LocalRichFx.current && !reduceMotion()
+fun richFx(): Boolean = LocalRichFx.current && !reduceMotion() && !LocalPowerSave.current
+
+/** 录音、回答和引导共用的状态灯。静止时不创建循环动画。 */
+@Composable
+internal fun statusPulse(duration: Int, peak: Float = 1f, fixed: Float = 1f): androidx.compose.runtime.State<Float> {
+    if (!richFx()) return remember(fixed) { mutableFloatStateOf(fixed) }
+    return rememberInfiniteTransition(label = "status").animateFloat(0.35f, peak,
+        infiniteRepeatable(tween(duration), androidx.compose.animation.core.RepeatMode.Reverse), label = "light")
+}
 
 /** 本地截图测试关掉着色器（Robolectric 编不了 AGSL）。 */
 object FxConfig { @Volatile var shaders = true }

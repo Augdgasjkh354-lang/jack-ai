@@ -33,7 +33,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
@@ -498,10 +497,8 @@ fun ChatItem(
             }
             if (answering) {
                 // 「回答中」的小点慢慢一明一暗，看得出还在动
-                val still = reduceMotion()
-                val glow by androidx.compose.animation.core.rememberInfiniteTransition(label = "answering").animateFloat(0.35f, 1f,
-                    androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(800), androidx.compose.animation.core.RepeatMode.Reverse), label = "dot")
-                Box(Modifier.padding(start = 8.dp).size(7.dp).then(Modifier.graphicsLayer { alpha = if (still) 1f else glow })
+                val glow by statusPulse(800)
+                Box(Modifier.padding(start = 8.dp).size(7.dp).then(Modifier.graphicsLayer { alpha = glow })
                     .clip(androidx.compose.foundation.shape.CircleShape).background(Hue.BLUE.color))
                 Text("回答中", style = MaterialTheme.typography.labelSmall, color = Hue.BLUE.color, modifier = Modifier.padding(start = 4.dp))
             }

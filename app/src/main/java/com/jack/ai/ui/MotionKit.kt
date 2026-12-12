@@ -17,6 +17,20 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -52,10 +66,41 @@ object Springs {
     fun <T> defaultEffects(): FiniteAnimationSpec<T> = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = 1600f)
 }
 
+internal val LocalReducedMotion = compositionLocalOf { false }
+internal val LocalPowerSave = compositionLocalOf { false }
+
+/** 每个主题只监听一份系统状态。省电模式暂停特效，不改用户的偏好。 */
+@Composable
+internal fun SystemMotion(content: @Composable () -> Unit) {
+    val ctx = LocalContext.current
+    val power = remember(ctx) { ctx.getSystemService(PowerManager::class.java) }
+    var reduced by remember(ctx) { mutableStateOf(animationsOff(ctx)) }
+    var saving by remember(ctx) { mutableStateOf(power?.isPowerSaveMode == true) }
+    DisposableEffect(ctx) {
+        val resolver = ctx.contentResolver
+        val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) { reduced = animationsOff(ctx) }
+        }
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) { saving = power?.isPowerSaveMode == true }
+        }
+        resolver.registerContentObserver(Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, observer)
+        // 只接收系统省电广播。旧版 Android 无需为它额外申请权限。
+        val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        if (android.os.Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        else ctx.registerReceiver(receiver, filter)
+        onDispose {
+            resolver.unregisterContentObserver(observer)
+            ctx.unregisterReceiver(receiver)
+        }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(LocalReducedMotion provides reduced, LocalPowerSave provides saving, content = content)
+}
+
 /** 系统关了动画（动画时长缩放为 0）：装饰性的动效都不做。 */
 @Composable
 @ReadOnlyComposable
-fun reduceMotion(): Boolean = animationsOff(LocalContext.current)
+fun reduceMotion(): Boolean = LocalReducedMotion.current
 
 fun animationsOff(ctx: android.content.Context): Boolean = runCatching {
     android.provider.Settings.Global.getFloat(ctx.contentResolver, android.provider.Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f

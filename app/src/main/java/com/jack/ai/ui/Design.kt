@@ -266,12 +266,9 @@ fun Chevron(expanded: Boolean, modifier: Modifier = Modifier, tint: Color = Mate
  */
 @Composable
 fun BreathingStar(modifier: Modifier = Modifier, size: Dp = 18.dp, color: Color = MaterialTheme.colorScheme.onSurface) {
-    val t = rememberInfiniteTransition(label = "star")
-    val pulse by t.animateFloat(0f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "beat")
-    val rich = richFx()
-    // 系统关了动画：停在亮着的样子，不一直闪
-    val beat = if (reduceMotion()) 0.7f else pulse
-    if (rich) {
+    if (richFx()) {
+        val t = rememberInfiniteTransition(label = "star")
+        val beat by t.animateFloat(0f, 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "beat")
         val turn by t.animateFloat(0f, 360f, infiniteRepeatable(tween(7000, easing = androidx.compose.animation.core.LinearEasing)), label = "turn")
         val hue by t.animateFloat(0f, 1f, infiniteRepeatable(tween(4200, easing = androidx.compose.animation.core.LinearEasing)), label = "hue")
         val glows = auroraColors()
@@ -291,6 +288,7 @@ fun BreathingStar(modifier: Modifier = Modifier, size: Dp = 18.dp, color: Color 
         return
     }
     Canvas(modifier.size(size)) {
+        val beat = 0.7f
         val c = Offset(this.size.width / 2, this.size.height / 2)
         val r = this.size.minDimension / 2
         drawCircle(Brush.radialGradient(listOf(color.copy(alpha = 0.10f + 0.22f * beat), Color.Transparent), c, r), r, c)

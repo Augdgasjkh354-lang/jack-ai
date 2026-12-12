@@ -215,8 +215,8 @@ class MainActivity : FragmentActivity() {
                 stack.clear(); vm.newChat()
                 intent.getStringExtra("prefill")?.let { vm.receiveText(it) }
             }
-            // Chat 和 Work 合并了：以前钉在桌面上的「新 Work」也开新对话
-            ACTION_NEW_WORK -> { stack.clear(); vm.newChat() }
+            // 兼容以前钉到桌面的「新 Work」，只切换新草稿，不启动任务。
+            ACTION_NEW_WORK -> { stack.clear(); vm.newChat(); vm.setDraftWork(true) }
             // 悬浮球或长按电源键叫出来：带上当前屏幕开个新对话
             com.jack.ai.a11y.ScreenAsk.ACTION -> {
                 stack.clear()
