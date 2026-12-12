@@ -306,10 +306,13 @@ class Store(context: Context) {
         Unit
     }
 
-    /** 取出并清空收件箱。 */
-    fun takeInbox(): List<InboxItem> = synchronized(LOCK) {
+    /** 合并落盘成功后才清空。在同一把锁里完成，避免把刚到的下一批一起删掉。 */
+    fun takeInbox(beforeClear: (List<InboxItem>) -> Unit = {}): List<InboxItem> = synchronized(LOCK) {
         val list = loadUnlocked("inbox.json", InboxItem.serializer())
-        if (list.isNotEmpty()) AtomicFile(File(dir, "inbox.json")).delete()
+        if (list.isNotEmpty()) {
+            beforeClear(list)
+            AtomicFile(File(dir, "inbox.json")).delete()
+        }
         list
     }
 
@@ -514,6 +517,10 @@ class Store(context: Context) {
 
     /** 读设置；正式版把它没有的功能一律当成关着（从开发版的备份恢复过来也一样）。 */
     fun loadSettings(): Settings = com.jack.ai.Edition.limit(loadSettingsRaw())
+
+    /** 远程取件返回时只复核连接，避免再把所有模型、预设和技能解码一遍。 */
+    internal fun stillConnected(s: Settings) = prefs.getBoolean("remoteOn", false) &&
+        prefs.getString("remoteUrl", "") == s.remoteUrl && secret("remoteKey", "") == s.remoteKey
 
     private fun loadSettingsRaw(): Settings {
         val presets = prefs.getString("presets", null)?.let {

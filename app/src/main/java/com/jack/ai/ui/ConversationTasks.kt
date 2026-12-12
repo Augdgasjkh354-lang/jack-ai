@@ -1,6 +1,10 @@
 package com.jack.ai.ui
 
 import com.jack.ai.UiState
+import com.jack.ai.api.BrowserQueue.State
+import com.jack.ai.data.browser.BrowserDownloads
+import com.jack.ai.data.integrations.RemoteActivity
+import com.jack.ai.data.integrations.RemoteLink
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.isChat
 
@@ -20,14 +24,38 @@ internal data class ConversationTask(
     val privateProject: Boolean,
 )
 
-internal data class TaskOverview(val active: List<ConversationTask>) {
+internal data class DownloadCounts(val running: Int, val queued: Int, val paused: Int, val failed: Int) {
+    val active = running + queued
+    val visible = active + paused + failed > 0
+
+    companion object {
+        fun from(tasks: List<BrowserDownloads.Task>): DownloadCounts {
+            val states = tasks.filterNot { it.incognito }.groupingBy { it.state }.eachCount()
+            return DownloadCounts(states[State.RUNNING] ?: 0, states[State.QUEUED] ?: 0,
+                states[State.PAUSED] ?: 0, states[State.FAILED] ?: 0)
+        }
+    }
+}
+
+internal data class TaskOverview(
+    val active: List<ConversationTask>,
+    val remote: RemoteActivity = RemoteActivity(),
+    val downloads: DownloadCounts = DownloadCounts(0, 0, 0, 0),
+) {
+    val remoteFailed = remote.link == RemoteLink.FAILED
+    val count = active.size + downloads.active + remote.load.queued + if (remote.load.busy) 1 else 0
+    val showOnHome = count > 0 || remoteFailed
     val waiting = active.count { it.phase == TaskPhase.CONFIRM }
     val running = active.count { it.phase == TaskPhase.RUNNING }
     val queued = active.sumOf { it.queued }
     val summary = buildList {
         if (waiting > 0) add("$waiting 个待确认")
+        if (remoteFailed) add(if (remote.lastSync > 0) "远程连接中断" else "远程未连上")
+        else if (remote.load.waiting) add("远程待确认")
+        else if (remote.load.busy) add("远程回答中")
         if (running > 0) add("$running 个对话进行中")
-        if (queued > 0) add("$queued 条消息排队")
+        if (queued + remote.load.queued > 0) add("${queued + remote.load.queued} 条消息排队")
+        if (downloads.active > 0) add("${downloads.active} 项下载")
     }.joinToString(" · ")
 }
 
@@ -57,9 +85,10 @@ private fun UiState.task(c: Conversation, phase: TaskPhase, goalRunning: Boolean
 }
 
 /** 以实际执行者为准。同一对话同时在续做、接管、排队时仍然只占一行。 */
-internal fun UiState.taskOverview(runningGoals: Set<String>): TaskOverview {
+internal fun UiState.taskOverview(runningGoals: Set<String>, remote: RemoteActivity = RemoteActivity(),
+                                  downloads: DownloadCounts = DownloadCounts(0, 0, 0, 0)): TaskOverview {
     if (streamingIds.isEmpty() && queued.isEmpty() && confirmations.isEmpty() && runningGoals.isEmpty())
-        return TaskOverview(emptyList())
+        return TaskOverview(emptyList(), remote, downloads)
     val confirming = confirmations.mapNotNull { it.convId }.toSet()
     val ids = confirming + streamingIds + runningGoals + queued.keys
     val rows = ids.mapNotNull { id ->
@@ -72,7 +101,7 @@ internal fun UiState.taskOverview(runningGoals: Set<String>): TaskOverview {
         }
         task(c, phase, goalRunning = id in runningGoals && id !in streamingIds)
     }.sortedBy { it.phase }
-    return TaskOverview(rows)
+    return TaskOverview(rows, remote, downloads)
 }
 
 /** 只在打开面板后查找。近期对话只给入口，不把中断、等待调度的任务推断为已完成。 */

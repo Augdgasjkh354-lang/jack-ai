@@ -225,7 +225,11 @@ internal fun ChatScreen(
     var showFiles by remember { mutableStateOf(false) }
     var showTasks by remember { mutableStateOf(false) }
     val goalRuns by com.jack.ai.data.GoalWorker.runningIds.collectAsStateWithLifecycle()
-    val tasks = state.taskOverview(goalRuns)
+    val remote by com.jack.ai.RemoteService.activity.collectAsStateWithLifecycle()
+    val downloads by remember { androidx.compose.runtime.derivedStateOf {
+        DownloadCounts.from(com.jack.ai.data.browser.BrowserDownloads.tasks)
+    } }
+    val tasks = state.taskOverview(goalRuns, remote, downloads)
     val keyboard = LocalSoftwareKeyboardController.current
     fun openTasks() {
         keyboard?.hide()
@@ -401,7 +405,7 @@ internal fun ChatScreen(
                         val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
                         EmptyState(vm, state, conv, onOpenMemory,
                             onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
-                            onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.active.isNotEmpty() }, onOpenTasks = ::openTasks)
+                            onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
                     }
                 } else {
                     MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
@@ -430,7 +434,15 @@ internal fun ChatScreen(
                 scope.launch { drawerState.close() }
             }
         }
-    }, onDismiss = { showTasks = false })
+    }, onDismiss = { showTasks = false }, onRemote = {
+        showTasks = false
+        scope.launch { drawerState.close() }
+        onOpenSettingsPage("REMOTE")
+    }, onDownloads = {
+        showTasks = false
+        scope.launch { drawerState.close() }
+        onOpenDownloads()
+    })
     memoryOf?.let { c -> ConversationMemoryDialog(vm, c) { memoryOf = null } }
     if (showFiles && conv != null) {
         FilesSheet(vm, conv, inProject = conv.projectId != null, onDismiss = { showFiles = false })

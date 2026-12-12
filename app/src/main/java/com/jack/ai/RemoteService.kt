@@ -17,10 +17,13 @@ import com.jack.ai.api.sharedHttp
 import com.jack.ai.data.integrations.ChatGptAuth
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteModels
-import com.jack.ai.data.integrations.RemoteModeLease
+import com.jack.ai.data.integrations.RemoteActivity
+import com.jack.ai.data.integrations.RemoteLink
+import com.jack.ai.data.integrations.RemoteTurns
 import com.jack.ai.data.Settings
 import com.jack.ai.data.Store
 import com.jack.ai.tools.RemoteChat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,9 +34,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 远程连接（设置 → 远程连接）：常驻通知里一直开着，隔几秒去站点取一次别的设备发来的消息，交给 [RemoteChat] 回答。
@@ -42,8 +42,9 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class RemoteService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val queue = Mutex()
-    private val running = ConcurrentHashMap<Long, Job>()
+    @Volatile private var turns = RemoteTurns(scope) { update() }
+    private var lastSync = 0L
+    private var failure: String? = null
     private var wake: PowerManager.WakeLock? = null
     @Volatile private var lastWork = 0L
 
@@ -52,7 +53,12 @@ class RemoteService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stoppedByUser = true; stopSelf(); return START_NOT_STICKY }
         try {
-            ServiceCompat.startForeground(this, ID, notice("正在连站点…"), type())
+            val text = when {
+                loop == null -> "正在连站点…"
+                _activity.value.link == RemoteLink.FAILED -> "暂时连不上站点"
+                else -> _status.value
+            }
+            ServiceCompat.startForeground(this, ID, notice(text), type())
         } catch (e: Exception) {
             _status.value = "开不了常驻通知：${e.message}"
             stopSelf()
@@ -66,23 +72,40 @@ class RemoteService : Service() {
 
     private fun start() {
         wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kavi:remote").apply { setReferenceCounted(false); acquire() }
+        update(RemoteLink.CONNECTING)
         loop = scope.launch {
             var fails = 0
             var lastSettings: Settings? = null
             var signedIn = false
             var refreshAt = 0L
             var advertising: Job? = null
-            var lease = RemoteModeLease()
+            var connection: Pair<String, String>? = null
             while (isActive) {
-                val s = Store(this@RemoteService).loadSettings()
+                val store = Store(this@RemoteService)
+                val s = store.loadSettings()
                 if (!s.remoteOn || s.remoteUrl.isBlank() || s.remoteKey.isBlank()) { stopSelf(); return@launch }
                 val client = RemoteClient(s.remoteUrl, s.remoteKey, sharedHttp)
                 try {
                     // 只有当前连接的目录上报明确获得站点确认后才领带模式的任务。
+                    val endpoint = s.remoteUrl to s.remoteKey
+                    if (connection != endpoint) {
+                        if (connection != null) {
+                            advertising?.cancel()
+                            advertising = null
+                            lastSettings = null
+                            turns.stopAll()
+                            turns = RemoteTurns(scope) { update() }
+                            update(RemoteLink.CONNECTING)
+                        }
+                        connection = endpoint
+                    }
                     val prev = lastSettings
-                    if (prev == null || prev.remoteUrl != s.remoteUrl || prev.remoteKey != s.remoteKey) lease = RemoteModeLease()
-                    val negotiated = lease
+                    val session = turns
+                    val negotiated = session.lease
                     val p = client.poll(negotiated.enabled(android.os.SystemClock.elapsedRealtime()))
+                    if (!isActive) return@launch
+                    // 取件期间用户可能已断开或切换站点，不能把旧请求交给新连接。
+                    if (!store.stillConnected(s)) continue
                     // 旧站点没有目录接口。单独上报，超时或 404 都不影响取消息、停止和确认。
                     val now = android.os.SystemClock.elapsedRealtime()
                     val loggedIn = ChatGptAuth.account != null
@@ -99,50 +122,63 @@ class RemoteService : Service() {
                         }
                     }
                     fails = 0
-                    p.answers.forEach { (id, ok) -> RemoteChat.answered(id, ok) }
-                    p.stops.forEach { id -> running.remove(id)?.cancel() }
+                    update(RemoteLink.ONLINE)
+                    p.stops.forEach { session.stop(it) }
+                    p.answers.forEach { (id, ok) -> session.approvals.answered(id, ok) }
                     p.messages.forEach { m ->
                         lastWork = System.currentTimeMillis()
-                        running[m.id] = scope.launch {
-                            var started = false
+                        suspend fun stopped() {
+                            runCatching { client.reply(m.id, "（已停止）", emptyList(), emptyList(), "done") }
+                        }
+                        if (m.id in p.stops) { launch { stopped() }; return@forEach }
+                        session.submit(m, ::stopped) { waiting ->
                             try {
-                                queue.withLock { started = true; RemoteChat.reply(this@RemoteService, client, m) }
-                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                // 还在排队就被停了：也写一句，网页上才不会一直等
-                                if (!started) kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                                    runCatching { client.reply(m.id, "（已停止）", emptyList(), emptyList(), "done") }
-                                }
+                                if (store.stillConnected(s)) RemoteChat.reply(this@RemoteService, client, m, session.approvals, waiting)
+                                else stopped()
+                            } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
                                 runCatching { client.reply(m.id, "出错了：" + com.jack.ai.tools.ToolSession.errorText(e), emptyList(), emptyList(), "error") }
                             } finally {
-                                running.remove(m.id)
                                 lastWork = System.currentTimeMillis()
-                                update()
-                            }
-                        }.also { job ->
-                            if (m.mode != null) {
-                                negotiated.started()
-                                job.invokeOnCompletion { negotiated.finished() }
                             }
                         }
                     }
-                    update()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     fails++
-                    _status.value = "连不上站点：" + (e.message ?: e.javaClass.simpleName).take(80)
-                    notify(_status.value)
+                    update(RemoteLink.FAILED, (e.message ?: e.javaClass.simpleName).take(80))
                 }
-                val busy = running.isNotEmpty() || System.currentTimeMillis() - lastWork < 2 * 60_000
+                val busy = turns.load.busy || turns.load.queued > 0 || System.currentTimeMillis() - lastWork < 2 * 60_000
                 delay(if (fails > 0) minOf(30_000L, 2_000L * (1 shl minOf(fails, 4))) else if (busy) 2_000L else 5_000L)
             }
         }
     }
 
-    private fun update() {
-        val text = if (running.isEmpty()) "在线，等别的设备发消息" else "正在回答远程消息（${running.size}）"
-        _status.value = text
-        notify(text)
+    /** 只有轮询成功才恢复在线，任务结束不能覆盖断线信息。通知栏不展示站点返回的文字。 */
+    @Synchronized
+    private fun update(poll: RemoteLink? = null, error: String? = null) {
+        if (!scope.isActive) return
+        val link = poll ?: _activity.value.link
+        if (poll == RemoteLink.CONNECTING) lastSync = 0
+        if (poll == RemoteLink.ONLINE) lastSync = System.currentTimeMillis()
+        if (link != RemoteLink.FAILED || error != null) failure = error
+        val load = turns.load
+        _activity.value = RemoteActivity(link, load, if (link == RemoteLink.FAILED) lastSync else 0)
+        val text = when {
+            link == RemoteLink.FAILED -> "暂时连不上站点"
+            link == RemoteLink.CONNECTING -> "正在连站点…"
+            load.waiting -> "等待你在远程设备上确认"
+            load.busy -> "正在回答远程消息" + if (load.queued > 0) "，另有 ${load.queued} 条排队" else ""
+            load.queued > 0 -> "有 ${load.queued} 条远程消息排队"
+            else -> "在线，等别的设备发消息"
+        }
+        val detail = failure?.let { "$text：$it" } ?: text
+        if (_status.value != detail) {
+            _status.value = detail
+            notify(text)
+        }
     }
 
     private fun notify(text: String) = runCatching {
@@ -169,6 +205,7 @@ class RemoteService : Service() {
         scope.cancel()
         runCatching { wake?.release() }
         _status.value = "没开"
+        _activity.value = RemoteActivity()
         // 通知栏点了「断开」：设置里也关掉，免得下次开 App 又连上
         if (stoppedByUser) runCatching {
             Store(this).updateSettings { if (it.remoteOn) it.copy(remoteOn = false) else it }
@@ -182,6 +219,8 @@ class RemoteService : Service() {
         private const val ID = 7401
         private const val ACTION_STOP = "com.jack.ai.REMOTE_STOP"
         @Volatile private var stoppedByUser = false
+        private val _activity = MutableStateFlow(RemoteActivity())
+        internal val activity: StateFlow<RemoteActivity> = _activity
         private val _status = MutableStateFlow("没开")
         /** 给设置页看的状态。 */
         val status: StateFlow<String> = _status

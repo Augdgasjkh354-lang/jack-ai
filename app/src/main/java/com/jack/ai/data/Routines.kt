@@ -107,6 +107,10 @@ data class InboxItem(
     val aside: Boolean = false,
     /** 从站点远程问的（iPhone、电脑上）：标题前是「📱」，问的话原样放。 */
     val remote: Boolean = false,
+    /** 同一轮重读时按回答编号去重。旧版收件箱没有模型和模式，按原方式显示。 */
+    val answerId: String = newId(),
+    val model: String? = null,
+    val remoteMode: String? = null,
 )
 
 val REPEAT_LABELS = linkedMapOf("none" to "只一次", "daily" to "每天", "weekdays" to "工作日", "weekly" to "每周")

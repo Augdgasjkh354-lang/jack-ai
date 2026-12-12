@@ -7,6 +7,12 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import com.jack.ai.UiState
+import com.jack.ai.api.BrowserDownload
+import com.jack.ai.api.BrowserQueue
+import com.jack.ai.data.browser.BrowserDownloads
+import com.jack.ai.data.integrations.RemoteActivity
+import com.jack.ai.data.integrations.RemoteLink
+import com.jack.ai.data.integrations.RemoteLoad
 import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.ThemeMode
@@ -37,5 +43,25 @@ class TaskCenterTest {
         rule.onNodeWithText("最近的 Work").assertExists()
         rule.onNodeWithText("周报").performClick()
         rule.runOnIdle { assertEquals(work.id, opened) }
+    }
+
+    @Test fun routesRemoteAndPublicDownloadsWithoutExposingPrivateDownloads() {
+        val request = BrowserDownload.Pending("https://example.org", "示例", "text/plain", 12, "", "")
+        fun download(hidden: Boolean) = BrowserDownloads.Task(hidden, null, "", request, { _, _ -> error("不应开始下载") }, {})
+        val hidden = download(true).apply { state = BrowserQueue.State.RUNNING }
+        val downloads = DownloadCounts.from(listOf(hidden, download(false)))
+        val remote = RemoteActivity(RemoteLink.ONLINE, RemoteLoad(busy = true, waiting = true, mode = "work"))
+        val tasks = UiState().taskOverview(emptySet(), remote, downloads)
+        assertEquals("远程待确认 · 1 项下载", tasks.summary)
+        assertEquals(2, tasks.count)
+        val opened = mutableListOf<String>()
+        rule.setContent {
+            JackTheme(ThemeMode.LIGHT, richFx = false) {
+                TaskList(tasks, emptyList(), null, {}, {}, { opened += "远程" }, { opened += "下载" })
+            }
+        }
+        rule.onNodeWithText("请在发起任务的设备上确认").performClick()
+        rule.onNodeWithText("下载管理").performClick()
+        rule.runOnIdle { assertEquals(listOf("远程", "下载"), opened) }
     }
 }
