@@ -183,22 +183,23 @@ internal fun BrowserActivity.TabsPanel() {
                 horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 items(shown, key = { it.id }) { t ->
                     val on = t === b.tabs.getOrNull(b.current)
+                    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                     Column(
-                        Modifier.clip(Radii.s)
-                            .border(if (on) 2.dp else 1.dp, if (on) colors.primary else colors.outlineVariant, Radii.s)
-                            .combinedClickable(onClick = { b.tabs.indexOf(t).takeIf { it >= 0 }?.let { switchTab(it) } }, onLongClick = { tabMove = t }),
+                        Modifier.animateItem().pressScale(press, if (richFx()) 0.96f else 1f).clip(Radii.l)
+                            .border(if (on) 2.dp else 1.dp, if (on) colors.primary else colors.outlineVariant, Radii.l)
+                            .combinedClickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current, onClick = { b.tabs.indexOf(t).takeIf { it >= 0 }?.let { switchTab(it) } }, onLongClick = { tabMove = t }),
                     ) {
                         Row(Modifier.fillMaxWidth().background(if (on) colors.primaryContainer else colors.surfaceVariant).padding(start = 10.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             Text(t.badge + t.title.ifBlank { if (t.address.isEmpty()) "起始页" else BrowserPages.host(t.address) }, Modifier.weight(1f),
                                 style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 color = if (on) colors.onPrimaryContainer else colors.onSurfaceVariant)
-                            IconButton(onClick = { b.closeTab(t); if (b.tabs.isEmpty()) showTabs = false }, Modifier.size(36.dp)) {
+                            IconButton(onClick = { val last = b.tabs.size == 1; b.closeTab(t); if (last) showTabs = false }, Modifier.size(36.dp)) {
                                 Icon(Icons.Default.Close, "关闭这个标签页", Modifier.size(18.dp))
                             }
                         }
                         Box(Modifier.fillMaxWidth().aspectRatio(0.8f).background(colors.surface), contentAlignment = Alignment.Center) {
-                            val thumb = t.thumb
+                            val thumb = t.thumb.takeUnless { t.incognito }
                             if (thumb != null) androidx.compose.foundation.Image(thumb.asImageBitmap(), null, Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop, alignment = Alignment.TopCenter)
                             else Text(if (t.address.isEmpty()) "起始页" else BrowserPages.host(t.address), Modifier.padding(8.dp),
@@ -613,7 +614,7 @@ internal fun BrowserActivity.ErrorPage(msg: String) {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(onClick = { reload() }) { Text("重试") }
             JackBrowser.tab.httpFallback?.let { http -> OutlinedButton(onClick = { open(JackBrowser.allowHttp(http)) }) { Text("仍然打开") } }
-            val url = JackBrowser.address.ifEmpty { editing }
+            val url = JackBrowser.tab.failedUrl ?: JackBrowser.address.ifEmpty { editing }
             if (BrowserPages.isWeb(url)) OutlinedButton(onClick = { Links.system(this@ErrorPage, url) }) { Text("用系统浏览器打开") }
         }
     }

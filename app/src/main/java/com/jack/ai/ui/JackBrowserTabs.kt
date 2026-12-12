@@ -81,7 +81,7 @@ internal fun JackBrowser.renameGroup(from: String, to: String) {
 
 internal fun JackBrowser.ungroup(group: String) { tabs.filter { it.group == group }.forEach { it.group = "" }; saveTabs() }
 
-/** 关掉一组（或 null = 全部）标签页。最后剩一个时回起始页。 */
+/** 关掉一组（或 null = 全部）标签页。最后一个也销毁，另建干净的起始页。 */
 internal fun JackBrowser.closeGroup(group: String?) {
     tabs.filter { group == null || it.group == group }.forEach { closeTab(it) }
     saveTabs()
@@ -132,14 +132,14 @@ internal fun JackBrowser.buildWeb(t: Tab): WebView {
         setDownloadListener { url, userAgent, disposition, mime, length ->
             // 先记下来：用户看着就弹窗问，Kavi 在操作就等它用 download 动作确认
             val p = BrowserDownload.Pending(url, BrowserDownload.nameFor(url, disposition, mime), mime.orEmpty(),
-                length, userAgent.orEmpty(), t.address, byUser = userViewing, tab = t.id)
-            pending = p
+                length, userAgent.orEmpty(), t.address, byUser = userViewing && !com.jack.ai.tools.BrowserLock.isAgentTab(t), tab = t.id)
+            t.pending = p
             // 网页自己生成的文件（blob: / data:）：网址里没有名字，用网页给链接写的 download 名字
             if (!BrowserPages.isWeb(url)) evaluateJavascript("JSON.stringify(window.__jackLastDl || null)") { r ->
                 val o = runCatching { json.parseToJsonElement(unwrap(r)) as? JsonObject }.getOrNull() ?: return@evaluateJavascript
                 val name = (o["name"] as? JsonPrimitive)?.content.orEmpty()
-                if ((o["href"] as? JsonPrimitive)?.content == url.take(200) && name.isNotBlank() && pending == p) {
-                    pending = p.copy(name = BrowserDownload.nameFor("", "attachment; filename=\"${name.replace("\"", "")}\"", mime))
+                if ((o["href"] as? JsonPrimitive)?.content == url.take(200) && name.isNotBlank() && t.pending === p) {
+                    t.pending = p.copy(name = BrowserDownload.nameFor("", "attachment; filename=\"${name.replace("\"", "")}\"", mime))
                 }
             }
         }
@@ -163,6 +163,7 @@ internal fun JackBrowser.buildWeb(t: Tab): WebView {
  * 不接住的话系统会把整个 App 关掉。这一页换个新网页窗口：用户眼前的和 Kavi 正用着的马上重新打开，别的切过去时再开。
  */
 internal fun JackBrowser.recover(t: Tab, dead: WebView) {
+    t.invalidateLoad()
     val url = t.address
     (dead.parent as? ViewGroup)?.removeView(dead)
     BrowserCdp.release(t)
@@ -285,6 +286,7 @@ internal fun JackBrowser.switchTo(i: Int) {
     if (i != current) snap()
     barsHidden = false
     current = i
+    BrowserChat.changedTab(tabs[i])
     tabs[i].usedAt = System.currentTimeMillis()
     wake(tabs[i])
     hostGen++
@@ -300,7 +302,9 @@ internal fun JackBrowser.wake(t: Tab) {
 
 /** 能不能休眠：眼前的、Kavi 正用着的、在放声音的、在下载的、在录教学或诊断的都不动。 */
 internal fun JackBrowser.canSleep(t: Tab): Boolean = t.web != null && t !== tabs.getOrNull(current) && t !== pinLocal.get()?.t &&
-    !com.jack.ai.tools.BrowserLock.isAgentTab(t) && !t.audible && !t.mediaFromUser && pending?.tab != t.id && !t.diagOn &&
+    !com.jack.ai.tools.BrowserLock.isAgentTab(t) && !t.audible &&
+    (!t.mediaFromUser || System.currentTimeMillis() - t.lastAudibleAt > 120_000L) && t.pending == null &&
+    !com.jack.ai.data.browser.BrowserDownloads.needsPage(t.id) && !t.diagOn &&
     !(teaching && t === tab) && t.loading >= 100
 
 /** 开着网页的标签页超过 [LIVE_MAX] 个：最久没看的先休眠。 */
@@ -314,6 +318,7 @@ internal fun JackBrowser.sleepAllBackground() { tabs.filter(::canSleep).forEach(
 
 internal fun JackBrowser.sleep(t: Tab) {
     val w = t.web ?: return
+    t.invalidateLoad()
     if (t.restore == null && BrowserPages.isWeb(t.address)) {
         t.sleepState = android.os.Bundle().also { b -> runCatching { w.saveState(b) } }.takeIf { !it.isEmpty }
         t.restore = t.address
@@ -330,17 +335,24 @@ internal fun JackBrowser.sleep(t: Tab) {
     t.media.clear(); t.mediaFrames.clear()
 }
 
-/** 关掉一个标签页（最后一个不关，只回起始页）。 */
+/** 关掉一个标签页（最后一个也销毁，回到新的普通起始页）。 */
 internal fun JackBrowser.closeTab(i: Int) {
     if (i !in tabs.indices) return
-    if (tabs.size == 1) { home(); return }
+    if (tabs.size == 1) newTab(switch = false)
     val t = tabs.removeAt(i)
     (t.web?.parent as? ViewGroup)?.removeView(t.web)
     BrowserCdp.release(t)
     BrowserNetwork.release(t.id)
     BrowserPacing.release(t.id)
+    t.pending = null
+    t.invalidateLoad()
     t.web?.destroy()
-    if (t.incognito && tabs.none { it.incognito }) runCatching { clearIncognito() }
+    t.web = null
+    t.thumb = null
+    if (t.incognito) com.jack.ai.data.browser.BrowserDownloads.closePrivateTab(t.id)
+    if (t.incognito && tabs.none { it.incognito }) {
+        runCatching { clearIncognito() }
+    }
     val stay = if (i < current) current - 1 else current.coerceAtMost(tabs.lastIndex)
     // 在 Kavi 的后台操作里关的：用户眼前那页只挪位置，不跟着切
     if (pinLocal.get() != null) { current = stay; hostGen++ } else switchTo(stay)

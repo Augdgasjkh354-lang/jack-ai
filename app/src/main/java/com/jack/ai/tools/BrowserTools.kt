@@ -27,6 +27,7 @@ import com.jack.ai.ui.waitFor
 import com.jack.ai.ui.upload
 import com.jack.ai.ui.scroll
 import com.jack.ai.ui.back
+import com.jack.ai.ui.taskTabs
 import com.jack.ai.ui.tabList
 import com.jack.ai.ui.dismissPopups
 import com.jack.ai.ui.screenshot
@@ -150,7 +151,13 @@ private suspend fun ToolSession.browseNow(args: JsonObject, action: String): Str
     }
     return runTool(label) {
         val note = StringBuilder()
-        val fromTab = JackBrowser.tab.id
+        val source = JackBrowser.tab
+        val fromTab = source.id
+        if (JackBrowser.pinLocal.get() == null && !browserVisible && source.id !in browserTabIds &&
+            source.openedBy?.let { it in browserTabIds } != true && (!source.ordinary || browserTabIds.isNotEmpty())) {
+            return@runTool "当前标签页已变化，已停止操作。请用户切回任务页面。" to SearchRecord(label)
+        }
+        browserTabIds.add(fromTab)
         when (action) {
             "open" -> {
                 val err = JackBrowser.load(ctx, normalizeUrl(args["url"].text()))
@@ -318,25 +325,31 @@ private suspend fun ToolSession.browseNow(args: JsonObject, action: String): Str
                 else {
                     val account = args["account"].text().toIntOrNull()?.coerceIn(0, JackBrowser.ACCOUNTS) ?: 0
                     if (account > 0 && !JackBrowser.incognitoSupported()) note.append("这台手机的网页组件不支持分身，开的是普通标签页。\n")
-                    withContext(kotlinx.coroutines.Dispatchers.Main) { JackBrowser.newTab(account = account) }
+                    withContext(kotlinx.coroutines.Dispatchers.Main) { browserTabIds.add(JackBrowser.newTab(account = account).id) }
                     val url = args["url"].text()
                     if (url.isNotBlank()) JackBrowser.load(ctx, normalizeUrl(url))?.let { note.append("打开出错：$it\n") }
                 }
             }
             "switch_tab", "close_tab" -> {
-                val i = args["index"].text().toInt() - 1
-                if (i !in JackBrowser.tabs.indices) note.append("没有第 ${i + 1} 个标签页。\n")
-                else withContext(kotlinx.coroutines.Dispatchers.Main) { if (action == "switch_tab") JackBrowser.switchTo(i) else JackBrowser.closeTab(i) }
+                val number = args["index"].text().toInt()
+                val target = withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    val b = JackBrowser
+                    val t = b.taskTabs(browserTabIds).firstOrNull { it.id + 1 == number } ?: return@withContext null
+                    if (action == "switch_tab") b.switchTo(b.tabs.indexOf(t)) else b.closeTab(t)
+                    t
+                }
+                if (target == null) return@runTool "没有可操作的标签页 $number，请重新查看标签列表。" to SearchRecord(label)
+                if (action == "close_tab") return@runTool "已关闭标签页 $number。" to SearchRecord(label)
             }
             "download" -> {
-                val p = JackBrowser.pendingHere()!!
+                val p = JackBrowser.pendingHere() ?: return@runTool "下载请求已失效，请重新选择。" to SearchRecord(label)
                 if (p.size > com.jack.ai.api.BrowserDownload.HARD_LIMIT) {
-                    JackBrowser.pending = null
+                    withContext(kotlinx.coroutines.Dispatchers.Main) { JackBrowser.dismissDownload(p) }
                     return@runTool "「${p.name}」有 ${com.jack.ai.api.BrowserDownload.sizeText(p.size)}，超过 2 GB 的上限，没有下载。" to SearchRecord("$label：太大")
                 }
                 if (p.size > com.jack.ai.api.BrowserDownload.ASK_ABOVE &&
                     !approve("下载「${p.name}」？", "大约 ${com.jack.ai.api.BrowserDownload.sizeText(p.size)}，来自 ${p.url.take(200)}", "下载")) {
-                    JackBrowser.pending = null
+                    withContext(kotlinx.coroutines.Dispatchers.Main) { JackBrowser.dismissDownload(p) }
                     return@runTool "用户没有同意下载。" to SearchRecord("$label：已取消")
                 }
                 val phone = args["to"].text() == "phone"
@@ -350,6 +363,9 @@ private suspend fun ToolSession.browseNow(args: JsonObject, action: String): Str
             "scroll" -> JackBrowser.scroll(ctx, if (args["direction"].text() == "up") -1 else 1)
             "back" -> if (!JackBrowser.back(ctx)) note.append("已经是第一页，不能再后退了。\n")
         }
+        val active = JackBrowser.tab
+        if (active.openedBy == fromTab) browserTabIds.add(active.id)
+        if (active.id !in browserTabIds) return@runTool "标签页已变化，请重新查看任务页面。" to SearchRecord(label)
         // 这个网站存了流程：提醒一次（平时不占上下文，到了对的网站才出现）
         run {
             val url = JackBrowser.address
@@ -360,7 +376,7 @@ private suspend fun ToolSession.browseNow(args: JsonObject, action: String): Str
             if ((flows.isNotEmpty() || notes.isNotEmpty()) && flowHinted.add(site)) note.append(com.jack.ai.data.browser.BrowserFlows.hint(flows, notes))
         }
         if (action in setOf("tabs", "new_tab", "switch_tab", "close_tab") || JackBrowser.tabs.size > 1) {
-            note.append("【标签页】\n").append(JackBrowser.tabList()).append("\n")
+            note.append("【标签页】\n").append(JackBrowser.tabList(browserTabIds)).append("\n")
         }
         // 挡着网页的弹窗（下 App、领券、Cookie）先关掉，省得白费一步
         if (action !in setOf("read", "look", "tabs")) JackBrowser.dismissPopups(ctx).takeIf { it.isNotEmpty() }?.let {

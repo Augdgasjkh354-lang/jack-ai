@@ -51,7 +51,7 @@ class JackWebView(ctx: Context) : WebView(ctx) {
             MotionEvent.ACTION_DOWN -> {
                 swiping = false
                 downX = e.x; downY = e.y
-                edge = if (!mine()) 0 else if (e.x < zone) -1 else if (e.x > width - zone) 1 else 0
+                edge = if (!mine()) 0 else if (e.x < zone && canGoBack()) -1 else if (e.x > width - zone && canGoForward()) 1 else 0
             }
             MotionEvent.ACTION_MOVE -> if (edge != 0) {
                 val inward = if (edge < 0) e.x - downX else downX - e.x

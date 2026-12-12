@@ -94,7 +94,7 @@ internal suspend fun JackBrowser.evalOn(t: Tab, js: String): String = withContex
  * 一段段搬（每次 1 MB 的 base64），太大的不读。
  */
 internal suspend fun JackBrowser.blobBytes(p: BrowserDownload.Pending, progress: (Long, Long) -> Unit = { _, _ -> }): Pair<String, ByteArray> {
-    val t = tabById(p.tab) ?: tab
+    val t = tabById(p.tab) ?: throw BrowserDownload.DownloadException("下载来源页已关闭，请重新选择")
     val js = "(function(u,l){window.__jackBlob={state:'loading'};fetch(u).then(function(r){return r.blob();}).then(function(b){" +
         "if(b.size>l){window.__jackBlob={state:'big',size:b.size};return;}var f=new FileReader();" +
         "f.onload=function(){var s=String(f.result);window.__jackBlob={state:'ok',mime:b.type,size:b.size,data:s.slice(s.indexOf(',')+1)};};" +
@@ -162,7 +162,7 @@ internal suspend fun JackBrowser.storeDirect(p: BrowserDownload.Pending, target:
  */
 internal fun JackBrowser.saveToPhone(ctx: Context, p: BrowserDownload.Pending) {
     val context = ctx.applicationContext
-    pending = null
+    if (!dismissDownload(p)) return
     com.jack.ai.data.browser.BrowserDownloads.enqueue(context, p, { name, mime -> Downloads.toPhone(context, name, mime) })
 }
 
@@ -172,7 +172,7 @@ internal suspend fun JackBrowser.store(p: BrowserDownload.Pending, target: (Stri
 
 internal suspend fun JackBrowser.saveTo(ctx: Context, dir: java.io.File?, p: BrowserDownload.Pending, progress: (String) -> Unit = {}): Downloads.Saved {
     val context = ctx.applicationContext
-    if (pending == p) pending = null
+    if (!withContext(Dispatchers.Main) { dismissDownload(p) }) throw BrowserDownload.DownloadException("下载请求已变化，请重新选择")
     return store(p, { name, mime -> if (dir != null) Downloads.toDir(context, dir, name, mime) else Downloads.toPhone(context, name, mime) }, progress)
 }
 

@@ -39,7 +39,8 @@ object BrowserDownloads {
 
     fun enqueue(ctx: Context, p: BrowserDownload.Pending, target: (String, String) -> Downloads.Target, progress: (String) -> Unit = {}): Task {
         app = ctx.applicationContext
-        val tab = JackBrowser.tabs.find { it.id == p.tab } ?: JackBrowser.tab
+        val tab = if (p.tab < 0) JackBrowser.tab else JackBrowser.tabs.find { it.id == p.tab }
+            ?: throw BrowserDownload.DownloadException("下载来源页已关闭，请重新选择")
         val cookie = if (p.url.startsWith("http", true)) runCatching { JackBrowser.cookiesOf(tab).getCookie(p.url) }.getOrNull() else null
         val task = Task(tab.incognito, cookie, JackBrowser.routeFor(ctx), p.copy(tab = tab.id), target, progress)
         task.control.restart = { scope.launch { task.message = "网站不支持续传，已从头下载" } }
@@ -54,13 +55,23 @@ object BrowserDownloads {
     fun enqueueDirect(ctx: Context, p: BrowserDownload.Pending, cookie: String?, route: String,
                       target: (String, String) -> Downloads.Target, progress: (String) -> Unit = {}): Task {
         app = ctx.applicationContext
-        val task = Task(true, cookie, route, p, target, progress)
+        val task = Task(false, cookie, route, p, target, progress)
         task.rejectPage = true
         task.control.restart = { scope.launch { task.message = "网站不支持续传，已从头下载" } }
         tasks.add(task)
         pump()
         return task
     }
+    fun needsPage(id: Int) = tasks.any { it.request.tab == id && it.request.url.startsWith("blob:", true) && !it.result.isCompleted }
+
+    fun closePrivateTab(id: Int) {
+        // 已开始的下载可以完成。暂停的任务失去继续入口时，丢弃未完成的临时文件。
+        tasks.filter { it.incognito && it.request.tab == id }.forEach { t ->
+            if (t.state == State.PAUSED || t.pauseRequested) cancel(t)
+            if (t.result.isCompleted) tasks.remove(t)
+        }
+    }
+
     private fun pump() {
         BrowserQueue.starts(tasks.map { it.state }).forEach { index ->
             val t = tasks[index]
@@ -74,14 +85,14 @@ object BrowserDownloads {
                 try {
                     val saved = JackBrowser.storeDirect(t.request, { name, mime ->
                         t.destination ?: t.target(name, mime).also { t.destination = it }
-                    }, { text -> t.progress(text) }, t.control, t.incognito, t.cookie, t.route, t.rejectPage) { got, total ->
+                    }, { text -> t.progress(text) }, t.control, t.incognito || t.rejectPage, t.cookie, t.route, t.rejectPage) { got, total ->
                         val now = System.currentTimeMillis()
                         val speed = (got - lastBytes).coerceAtLeast(0) * 1000 / (now - lastTime).coerceAtLeast(1)
                         lastTime = now; lastBytes = got
                         scope.launch { t.got = got; t.total = total; t.speed = speed }
                     }
                     t.saved = saved; t.state = State.COMPLETE; t.result.complete(saved)
-                    if (JackBrowser.userViewing && t.request.byUser) JackBrowser.saved = saved
+                    if (JackBrowser.userViewing && t.request.byUser) JackBrowser.tabs.find { it.id == t.request.tab }?.saved = saved
                 } catch (e: Exception) {
                     when {
                         t.cancelled -> {
@@ -98,11 +109,11 @@ object BrowserDownloads {
                     }
                 } finally {
                     t.job = null
+                    if (t.incognito && t.result.isCompleted && JackBrowser.tabs.none { it.id == t.request.tab }) tasks.remove(t)
                     pump()
                 }
             }
         }
-        JackBrowser.downloading = active.takeIf { it > 0 }?.let { "正在下载 $it 个 · 点这里看" }
     }
     fun pause(t: Task) {
         if (!t.pausable) return
