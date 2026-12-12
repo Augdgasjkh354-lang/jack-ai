@@ -156,11 +156,13 @@ object MemoryReview {
         settings: Settings, client: DeepSeekClient,
         /** 离开项目里的对话时交接：没攒够几轮也看（有一条没看过的用户消息就行）。 */
         handoff: Boolean = false,
+        stillAllowed: () -> Boolean = { true },
     ): ReviewResult? {
         val ready = due(conv) || (handoff && project != null && unseen(conv).any { it.role == "user" })
         if (!ready || !settings.memoryEnabled || !settings.chatReview || !conv.inDream || conv.ownLife ||
             conv.id == INBOX_ID || conv.id == Retired.FREE_TIME_CONV) return null
-        if (project != null) return reviewProject(ctx, store, conv, project, settings, client)
+        if (conv.projectId != project?.id || !stillAllowed()) return null
+        if (project != null) return reviewProject(ctx, store, conv, project, settings, client, stillAllowed)
         val unseen = unseen(conv)
         // Work 对话（和以前列过清单的回答）的回看记进做事经验
         val work = (conv.work || unseen.any { it.plan.isNotEmpty() }) && conv.workMemoryAllowed(project)
@@ -183,6 +185,7 @@ object MemoryReview {
             },
             buildJsonObject { put("role", "user"); put("content", input) },
         ), maxTokens = 800, jsonMode = true)
+        if (!stillAllowed()) return null
         val ops = parse(raw)
         var done: List<String> = emptyList()
         var saved: List<MemoryItem>? = null
@@ -212,6 +215,7 @@ object MemoryReview {
      */
     private suspend fun reviewProject(
         ctx: Context, store: Store, conv: Conversation, project: Project, settings: Settings, client: DeepSeekClient,
+        stillAllowed: () -> Boolean,
     ): ReviewResult? {
         val ep = settings.backgroundEndpoint() ?: return null
         val unseen = unseen(conv)
@@ -239,9 +243,10 @@ object MemoryReview {
             },
             buildJsonObject { put("role", "user"); put("content", input) },
         ), maxTokens = 1200, jsonMode = true)
+        if (!stillAllowed()) return null
         val ops = parse(raw, PROJECT_MAX_OPS)
         var projectDone: List<String> = emptyList()
-        ChatMemory.update(file) { live ->
+        ChatMemory.update(file, ProjectSource(ProjectSource.Kind.REVIEW, conv.id)) { live ->
             val (next, changes) = apply(live, keepSections(live, ops.filter { it.scope != "global" }), MemoryOps.PROJECT_BUDGET)
             projectDone = changes
             next.takeIf { changes.isNotEmpty() }
@@ -250,6 +255,7 @@ object MemoryReview {
         var saved: List<MemoryItem>? = null
         val globalOps = ops.filter { it.scope == "global" }.take(MAX_OPS)
         if (globalOn && globalOps.isNotEmpty()) store.updateMemories { live ->
+            if (!stillAllowed()) return@updateMemories null
             val (next, changes) = applyItems(live, globalOps, MemoryOps.HOT_BUDGET, "聊天时回看：${conv.title}", space = settings.spaceOf(conv), settings = settings)
             done = changes
             if (changes.isEmpty()) null else {

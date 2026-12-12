@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
 import com.jack.ai.data.memory.ChatMemory
+import com.jack.ai.data.memory.ProjectSource
 import com.jack.ai.data.memory.MemoryOps
 import com.jack.ai.data.memory.MemoryReset
 import com.jack.ai.data.integrations.GitHub
@@ -343,7 +344,8 @@ class KnowledgeFeature(core: AppCore) : Feature(core) {
 
     fun projectMemory(projectId: String): List<String> = ChatMemory.items(ChatMemory.read(ChatMemory.projectFile(app, projectId)))
 
-    fun setProjectMemory(projectId: String, items: List<String>) = ChatMemory.update(ChatMemory.projectFile(app, projectId)) { items }
+    fun editProjectMemory(projectId: String, edit: (List<String>) -> List<String>?) =
+        ChatMemory.update(ChatMemory.projectFile(app, projectId), ProjectSource(ProjectSource.Kind.MANUAL), edit)
 
     /** 把一条本对话记忆挪到全局记忆。 */
     fun moveToGlobal(conv: Conversation, item: String) {

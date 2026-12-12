@@ -67,6 +67,11 @@ import com.jack.ai.data.Attachment
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Project
 import com.jack.ai.data.memory.ChatMemory
+import com.jack.ai.data.memory.ProjectNote
+import com.jack.ai.data.memory.ProjectSource
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /** 项目页的三个标签：聊天、资料（项目说明以外的背景材料）、记忆（Kavi 自己维护的设定、决定、进度、待办）。 */
 private enum class ProjectTab(val label: String) { CHATS("聊天"), FILES("文件"), SOURCES("资料"), MEMORY("记忆") }
@@ -92,14 +97,16 @@ fun ProjectScreen(
         return
     }
     val colors = MaterialTheme.colorScheme
-    var tab by remember { mutableStateOf(ProjectTab.CHATS) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    fun open(id: String) { if (vm.openSavedConversation(context, id, projectId)) onOpenChat() }
+    var tab by androidx.compose.runtime.saveable.rememberSaveable(projectId) { mutableStateOf(ProjectTab.CHATS) }
     var menu by remember { mutableStateOf(false) }
     var editingProject by remember { mutableStateOf(false) }
     var editingInstructions by remember { mutableStateOf(false) }
     var deletingProject by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf<Conversation?>(null) }
     var memoryOf by remember { mutableStateOf<Conversation?>(null) }
-    var draft by remember { mutableStateOf("") }
+    var draft by remember(projectId) { mutableStateOf("") }
     val chats = state.conversations.filter { it.projectId == projectId && it.messages.isNotEmpty() }
     // 删对话、移除资料都不先问：直接做，底下出一条「撤销」（和侧边栏一样）
     val undoBar = remember { androidx.compose.material3.SnackbarHostState() }
@@ -148,8 +155,9 @@ fun ProjectScreen(
             }
         },
         bottomBar = {
-            // 直接在这个项目里开新对话：和聊天页一样的毛玻璃胶囊
-            Box(Modifier.glassBar(top = false)) {
+            // 记忆页有自己的输入框，避免把想记下的话发给模型。
+            if (tab == ProjectTab.MEMORY) Spacer(Modifier.navigationBarsPadding().imePadding())
+            else Box(Modifier.glassBar(top = false)) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 10.dp)
@@ -208,7 +216,7 @@ fun ProjectScreen(
                             Box(Modifier.animateItem()) {
                                 ChatItem(
                                     c, false,
-                                    onClick = { vm.select(c.id); onOpenChat() },
+                                    onClick = { open(c.id) },
                                     onRename = { renaming = c },
                                     onDelete = { vm.delete(c.id); offerUndo("删除了「${c.title.take(12)}」") { vm.undoDeleteConversation() } },
                                     onPin = { vm.togglePin(c.id) },
@@ -222,7 +230,7 @@ fun ProjectScreen(
                     }
                     ProjectTab.FILES -> ProjectFiles(project, padding, onOpenTerminal)
                     ProjectTab.SOURCES -> ProjectSources(vm, state, project, padding, ::offerUndo)
-                    ProjectTab.MEMORY -> ProjectMemoryTab(vm, project, padding)
+                    ProjectTab.MEMORY -> androidx.compose.runtime.key(projectId) { ProjectMemoryTab(vm, project, chats, padding, ::open) }
                 }
             }
         }
@@ -383,51 +391,108 @@ private fun ProjectSources(vm: ChatViewModel, state: UiState, project: Project, 
  * 记忆：Kavi 在这个项目里自己记、自己整理的设定、决定、进度、待办（见 MemoryReview），新对话开头都带着。
  * 这里能看、删，也能自己加一条。
  */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ProjectMemoryTab(vm: ChatViewModel, project: Project, bars: PaddingValues) {
+internal fun ProjectMemoryTab(vm: ChatViewModel, project: Project, chats: List<Conversation>, bars: PaddingValues,
+                              onOpen: (String) -> Unit) {
     val colors = MaterialTheme.colorScheme
-    var items by remember(project.id) { mutableStateOf(vm.projectMemory(project.id)) }
-    var adding by remember { mutableStateOf("") }
-    var section by remember { mutableStateOf(ChatMemory.SECTIONS.last()) }
-    fun save(next: List<String>) { items = next; vm.setProjectMemory(project.id, next) }
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bars).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(
-            (if (project.isolated) "仅项目记忆：和外面完全隔开，只用这里的记忆。" else "Kavi 聊着聊着会自己更新这里，") +
-                "离开一个对话时也会补记一次，下个对话就从这里接着做。",
-            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-        )
-        if (items.isEmpty()) Text("还没有。聊几轮后，定下的事、做到哪了、还剩什么会出现在这里。", color = colors.outline,
-            style = MaterialTheme.typography.bodyMedium)
-        val groups = items.groupBy { ChatMemory.sectionOf(it) ?: "其他" }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val file = remember(project.id) { ChatMemory.projectFile(context, project.id) }
+    val revision by ChatMemory.projectChanges.collectAsStateWithLifecycle()
+    val notes by androidx.compose.runtime.produceState<List<ProjectNote>?>(null, file, revision) {
+        value = withContext(Dispatchers.IO) { ChatMemory.projectNotes(file) }
+    }
+    var query by remember(project.id) { mutableStateOf("") }
+    var adding by remember(project.id) { mutableStateOf("") }
+    var section by remember(project.id) { mutableStateOf(ChatMemory.SECTIONS.last()) }
+    var removing by remember(project.id) { mutableStateOf<ProjectNote?>(null) }
+    fun change(text: String, remove: Boolean) {
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    vm.editProjectMemory(project.id) { live ->
+                        when {
+                            remove -> (live - text).takeIf { it != live }
+                            text !in live -> live + text
+                            else -> null
+                        }
+                    }
+                }
+                if (!remove && "【$section】" + adding.trim() == text) { adding = ""; query = "" }
+            } catch (e: java.io.IOException) {
+                android.widget.Toast.makeText(context, "项目记忆未保存，请检查剩余空间", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+    val entries = notes.orEmpty()
+    val groups = entries.filter { it.matches(query.trim(), project.id, chats) }.groupBy { ChatMemory.sectionOf(it.text) ?: "其他" }
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
+        top = bars.calculateTopPadding() + 12.dp, bottom = bars.calculateBottomPadding() + 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Icon(if (project.isolated) AppIcons.Lock else AppIcons.Brain, null, Modifier.size(22.dp), tint = colors.primary)
+                Column {
+                    Text("本项目共享 · ${entries.size} 条记忆", style = MaterialTheme.typography.titleSmall)
+                    Text(if (project.isolated) "仅项目模式，不读写全局记忆。" else "保存在项目记忆.md。对话可另用全局记忆。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+            }
+        }
+        if (entries.isNotEmpty() || query.isNotEmpty()) item {
+            SearchField(query, { query = it }, placeholder = "搜索本项目记忆或来源对话")
+        }
+        if (groups.isEmpty() && notes != null) item {
+            Text(if (query.isBlank()) "还没有记忆。可以手动加一条，或等 Kavi 在对话中整理。" else "本项目里没有匹配的记忆。",
+                color = colors.outline, style = MaterialTheme.typography.bodyMedium)
+        }
         (ChatMemory.SECTIONS + "其他").forEach { sec ->
             val list = groups[sec] ?: return@forEach
-            Box(Modifier.fillMaxWidth().glass(Radii.l)) {
-                Column(Modifier.padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 8.dp)) {
+            item {
+                Column(Modifier.fillMaxWidth().glass(Radii.l).padding(start = 16.dp, end = 6.dp, top = 12.dp, bottom = 8.dp)) {
                     Text(sec, style = MaterialTheme.typography.titleSmall, color = colors.primary)
-                    list.forEach { item ->
+                    list.forEach { note ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(item.removePrefix("【$sec】"), Modifier.weight(1f).padding(vertical = 6.dp), style = MaterialTheme.typography.bodyMedium)
-                            IconButton(onClick = { save(items - item) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Default.Close, "删除", Modifier.size(16.dp), tint = colors.outline)
+                            val chat = note.conversation(project.id, chats)
+                            Column(Modifier.weight(1f).then(if (chat == null) Modifier else Modifier.clickable(
+                                onClickLabel = "回到来源对话") { onOpen(chat.id) }).padding(vertical = 8.dp)) {
+                                Text(note.text.removePrefix("【$sec】"), style = MaterialTheme.typography.bodyMedium)
+                                val source = note.source
+                                val from = when (source?.kind) {
+                                    ProjectSource.Kind.MANUAL -> "手动添加"
+                                    ProjectSource.Kind.CHAT -> "对话中保存"
+                                    ProjectSource.Kind.REVIEW -> "对话整理"
+                                    null -> "项目记忆.md · 未记录来源"
+                                }
+                                val label = listOfNotNull(from, source?.let { shortWhen(it.at) },
+                                    chat?.title ?: source?.conversationId?.let { "来源对话不可用" }).joinToString(" · ")
+                                Text(label, Modifier.padding(vertical = 4.dp),
+                                    color = if (chat == null) colors.onSurfaceVariant else colors.primary,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelMedium)
+                            }
+                            IconButton(onClick = { removing = note }) {
+                                Icon(Icons.Default.Close, "移除这条项目记忆", Modifier.size(18.dp), tint = colors.outline)
                             }
                         }
                     }
                 }
             }
         }
-        Spacer(Modifier.size(4.dp))
-        GlassTabs(ChatMemory.SECTIONS, ChatMemory.SECTIONS.indexOf(section).coerceAtLeast(0)) { section = ChatMemory.SECTIONS[it] }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            fun add() {
-                val entry = "【$section】" + adding.trim()
-                if (entry !in items) save(items + entry)
-                adding = ""
+        item {
+            GlassTabs(ChatMemory.SECTIONS, ChatMemory.SECTIONS.indexOf(section).coerceAtLeast(0)) { section = ChatMemory.SECTIONS[it] }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                fun add() { if (adding.isNotBlank()) change("【$section】" + adding.trim(), false) }
+                OutlinedTextField(adding, { adding = it }, placeholder = { Text("加一条$section") }, singleLine = true,
+                    modifier = Modifier.weight(1f), keyboardOptions = DoneKeyboard,
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { add() }))
+                TextButton(enabled = adding.isNotBlank(), onClick = ::add) { Text("添加") }
             }
-            // 回车就加上，键盘不收，接着打下一条
-            OutlinedTextField(adding, { adding = it }, placeholder = { Text("加一条$section") }, singleLine = true, modifier = Modifier.weight(1f),
-                keyboardOptions = DoneKeyboard, keyboardActions = androidx.compose.foundation.text.KeyboardActions(onDone = { if (adding.isNotBlank()) add() }))
-            TextButton(enabled = adding.isNotBlank(), onClick = { add() }) { Text("添加") }
+        }
+    }
+    removing?.let { note ->
+        ConfirmDeleteDialog("删除这条项目记忆？", note.text.take(120) + "\n\n只从当前项目中移除，不会删除原对话。", { removing = null }) {
+            removing = null
+            change(note.text, true)
         }
     }
 }

@@ -3,6 +3,10 @@ package com.jack.ai.data
 import com.jack.ai.data.memory.ChatMemory
 import com.jack.ai.data.memory.MemoryOps
 import com.jack.ai.data.memory.MemoryReview
+import com.jack.ai.data.memory.ProjectSource
+import com.jack.ai.data.memory.ProjectSources
+import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -38,5 +42,53 @@ class ProjectMemoryTest {
         val (next, done) = MemoryReview.apply(live, fixed, MemoryOps.PROJECT_BUDGET)
         assertEquals(listOf("【进度】写完第四章", "【设定】主角叫林舟"), next)
         assertEquals(2, done.size)
+    }
+
+    @Test fun sameKeywordsStayWithTheirOwnProjectAndDeletedConversationsLoseTheirLinks() {
+        val root = Files.createTempDirectory("sources").toFile()
+        try {
+            val a = File(root, "p_a/${ChatMemory.PROJECT_FILE}")
+            val b = File(root, "p_b/${ChatMemory.PROJECT_FILE}")
+            val conversations = listOf(Conversation(id = "ca", projectId = "a", title = "主线"),
+                Conversation(id = "cb", projectId = "b", title = "隐藏章节"))
+            val text = "【决定】主角叫林舟"
+            ChatMemory.update(a, ProjectSource(ProjectSource.Kind.CHAT, "ca")) { it + text }
+            ChatMemory.update(b, ProjectSource(ProjectSource.Kind.REVIEW, "cb")) { it + text }
+            val note = ChatMemory.projectNotes(a).single()
+            assertTrue(note.matches("林舟", "a", conversations))
+            assertTrue(note.matches("主线", "a", conversations))
+            assertTrue(!note.matches("隐藏章节", "a", conversations))
+            assertEquals(null, note.conversation("b", conversations))
+            assertEquals(null, note.conversation("a", conversations.drop(1)))
+            assertTrue(!ProjectSources.file(a).readText().contains("林舟"))
+            ChatMemory.update(a, ProjectSource(ProjectSource.Kind.MANUAL)) { it - text }
+            assertTrue(!a.exists() && !ProjectSources.file(a).exists())
+            assertEquals("cb", ChatMemory.projectNotes(b).single().source?.conversationId)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun anOldReviewCannotFollowItsSourceIntoAnotherPrivacyScope() {
+        val chat = Conversation(projectId = "a")
+        val project = Project(id = "a", name = "主线")
+        val before = com.jack.ai.UiState(projects = listOf(project), conversations = listOf(chat))
+        assertTrue(before.acceptsReview(before, chat))
+        assertTrue(!before.copy(projects = listOf(project.copy(isolated = true))).acceptsReview(before, chat))
+        assertTrue(!before.copy(conversations = emptyList()).acceptsReview(before, chat))
+        assertTrue(!before.copy(conversations = listOf(chat.copy(useGlobalMemory = false))).acceptsReview(before, chat))
+        assertTrue(!before.copy(projects = emptyList()).acceptsReview(before, chat))
+    }
+
+    @Test fun sectionsKeepTheirSourcesUntilSomeoneEditsTheFileOutsideKavi() {
+        val root = Files.createTempDirectory("sources").toFile()
+        try {
+            val file = File(root, ChatMemory.PROJECT_FILE)
+            ChatMemory.write(file, listOf("旧记忆"))
+            ChatMemory.update(file, ProjectSource(ProjectSource.Kind.REVIEW, "c")) { it + "【进度】第二章" }
+            ChatMemory.update(file, ProjectSource(ProjectSource.Kind.MANUAL)) { it + "【设定】春天" }
+            val rows = ChatMemory.projectNotes(file)
+            assertEquals(listOf(ProjectSource.Kind.MANUAL, ProjectSource.Kind.REVIEW, null), rows.map { it.source?.kind })
+            file.writeText(file.readText().replace("第二章", "第三章"))
+            assertTrue(ChatMemory.projectNotes(file).all { it.source == null })
+        } finally { root.deleteRecursively() }
     }
 }

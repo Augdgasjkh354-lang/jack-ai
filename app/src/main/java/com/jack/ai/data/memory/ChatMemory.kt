@@ -5,6 +5,8 @@ import java.io.File
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.SafeFile
 import com.jack.ai.data.Workspace
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 
 /**
  * 对话记忆和项目记忆：存成对话文件夹里的 Markdown 文件，每条一行「- …」。
@@ -74,14 +76,28 @@ object ChatMemory {
     fun titleOf(file: File) = when (file.name) { PROJECT_FILE -> "项目记忆"; WORK_FILE -> "做事经验"; else -> "本对话记忆" }
 
     private val updating = Any()
+    internal val projectChanges = MutableStateFlow(0L)
+
+    internal fun projectNotes(file: File): List<ProjectNote> = synchronized(updating) {
+        ProjectSources.read(file, read(file))
+    }
 
     /**
      * 在文件里最新的条目上改并写回，读、改、写在同一把锁里（做事经验是所有对话共用的，几个对话同时回看不会互相盖掉）。
      * transform 返回 null 表示不改。返回写下的条目，没改返回 null。
      */
-    fun update(file: File, transform: (List<String>) -> List<String>?): List<String>? = synchronized(updating) {
-        val next = transform(items(read(file))) ?: return null
+    fun update(file: File, transform: (List<String>) -> List<String>?): List<String>? =
+        update(file, null, transform)
+
+    internal fun update(file: File, source: ProjectSource?, transform: (List<String>) -> List<String>?): List<String>? = synchronized(updating) {
+        val text = if (file.name == PROJECT_FILE && file.isFile) SafeFile.readText(file) else read(file)
+        val next = transform(items(text)) ?: return null
+        val previous = if (file.name == PROJECT_FILE) ProjectSources.read(file, text) else null
         write(file, next)
+        if (previous != null) {
+            ProjectSources.save(file, previous, source)
+            projectChanges.update { it + 1 }
+        }
         next
     }
 
@@ -114,7 +130,7 @@ object ChatMemory {
 
     fun write(file: File, items: List<String>) {
         if (items.isEmpty()) {
-            file.delete()
+            if (file.exists() && !file.delete()) throw java.io.IOException("记忆文件删除失败")
             return
         }
         file.parentFile?.mkdirs()

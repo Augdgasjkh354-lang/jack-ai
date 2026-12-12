@@ -15,6 +15,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.jack.ai.data.memory.ChatMemory
+import com.jack.ai.data.memory.ProjectSource
 import com.jack.ai.data.memory.Compression
 import com.jack.ai.data.memory.MemoryOps
 import com.jack.ai.data.browser.BrowserFlows
@@ -225,7 +226,8 @@ internal suspend fun ToolSession.remember(args: JsonObject): String {
                     "work" -> ChatMemory.workFile(app)
                     else -> ChatMemory.chatFile(app, conv)
                 }
-                ChatMemory.update(file) { before ->
+                val origin = if (scope == "project") ProjectSource(ProjectSource.Kind.CHAT, conv.id) else null
+                ChatMemory.update(file, origin) { before ->
                     val after = if (old.isEmpty()) (if (text in before) before else before + text) else ChatMemory.replace(before, old, text)
                     com.jack.ai.data.memory.MemoryOps.fullNote(before, after, if (scope == "project") com.jack.ai.data.memory.MemoryOps.PROJECT_BUDGET else com.jack.ai.data.memory.MemoryOps.FILE_BUDGET, where)?.let { throw IllegalArgumentException(it) }
                     after.takeIf { it != before }

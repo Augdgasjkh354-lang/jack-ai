@@ -25,6 +25,7 @@ import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.api.TavilyClient
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.globalAllowed
+import com.jack.ai.data.spaceOf
 import com.jack.ai.data.workMemoryAllowed
 import com.jack.ai.data.ChatExport
 import com.jack.ai.data.Workspace
@@ -124,4 +125,14 @@ data class UiState(
     val current: Conversation? get() = conversations.firstOrNull { it.id == currentId }
     val currentProjectId: String? get() = current?.projectId ?: if (currentId == null) draftProjectId else null
     fun project(id: String?): Project? = id?.let { pid -> projects.firstOrNull { it.id == pid } }
+
+    /** 后台回看期间可能删掉了对话或改了隐私范围，旧结果不能再写回。 */
+    internal fun acceptsReview(before: UiState, source: Conversation): Boolean {
+        val live = conversations.firstOrNull { it.id == source.id } ?: return false
+        val project = project(live.projectId)
+        return settings.memoryEnabled && settings.chatReview && live.inDream && !live.ownLife &&
+            source.projectId == live.projectId && project?.id == live.projectId &&
+            project?.isolated == before.project(source.projectId)?.isolated &&
+            live.useGlobalMemory == source.useGlobalMemory && settings.spaceOf(live) == before.settings.spaceOf(source)
+    }
 }

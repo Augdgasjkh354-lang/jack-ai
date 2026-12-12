@@ -423,16 +423,9 @@ internal fun ChatScreen(
     }
     // 确认仍由原弹窗按顺序处理，任务面板不盖住它。
     if (showTasks && state.confirm == null) TaskCenter(state, tasks, onOpen = { id ->
-        val latest = vm.state.value
-        when {
-            latest.conversations.none { it.id == id } -> Toast.makeText(ctx, "对话已移除", Toast.LENGTH_SHORT).show()
-            id != latest.currentId && (latest.importing || latest.pending.isNotEmpty()) ->
-                Toast.makeText(ctx, "先处理输入框里未发送的附件，再切换对话", Toast.LENGTH_SHORT).show()
-            else -> {
-                showTasks = false
-                if (id != latest.currentId) vm.select(id)
-                scope.launch { drawerState.close() }
-            }
+        if (vm.openSavedConversation(ctx, id)) {
+            showTasks = false
+            scope.launch { drawerState.close() }
         }
     }, onDismiss = { showTasks = false }, onRemote = {
         showTasks = false

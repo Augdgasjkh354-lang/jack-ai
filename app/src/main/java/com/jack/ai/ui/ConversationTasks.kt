@@ -119,3 +119,23 @@ internal fun UiState.otherTasks(overview: TaskOverview): List<ConversationTask> 
     }
     return attention + recent
 }
+
+/** 从任务、回顾或来源进对话时，重新核对对象和输入框，不丢失正在导入的附件。 */
+internal fun com.jack.ai.ChatViewModel.openSavedConversation(
+    context: android.content.Context, id: String, projectId: String? = null,
+): Boolean {
+    val latest = state.value
+    val target = latest.conversations.firstOrNull { it.id == id }
+    val reason = when {
+        target == null -> "对话已移除"
+        projectId != null && (target.projectId != projectId || latest.project(projectId) == null) -> "来源对话已不在这个项目"
+        id != latest.currentId && (latest.importing || latest.pending.isNotEmpty()) -> "先处理输入框里未发送的附件，再切换对话"
+        else -> null
+    }
+    if (reason != null) {
+        android.widget.Toast.makeText(context, reason, android.widget.Toast.LENGTH_SHORT).show()
+        return false
+    }
+    if (id != latest.currentId) select(id)
+    return true
+}
