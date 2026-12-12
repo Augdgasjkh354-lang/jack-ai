@@ -21,6 +21,8 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -110,6 +112,7 @@ fun HistoryDrawer(
     onSaveTabs: (List<String>) -> Unit = {},
     /** 拖动改了「其他」那组的顺序。 */
     onSaveOrder: (List<String>) -> Unit = {},
+    drawerState: androidx.compose.material3.DrawerState? = null,
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var renaming by remember { mutableStateOf<Conversation?>(null) }
@@ -159,11 +162,19 @@ fun HistoryDrawer(
         ChatItem(c, c.id == state.currentId, { onSelect(c.id) }, { renaming = c }, { requestDelete(c) }, onPin = { onPin(c.id) },
             onMemory = { onMemory(c) }, showMore = c.id == state.currentId, answering = c.id in state.streamingIds, draft = draft)
     }
+    val rich = richFx()
+    val sky = if (rich) Modifier.background(Brush.verticalGradient(
+        listOf(auroraColors().first().copy(alpha = if (isDarkSurface) 0.14f else 0.09f), Color.Transparent),
+        endY = with(androidx.compose.ui.platform.LocalDensity.current) { 210.dp.toPx() },
+    )) else Modifier
     ModalDrawerSheet(drawerContainerColor = colors.background, drawerShape = RoundedCornerShape(topEnd = 30.dp, bottomEnd = 30.dp)) {
-        Column(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().then(sky)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
+                modifier = Modifier.fillMaxWidth().graphicsLayer {
+                    val offset = drawerState?.currentOffset
+                    if (rich && offset != null && offset.isFinite()) translationX = -offset * 0.09f
+                }.padding(start = 20.dp, end = 16.dp, top = 16.dp, bottom = 10.dp),
             ) {
                 LogoMark(32.dp)
                 Spacer(Modifier.size(10.dp))
@@ -439,6 +450,17 @@ fun ChatItem(
     // 选中的底色渐变过去；按住微微缩一下；长按震一下再出菜单
     val bg by androidx.compose.animation.animateColorAsState(if (selected) colors.secondaryContainer else colors.secondaryContainer.copy(alpha = 0f),
         Springs.defaultEffects(), label = "chatBg")
+    val accent = colors.onSecondaryContainer
+    val marker = if (richFx()) Modifier.drawBehind {
+        if (bg.alpha > 0f) {
+            val h = 18.dp.toPx()
+            val x = 7.dp.toPx()
+            drawLine(accent.copy(alpha = bg.alpha * 0.78f),
+                androidx.compose.ui.geometry.Offset(x, center.y - h / 2),
+                androidx.compose.ui.geometry.Offset(x, center.y + h / 2),
+                3.dp.toPx(), androidx.compose.ui.graphics.StrokeCap.Round)
+        }
+    } else Modifier
     Box(Modifier.padding(horizontal = 12.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -446,7 +468,7 @@ fun ChatItem(
                 .fillMaxWidth()
                 .pressScale(press, 0.98f)
                 .clip(Radii.m)
-                .background(bg)
+                .background(bg).then(marker)
                 .combinedClickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current,
                     onClick = onClick, onLongClick = { haptics.longPress(); menu = true })
                 .heightIn(min = 48.dp)

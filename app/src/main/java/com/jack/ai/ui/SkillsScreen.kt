@@ -204,7 +204,7 @@ private fun SectionHeader(title: String?, hint: String) {
 /** 一个技能或插件：名字、来源、要先配什么，右边开关。 */
 @Composable
 private fun SkillCard(s: Skill, settings: Settings, onOpen: () -> Unit, onToggle: (Boolean) -> Unit) {
-    Card(onClick = onOpen, modifier = Modifier.fillMaxWidth()) {
+    ToolCard(onClick = { onOpen() }) {
         Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(s.name, style = MaterialTheme.typography.titleSmall)

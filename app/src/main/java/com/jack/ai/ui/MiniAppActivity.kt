@@ -1,5 +1,6 @@
 package com.jack.ai.ui
 
+import com.jack.ai.R
 import com.jack.ai.data.MiniApps
 import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.*
@@ -37,6 +38,15 @@ open class MiniAppActivity : ComponentActivity() {
     private var studio: com.jack.ai.data.AppStudio? = null
     private var trial: File? = null
     private var trialFailed = false
+    private var animateReturn = false
+
+    @Suppress("DEPRECATION")
+    override fun finish() {
+        super.finish()
+        if (animateReturn && android.os.Build.VERSION.SDK_INT < 34) {
+            overridePendingTransition(R.anim.mini_app_reveal, R.anim.mini_app_exit)
+        }
+    }
 
     override fun onDestroy() {
         super.onDestroy()
@@ -59,6 +69,11 @@ open class MiniAppActivity : ComponentActivity() {
         val title = file?.let { MiniApps.title(it) }.orEmpty()
         if (file != null) runCatching { MiniApps.recent(file).apply { parentFile?.mkdirs(); writeText("") } }
         val settings = Store(this).loadSettings()
+        // 只在 Kavi 内部返回时收起窗口，不接管网页后退、游戏暂停和桌面快捷方式。
+        animateReturn = inApp && settings.richMotion && !animationsOff(this)
+        if (animateReturn && android.os.Build.VERSION.SDK_INT >= 34) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, R.anim.mini_app_reveal, R.anim.mini_app_exit)
+        }
         setContent {
             JackTheme(settings.themeMode, settings.accent, settings.fontScale, settings.appIcon, settings.fontChoice, richFx = settings.richMotion) {
                 Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {

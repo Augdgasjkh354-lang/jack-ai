@@ -256,6 +256,7 @@ fun ChatScreen(
         gesturesEnabled = drawerState.isOpen,
         drawerContent = {
             HistoryDrawer(
+                drawerState = drawerState,
                 state = state,
                 onNew = { vm.newChat(); focusInput++; scope.launch { drawerState.close() } },
                 onSelect = { vm.select(it); scope.launch { drawerState.close() } },

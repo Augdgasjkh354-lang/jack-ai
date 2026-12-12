@@ -60,15 +60,16 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
         return
     }
     val library by produceState(emptyList<LibraryItem>(), refresh) {
+        val previous = value.map { it.file }
         value = withContext(Dispatchers.IO) {
-            MiniApps.list(ctx).map { f ->
+            MiniApps.list(ctx).keepToolOrder(previous).map { f ->
                 LibraryItem(f, MiniApps.title(f), runCatching { MiniApps.game(f) }.getOrDefault(false), MiniApps.recent(f).lastModified())
             }
         }
     }
     val apps = remember(library) { library.map { it.file } }
     val details = remember(library) { library.associateBy { it.file } }
-    var open by remember { mutableStateOf<File?>(null) }
+    var open by remember { mutableStateOf<AppLaunch?>(null) }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     fun install(develop: Boolean = false, make: () -> File) {
@@ -76,7 +77,7 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
         busy = true
         scope.launch {
             runCatching { withContext(Dispatchers.IO) { make() } }
-                .onSuccess { refresh++; if (develop) studio = com.jack.ai.data.AppStudio(it) else open = it }
+                .onSuccess { refresh++; if (develop) studio = com.jack.ai.data.AppStudio(it) else open = AppLaunch(it) }
                 .onFailure { android.widget.Toast.makeText(ctx, "保存失败：" + it.message, android.widget.Toast.LENGTH_LONG).show() }
             busy = false
         }
@@ -151,8 +152,9 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
             val q = query.trim()
             val shown = apps.filter { (filter == 0 || filter == 1 && MiniApps.installed(ctx, it) || filter == 2 && details.getValue(it).game) && (q.isEmpty() || details.getValue(it).title.contains(q, true) || from(it).contains(q, true)) }
             if (shown.isEmpty() && apps.isNotEmpty()) item { Text("暂无匹配的应用") }
+            val recent = shown.maxByOrNull { details.getValue(it).opened }
             items(shown, key = { it.absolutePath }) { f ->
-                Card(onClick = { open = f }, modifier = Modifier.fillMaxWidth()) {
+                ToolCard(onClick = { open = AppLaunch(f, it) }, tint = if (details.getValue(f).game) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary) {
                     Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         val item = details.getValue(f)
                         val color = if (item.game) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer
@@ -161,7 +163,7 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                                 color = if (item.game) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer)
                         }
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                            if (f == shown.first() && item.opened > 0) Text("最近使用", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
+                            if (f == recent && item.opened > 0) Text("最近使用", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
                             Text(item.title, style = MaterialTheme.typography.titleSmall)
                             Text(
                                 SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(item.opened.takeIf { it > 0 } ?: f.lastModified())) +
@@ -202,7 +204,7 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
             }
         }
     }
-    open?.let { f -> AppViewer(f) { open = null; refresh++ } }
+    open?.let { AppViewerResult(it.file, it.options) { open = null; refresh++ } }
     deleting?.let { f ->
         ConfirmDeleteDialog("删除应用？", "「${MiniApps.title(f)}」和它存的数据都会被删掉。", onDismiss = { deleting = null }) {
             deleting = null

@@ -57,10 +57,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
+import com.jack.ai.R
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.jack.ai.ChatViewModel
 import com.jack.ai.UiState
 import com.jack.ai.data.Workspace
@@ -84,15 +85,16 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
     var launching by remember { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
     val games by produceState(emptyList<File>(), refresh) {
+        val previous = value
         value = withContext(Dispatchers.IO) {
             // 自带游戏本身在上面单列；它文件夹里别的游戏（换新版时留下的「（旧版）」）照常列在下面
             val builtin = com.jack.ai.data.games.BuiltinGame.entries.associate { it.convId to it.title + ".html" }
             com.jack.ai.data.MiniApps.list(ctx).filter { f ->
                 f.name != builtin[f.parentFile?.name] && !(MiniApps.installed(ctx, f) && MiniApps.isWind(f)) && runCatching { com.jack.ai.data.MiniApps.game(f) }.getOrDefault(false)
-            }
+            }.keepToolOrder(previous)
         }
     }
-    var open by remember { mutableStateOf<File?>(null) }
+    var open by remember { mutableStateOf<AppLaunch?>(null) }
     var asking by remember { mutableStateOf(false) }
     var resetting by remember { mutableStateOf<com.jack.ai.data.games.BuiltinGame?>(null) }
     /** 回到做这个游戏的对话，输入框里先填好开头，接着说要怎么改。 */
@@ -120,32 +122,33 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
         ) {
             item { GameSection("和 Kavi 一起玩") }
             item {
-                Card(onClick = {
+                ToolCard(tint = Color(0xFF24C8D5), onClick = { origin ->
                     if (!launching) {
                         launching = true
                         scope.launch {
                             runCatching { withContext(Dispatchers.IO) { MiniApps.wind(ctx) } }
-                                .onSuccess { open = it }
+                                .onSuccess { open = AppLaunch(it, origin) }
                                 .onFailure { android.widget.Toast.makeText(ctx, "游戏启动失败：${it.message}", android.widget.Toast.LENGTH_LONG).show() }
                             launching = false
                         }
                     }
-                }, modifier = Modifier.fillMaxWidth()) {
+                }) {
                     Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("⚓", fontSize = 28.sp, modifier = Modifier.width(48.dp))
+                        GameBadge(R.drawable.game_harbor)
                         Column(Modifier.weight(1f)) {
                             Text(if (launching) "正在装船…" else "风屿商行", style = MaterialTheme.typography.titleMedium)
-                            Text("海岛贸易 · 接委托、换新船，十八天振兴商行", style = MaterialTheme.typography.bodySmall)
+                            Text("接委托、换新船，18 天振兴商行", style = MaterialTheme.typography.bodySmall)
                         }
-                        Text("出航 ›", color = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("出航 ›", color = if (isDarkSurface) Color(0xFF79E3E9) else Color(0xFF006174),
+                            style = MaterialTheme.typography.labelLarge)
                     }
                 }
             }
             items(com.jack.ai.data.games.BuiltinGame.entries.toList(), key = { it.convId }) { game ->
-                Card(onClick = { open = vm.ensureGame(game) }, modifier = Modifier.fillMaxWidth()) {
+                ToolCard(tint = Color(0xFF9771FA), onClick = { open = AppLaunch(vm.ensureGame(game), it) }) {
                     Row(Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("♠", fontSize = 28.sp, modifier = Modifier.width(40.dp), textAlign = TextAlign.Center)
-                        Spacer(Modifier.width(8.dp))
+                        GameBadge(R.drawable.game_cards)
                         Column(Modifier.weight(1f)) {
                             Text(game.title, style = MaterialTheme.typography.titleMedium)
                             Text(game.blurb, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -169,7 +172,7 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
                     color = MaterialTheme.colorScheme.outline, style = MaterialTheme.typography.bodyMedium)
             }
             items(games, key = { it.absolutePath }) { f ->
-                Card(onClick = { open = f }, modifier = Modifier.fillMaxWidth()) {
+                ToolCard(tint = MaterialTheme.colorScheme.tertiary, onClick = { open = AppLaunch(f, it) }) {
                     Row(Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(com.jack.ai.data.MiniApps.title(f), Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
                         var menu by remember { mutableStateOf(false) }
@@ -194,7 +197,7 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
             }
         }
     }
-    open?.let { f -> AppViewer(f) { open = null; refresh++ } }
+    open?.let { AppViewerResult(it.file, it.options) { open = null; refresh++ } }
     resetting?.let { game ->
         AlertDialog(
             onDismissRequest = { resetting = null },
@@ -232,6 +235,12 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
             dismissButton = { TextButton(onClick = { asking = false }) { Text("取消") } },
         )
     }
+}
+
+@Composable
+private fun GameBadge(icon: Int) {
+    androidx.compose.foundation.Image(painterResource(icon), null, Modifier.size(42.dp).clip(RoundedCornerShape(13.dp)))
+    Spacer(Modifier.width(12.dp))
 }
 
 @Composable

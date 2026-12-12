@@ -43,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -386,6 +387,9 @@ fun AppCard(f: GeneratedFile, onFix: ((String) -> Unit)?) {
     val colors = MaterialTheme.colorScheme
     val file = File(f.path)
     var full by remember { mutableStateOf(false) }
+    val origin = rememberAppOrigin()
+    var options by remember { mutableStateOf<androidx.core.app.ActivityOptionsCompat?>(null) }
+    fun expand() { options = origin?.options(); full = true }
     var error by remember(f.path) { mutableStateOf<String?>(null) }
     // 改过文件或者全屏里用过之后重新加载，显示最新的内容和数据
     var reload by remember { mutableIntStateOf(0) }
@@ -397,19 +401,19 @@ fun AppCard(f: GeneratedFile, onFix: ((String) -> Unit)?) {
         shape = Radii.m,
         color = colors.surfaceContainerLowest,
         border = androidx.compose.foundation.BorderStroke(1.dp, colors.outlineVariant),
-        modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+        modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth().onGloballyPositioned { origin?.coordinates = it },
     ) {
         Column {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 14.dp, end = 4.dp)) {
                 Text(f.name.removeSuffix(".html"), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
-                TextButton(onClick = { full = true }) { Text("全屏") }
+                TextButton(onClick = ::expand) { Text("全屏") }
                 TextButton(onClick = { shareFile(ctx, f) }) { Text("分享") }
             }
             val game by produceState<Boolean?>(null, f.path, reload) {
                 value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { runCatching { MiniApps.game(file) }.getOrDefault(true) }
             }
-            if (game == true) TextButton(onClick = { full = true }) { Text("进入游戏 →") }
+            if (game == true) TextButton(onClick = ::expand) { Text("进入游戏 →") }
             if (game == false && !full) key(f.path, file.lastModified(), reload) {
                 AppWebView(file, Modifier.padding(horizontal = 4.dp), onError = { error = it })
             }
@@ -426,7 +430,7 @@ fun AppCard(f: GeneratedFile, onFix: ((String) -> Unit)?) {
             Spacer(Modifier.size(6.dp))
         }
     }
-    if (full) AppViewer(file) { full = false; reload++ }
+    if (full) AppViewerResult(file, options) { full = false; reload++ }
 }
 
 /**
@@ -439,13 +443,13 @@ fun AppViewer(file: File, onDismiss: () -> Unit) {
 }
 
 @Composable
-internal fun AppViewerResult(file: File, onDismiss: (Boolean) -> Unit) {
+internal fun AppViewerResult(file: File, options: androidx.core.app.ActivityOptionsCompat? = null, onDismiss: (Boolean) -> Unit) {
     val ctx = LocalContext.current
     val dismiss by androidx.compose.runtime.rememberUpdatedState(onDismiss)
     val launcher = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(),
     ) { dismiss(it.resultCode == android.app.Activity.RESULT_OK) }
     androidx.compose.runtime.LaunchedEffect(file.absolutePath) {
-        runCatching { launcher.launch(MiniAppActivity.viewIntent(ctx, file)) }.onFailure { dismiss(false) }
+        runCatching { launcher.launch(MiniAppActivity.viewIntent(ctx, file), options) }.onFailure { dismiss(false) }
     }
 }
