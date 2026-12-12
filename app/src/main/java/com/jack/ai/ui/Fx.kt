@@ -241,9 +241,9 @@ fun Modifier.launchIn(): Modifier = composed {
     val rich = richFx()
     val off = reduceMotion()
     val p = remember { Animatable(if (off) 1f else 0f) }
-    val risePx = with(LocalDensity.current) { (if (rich) 44 else 28).dp.toPx() }
+    val risePx = with(LocalDensity.current) { (if (rich) 32 else 28).dp.toPx() }
     LaunchedEffect(Unit) {
-        if (p.value < 1f) p.animateTo(1f, if (rich) spring(dampingRatio = 0.62f, stiffness = 340f) else spring(dampingRatio = 0.85f, stiffness = 420f))
+        if (p.value < 1f) p.animateTo(1f, if (rich) spring(dampingRatio = 0.74f, stiffness = 400f) else spring(dampingRatio = 0.85f, stiffness = 420f))
     }
     graphicsLayer {
         val v = p.value
@@ -251,7 +251,7 @@ fun Modifier.launchIn(): Modifier = composed {
         translationY = (1f - v) * risePx
         if (rich) {
             transformOrigin = TransformOrigin(1f, 1f)
-            val s = 0.72f + 0.28f * v
+            val s = 0.86f + 0.14f * v
             scaleX = s; scaleY = s
         }
     }
@@ -265,14 +265,14 @@ fun Modifier.focusIn(rise: Int = 10): Modifier = composed {
     val off = reduceMotion()
     val p = remember { Animatable(if (off) 1f else 0f) }
     val risePx = with(LocalDensity.current) { rise.dp.toPx() }
-    val blurPx = with(LocalDensity.current) { 14.dp.toPx() }
-    LaunchedEffect(Unit) { if (p.value < 1f) p.animateTo(1f, tween(if (rich) 560 else 320, easing = FastOutSlowInEasing)) }
+    val blurPx = with(LocalDensity.current) { 6.dp.toPx() }
+    LaunchedEffect(Unit) { if (p.value < 1f) p.animateTo(1f, tween(if (rich) 320 else 240, easing = FastOutSlowInEasing)) }
     graphicsLayer {
         val v = p.value
         alpha = v.coerceIn(0f, 1f)
         translationY = (1f - v) * risePx
         renderEffect = if (rich && v < 0.999f && Build.VERSION.SDK_INT >= 31) {
-            val r = (1f - v) * blurPx
+            val r = (1f - v) * (1f - v) * blurPx
             if (r > 0.5f) BlurEffect(r, r, TileMode.Decal) else null
         } else null
     }

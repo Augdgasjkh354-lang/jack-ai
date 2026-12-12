@@ -646,7 +646,9 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                     // 刚发出去、刚开始回的消息：自己的从输入框那边弹着「射」上来，Kavi 的从虚到实「对焦」出来；
                     // 打开对话时已有的、滑出去再滑回来的都不播
                     val fresh = remember { msg.id !in seen }.also { seen += msg.id }
-                    Box(Modifier.animateItem().then(if (!fresh) Modifier else if (msg.role == "user") Modifier.launchIn() else Modifier.focusIn())) {
+                    // 入场只用消息自己的动画，列表仍负责移动和移除。
+                    val motion = if (!fresh) Modifier else if (msg.role == "user") Modifier.launchIn() else Modifier.focusIn()
+                    Box(Modifier.animateItem(fadeInSpec = null).then(motion)) {
                         if (msg.role == "user") {
                             UserBubble(msg, onDelete = { vm.deleteFrom(msg.id).let { if (it > 0) onDeleted(it) } }, onEdit = { onEdit(msg) },
                                 editing = msg.id == editingId, onSwitch = { k -> vm.switchBranch(msg.id, k) })

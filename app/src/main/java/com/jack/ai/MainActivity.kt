@@ -464,11 +464,13 @@ class MainActivity : FragmentActivity() {
                         )
                     }
                 }
+                val richMotion = com.jack.ai.ui.richFx()
                 androidx.compose.animation.AnimatedContent(
                     targetState = top,
                     transitionSpec = {
-                        if (jump) androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(220)) togetherWith
-                            androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(160))
+                        if (!richMotion) androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(160)) togetherWith
+                            androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120))
+                        else if (jump) com.jack.ai.ui.tabTransition()
                         else com.jack.ai.ui.pageTransition(forward, stack.size)
                     },
                     modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),

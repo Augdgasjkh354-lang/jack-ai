@@ -92,6 +92,7 @@ import kotlinx.coroutines.flow.debounce
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.togetherWith
@@ -328,6 +329,10 @@ private fun DanmakuLane(
     Box(Modifier.fillMaxWidth().clipToBounds()
         .graphicsLayer { compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen }
         .drawWithContent {
+            // 软件画布不保证图层隔离，单独保存轨道，避免遮罩把下方的深色背景也擦掉。
+            val canvas = drawContext.canvas
+            val software = !canvas.nativeCanvas.isHardwareAccelerated
+            if (software) canvas.saveLayer(androidx.compose.ui.geometry.Rect(androidx.compose.ui.geometry.Offset.Zero, size), androidx.compose.ui.graphics.Paint())
             drawContent()
             val w = size.width
             if (w > 2 * (inset + edge)) drawRect(
@@ -337,6 +342,7 @@ private fun DanmakuLane(
                 ),
                 blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
             )
+            if (software) canvas.restore()
         }
         .pointerInput(Unit) {
             // 左右拖这一行：超过手指抖动的距离才算拖，没超过还是点击

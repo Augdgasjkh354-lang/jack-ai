@@ -169,25 +169,33 @@ object Motion {
     const val PAGE = 280
 }
 
+/** 同级页面从底栏上方轻轻展开，底栏中心留在原位。 */
+internal fun tabTransition(): ContentTransform {
+    val anchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
+    return (fadeIn(tween(190, delayMillis = 45)) +
+        scaleIn(tween(260), initialScale = 0.982f, transformOrigin = anchor)) togetherWith
+        (fadeOut(tween(125)) + scaleOut(tween(160), targetScale = 0.99f, transformOrigin = anchor))
+}
+
 /**
  * 整页切换：进一页时新页从右边弹着滑进来、淡入，旧页往后沉（缩小一点、变淡），像一张张纸叠上去；返回时反过来，
  * 上面那页滑走，下面那页从后面浮回来。位移用弹簧，切到一半又返回也接得上。[depth] 是切过去以后的页数，越深的页叠得越上面。
  */
 fun pageTransition(forward: Boolean, depth: Int = 0): ContentTransform {
-    val move = spring<IntOffset>(dampingRatio = 0.86f, stiffness = 420f, visibilityThreshold = IntOffset(1, 1))
-    val fade = tween<Float>(Motion.PAGE)
-    val quick = tween<Float>(Motion.NORMAL)
+    val move = spring<IntOffset>(dampingRatio = 0.95f, stiffness = 480f, visibilityThreshold = IntOffset(1, 1))
+    val fade = tween<Float>(210)
+    val quick = tween<Float>(170)
     val sink = spring<Float>(dampingRatio = 1f, stiffness = 420f)
     return if (forward) {
         ContentTransform(
-            slideInHorizontally(move) { it / 4 } + fadeIn(fade),
-            scaleOut(sink, targetScale = 0.94f) + fadeOut(quick),
+            slideInHorizontally(move) { it / 5 } + fadeIn(fade),
+            slideOutHorizontally(move) { -it / 18 } + scaleOut(sink, targetScale = 0.97f) + fadeOut(quick),
             targetContentZIndex = depth.toFloat(),
         )
     } else {
         ContentTransform(
-            scaleIn(sink, initialScale = 0.94f) + fadeIn(fade),
-            slideOutHorizontally(move) { it / 4 } + fadeOut(quick),
+            slideInHorizontally(move) { -it / 18 } + scaleIn(sink, initialScale = 0.97f) + fadeIn(fade),
+            slideOutHorizontally(move) { it / 5 } + fadeOut(quick),
             // 按层数叠：返回时被关掉的那页（更深一层）在上面滑走，下面那页从后面浮上来
             targetContentZIndex = depth.toFloat(),
         )
@@ -394,8 +402,22 @@ fun GlassSource(state: dev.chrisbanes.haze.HazeState, modifier: Modifier = Modif
 fun Modifier.glass(shape: Shape): Modifier = composed {
     val haze = LocalGlass.current?.takeIf { GlassConfig.blur }
     val clipped = clip(shape)
-    (if (haze != null) clipped.hazeEffect(haze, glassStyle()) else clipped.background(glassFill))
-        .border(0.8.dp, glassEdge(), shape)
+    val base = if (haze != null) clipped.hazeEffect(haze, glassStyle()) else clipped.background(glassFill)
+    if (!richFx()) return@composed base.border(0.8.dp, glassEdge(), shape)
+    // 高光在文字下方，只铺一层渐变，不额外采样背后的内容。
+    val dark = isDarkSurface
+    val sheen = Brush.verticalGradient(
+        0f to Color.White.copy(alpha = if (dark) 0.085f else 0.38f),
+        0.44f to Color.Transparent,
+        1f to MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.035f else 0.045f),
+    )
+    val rim = Brush.linearGradient(listOf(
+        Color.White.copy(alpha = if (dark) 0.34f else 0.90f),
+        Color.White.copy(alpha = if (dark) 0.08f else 0.42f),
+        Color.Black.copy(alpha = if (dark) 0.12f else 0.10f),
+        Color.White.copy(alpha = if (dark) 0.19f else 0.62f),
+    ))
+    base.background(sheen).border(0.8.dp, rim, shape)
 }
 
 /**
@@ -406,8 +428,10 @@ fun Modifier.glassBar(top: Boolean): Modifier = composed {
     val bg = MaterialTheme.colorScheme.background
     val haze = LocalGlass.current?.takeIf { GlassConfig.blur }
         // 没有模糊时退成一条从底色渐渐变透明的渐变，标题和消息照样不叠在一起
-        ?: return@composed background(Brush.verticalGradient(
-            if (top) listOf(bg, bg.copy(alpha = 0.92f), bg.copy(alpha = 0f)) else listOf(bg.copy(alpha = 0f), bg.copy(alpha = 0.92f), bg)))
+        ?: return@composed background(
+            if (top) Brush.verticalGradient(0f to bg, 0.78f to bg, 1f to bg.copy(alpha = 0f))
+            else Brush.verticalGradient(0f to bg.copy(alpha = 0f), 0.22f to bg, 1f to bg)
+        )
     hazeEffect(haze, barStyle()) {
         progressive = dev.chrisbanes.haze.HazeProgressive.verticalGradient(
             startIntensity = if (top) 1f else 0f, endIntensity = if (top) 0f else 1f,

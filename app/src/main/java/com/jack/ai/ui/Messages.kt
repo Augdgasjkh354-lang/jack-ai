@@ -68,7 +68,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -162,11 +164,22 @@ fun UserBubble(msg: ChatMessage, onDelete: () -> Unit, onEdit: (() -> Unit)? = n
                 tinted -> MaterialTheme.colorScheme.primary
                 else -> MaterialTheme.colorScheme.surfaceContainerHigh
             }
+            // 菜单打开时托起选中的气泡，不改变列表里的占位。
+            val rich = richFx()
+            val lift by androidx.compose.animation.core.animateFloatAsState(
+                if (menu && rich) 1f else 0f, Springs.fastSpatial(), label = "bubbleLift",
+            )
             Surface(
                 color = bubble,
                 shape = Radii.bubbleMine,
                 modifier = Modifier
                     .widthIn(max = 320.dp)
+                    .graphicsLayer {
+                        val amount = lift.coerceIn(0f, 1f)
+                        translationY = -3.dp.toPx() * amount
+                        shadowElevation = 8.dp.toPx() * amount
+                        shape = Radii.bubbleMine
+                    }
                     .animateContentSize(Springs.defaultSpatial())
                     .clip(Radii.bubbleMine)
                     .then(if (tinted && !editing) Modifier else Modifier.hairline(Radii.bubbleMine))
@@ -178,7 +191,10 @@ fun UserBubble(msg: ChatMessage, onDelete: () -> Unit, onEdit: (() -> Unit)? = n
             ) {
                 // 开头引用了 Kavi 的话：引用单独一块、淡一点显示在上面，下面才是自己写的
                 val (quoted, body) = remember(msg.content) { splitQuote(msg.content) }
-                Box {
+                val highlight = if (rich && tinted && !editing) Modifier.background(
+                    Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.09f), Color.Transparent))
+                ) else Modifier
+                Box(highlight) {
                     Column(Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
                     if (quoted != null) QuoteText(quoted, LocalContentColor.current.copy(alpha = 0.75f), Modifier.padding(bottom = if (body.isEmpty()) 0.dp else 8.dp), maxLines = 3)
                     if (body.isNotEmpty() || quoted == null) Text(
