@@ -56,7 +56,7 @@ class TaskCenterTest {
         val actions = mutableListOf<String>()
         rule.setContent {
             JackTheme(ThemeMode.DARK, richFx = false) {
-                TaskCenter(state, state.taskOverview(emptySet()), { actions += it }, {}, {}, {}, { actions += "复习" }, { actions += "提醒" })
+                TaskCenter(state, state.taskOverview(emptySet()), { actions += it; true }, {}, {}, {}, { actions += "复习" }, { actions += "提醒" })
             }
         }
         rule.onNodeWithText("今日回顾").performClick()

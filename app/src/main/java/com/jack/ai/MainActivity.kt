@@ -451,7 +451,7 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                         Screen.Routines -> RoutinesScreen(vm = vm, state = state, onBack = back, onOpenWorkflows = { stack.add(Screen.Workflows) },
-                            onOpenChat = { id -> if (vm.openSavedConversation(id)) stack.clear() },
+                            onOpenChat = { id -> vm.openSavedConversation(id).also { if (it) stack.clear() } },
                             onOpenReview = { stack.add(Screen.Review) })
                         Screen.Workflows -> com.jack.ai.ui.WorkflowsScreen(onBack = back)
                         Screen.Library -> LibraryScreen(vm = vm, state = state, onBack = back)

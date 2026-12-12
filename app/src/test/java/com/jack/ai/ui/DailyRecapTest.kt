@@ -31,6 +31,26 @@ class DailyRecapTest {
         assertFalse(recap.toString().contains("秘密"))
     }
 
+    @Test fun todayFilesUseTheLatestAnswerAndRecheckTheSourceBeforeOpening() {
+        val file = GeneratedFile("周报.pdf", "/a/周报.pdf", "application/pdf")
+        val other = file.copy(path = "/b/周报.pdf")
+        val project = Project(id = "p", name = "周报")
+        val old = ChatMessage(id = "old", role = "assistant", createdAt = now - 1, files = listOf(file, other))
+        val recent = old.copy(id = "recent", createdAt = now, files = listOf(file))
+        val chat = Conversation(id = "w", projectId = "p", messages = listOf(old, recent))
+        val state = UiState(projects = listOf(project), conversations = listOf(chat))
+        val sources = state.dailyRecap(emptyList(), now).files
+        assertEquals(listOf("recent", "old"), sources.map { it.messageId })
+        assertEquals(listOf(file, other), sources.map { it.resolve(state) })
+        val ref = sources.first()
+        fun changed(vararg files: GeneratedFile) =
+            state.copy(conversations = listOf(chat.copy(messages = listOf(recent.copy(files = files.toList())))))
+        assertEquals(file, ref.resolve(changed(other, file)))
+        assertNull(ref.resolve(changed(other)))
+        assertNull(ref.resolve(state.copy(conversations = listOf(chat.copy(messages = listOf(old))))))
+        assertNull(ref.resolve(state.copy(projects = listOf(project.copy(isolated = true)))))
+    }
+
     @Test fun distinguishesTodaysNextPlansAndLastRunsAndLeavesOldTitlesInTheOriginalList() {
         val r = Routine(id = "a", title = "周报", kind = "task", hour = 15, minute = 0, repeat = "daily",
             sourceProjects = emptySet(), convId = "result")

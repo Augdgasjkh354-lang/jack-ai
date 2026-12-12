@@ -69,12 +69,13 @@ internal fun TaskSheet(onDismiss: () -> Unit, content: @Composable ColumnScope.(
 }
 
 @Composable
-internal fun TaskCenter(state: UiState, tasks: TaskOverview, onOpen: (String) -> Unit, onDismiss: () -> Unit,
-                        onRemote: () -> Unit, onDownloads: () -> Unit, onReview: () -> Unit, onRoutines: () -> Unit) {
+internal fun TaskCenter(state: UiState, tasks: TaskOverview, onOpen: (String) -> Boolean, onDismiss: () -> Unit,
+                        onRemote: () -> Unit, onDownloads: () -> Unit, onReview: () -> Unit, onRoutines: () -> Unit,
+                        latest: () -> UiState = { state }) {
     var today by remember { mutableStateOf(false) }
     TaskSheet(onDismiss) {
-        if (today) DailyRecapPage(state, onOpen, onReview, onRoutines, onDismiss, onBack = { today = false })
-        else TaskList(tasks, state.otherTasks(tasks), state.currentId, onOpen, onDismiss, onRemote, onDownloads) { today = true }
+        if (today) DailyRecapPage(state, latest, onOpen, onReview, onRoutines, onDismiss, onBack = { today = false })
+        else TaskList(tasks, state.otherTasks(tasks), state.currentId, { onOpen(it) }, onDismiss, onRemote, onDownloads) { today = true }
     }
 }
 

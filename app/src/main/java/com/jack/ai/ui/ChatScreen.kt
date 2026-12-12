@@ -429,7 +429,7 @@ internal fun ChatScreen(
             scope.launch { drawerState.close() }
             next()
         }
-        TaskCenter(state, tasks, onOpen = { id -> if (vm.openSavedConversation(id)) leaveTasks() },
+        TaskCenter(state, tasks, latest = { vm.state.value }, onOpen = { id -> vm.openSavedConversation(id).also { if (it) leaveTasks() } },
             onDismiss = { showTasks = false }, onRemote = { leaveTasks { onOpenSettingsPage("REMOTE") } },
             onDownloads = { leaveTasks(onOpenDownloads) }, onReview = { leaveTasks(onOpenReview) },
             onRoutines = { leaveTasks(onOpenRoutines) })
@@ -638,7 +638,7 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
     }
     val models = settings?.modelChoices().orEmpty()
     val seen = remember(conv.id) { conv.messages.mapTo(HashSet()) { it.id } }
-    // 从搜索点进来：等回到底部那一下过去，再滚到命中的那条，停在那里不跟着往下走
+    // 从搜索或今日文件点进来：等回到底部那一下过去，再滚到命中的那条，停在那里不跟着往下走
     val jump = ChatJump.target?.takeIf { it.first == conv.id }
     LaunchedEffect(conv.id, jump) {
         val id = jump?.second ?: return@LaunchedEffect
@@ -789,7 +789,7 @@ internal object ChatFocus {
     var prefill by mutableStateOf<String?>(null)
 }
 
-/** 打开对话后要滚到的那条消息（侧边栏搜索点进来时设），用一次就清掉。 */
+/** 打开对话后要滚到的那条消息（侧边栏搜索、今日文件），用一次就清掉。 */
 internal object ChatJump {
     /** (对话 id, 消息 id) */
     var target by mutableStateOf<Pair<String, String>?>(null)

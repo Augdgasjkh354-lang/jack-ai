@@ -79,13 +79,13 @@ private const val MORNING_PROMPT = "给我写一段早安问候：1. 今天的�
 @Composable
 fun RoutinesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenWorkflows: () -> Unit = {},
                    /** 打开任务、监控结果所在的那个对话。 */
-                   onOpenChat: (String) -> Unit = {}, onOpenReview: () -> Unit = {}) {
+                   onOpenChat: (String) -> Boolean = { false }, onOpenReview: () -> Unit = {}) {
     val ctx = LocalContext.current
     var showRecap by remember { mutableStateOf(false) }
     if (showRecap && state.confirm == null) {
         val close = { showRecap = false }
         TaskSheet(close) {
-            DailyRecapPage(state, onOpenChat, onReview = { close(); onOpenReview() }, onRoutines = close, onDismiss = close)
+            DailyRecapPage(state, { vm.state.value }, onOpenChat, onReview = { close(); onOpenReview() }, onRoutines = close, onDismiss = close)
         }
     }
     var editing by remember { mutableStateOf<Routine?>(null) }
