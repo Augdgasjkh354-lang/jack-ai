@@ -70,7 +70,7 @@ internal fun List<Conversation>.withInbox(items: List<InboxItem>, version: Int):
             ChatMessage(role = "user", content = (if (item.remote) "" else "⏰ ") + item.prompt.ifBlank { item.title },
                 createdAt = item.at).takeUnless { item.aside },
             ChatMessage(id = item.answerId, role = "assistant", content = item.result, model = item.model ?: MODEL_FLASH,
-                files = item.files, appVersion = version, createdAt = item.at + 1),
+                files = item.files, error = item.error, appVersion = version, createdAt = item.at + 1),
         )
         val title = if (item.aside) item.title else (if (item.remote) "📱 " else "⏰ ") + item.title
         val c = old ?: Conversation(id = item.convId, title = title, work = item.work)

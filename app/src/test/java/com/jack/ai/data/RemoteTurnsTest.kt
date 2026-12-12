@@ -47,7 +47,7 @@ class RemoteTurnsTest {
 
     @Test fun inboxReplaysRetainActualModelModeAndOneAnswer() {
         val chat = InboxItem("remote", "remote-c", "对话", "问", "答", remote = true, remoteMode = "chat", model = "custom")
-        val work = chat.copy(convId = "remote-w", answerId = "a2", remoteMode = "work", work = true)
+        val work = chat.copy(convId = "remote-w", answerId = "a2", remoteMode = "work", work = true, error = "网络中断")
         val initial = listOf(Conversation(id = work.convId))
         val once = initial.withInbox(listOf(chat, work), 10)
         assertEquals(once, once.withInbox(listOf(chat, work), 11))
@@ -57,5 +57,6 @@ class RemoteTurnsTest {
         assertEquals("work", w.remoteMode)
         assertEquals(listOf("问", "答"), w.messages.map { it.content })
         assertEquals("custom", w.messages.last().model)
+        assertEquals("网络中断", w.messages.last().error)
     }
 }

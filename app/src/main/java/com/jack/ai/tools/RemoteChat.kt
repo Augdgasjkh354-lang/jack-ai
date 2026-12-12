@@ -212,10 +212,11 @@ object RemoteChat {
                 if (!store.stillConnected(s)) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
             }
             if (uploaded.size < made.size) notices += "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。"
-            val body = agent.content.toString().ifBlank { agent.lastRound } +
+            val content = agent.content.toString().ifBlank { agent.lastRound } +
                 (if (stopped) "\n\n（已停止）" else "") +
-                (error?.let { "\n\n出错了：$it" } ?: "") +
                 (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
+            // 网页只有一块正文。手机端单独显示错误，今日回顾也能识别未完成的回答。
+            val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
             runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
                 actualKey?.let(catalog::receipt)) }
             val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
@@ -226,7 +227,7 @@ object RemoteChat {
             saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()))
             // App 里也能看到这一轮
             store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
-                result = body, files = files, remote = true, answerId = answer.id, model = answer.model,
+                result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
                 work = conv.work, remoteMode = conv.remoteMode))
             withContext(Dispatchers.Main) {
                 if (com.jack.ai.MainActivity.visible) (ctx.applicationContext as KaviApp).chatViewModel.mergeInbox()

@@ -115,6 +115,8 @@ data class InboxItem(
     val answerId: String = newId(),
     val model: String? = null,
     val remoteMode: String? = null,
+    /** 出错时保留部分正文，和手机上直接发的消息一样单独显示错误。 */
+    val error: String? = null,
 )
 
 val REPEAT_LABELS = linkedMapOf("none" to "只一次", "daily" to "每天", "weekdays" to "工作日", "weekly" to "每周")
