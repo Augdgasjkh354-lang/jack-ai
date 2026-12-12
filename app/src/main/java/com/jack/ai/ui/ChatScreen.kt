@@ -422,20 +422,17 @@ internal fun ChatScreen(
         }
     }
     // 确认仍由原弹窗按顺序处理，任务面板不盖住它。
-    if (showTasks && state.confirm == null) TaskCenter(state, tasks, onOpen = { id ->
-        if (vm.openSavedConversation(ctx, id)) {
+    if (showTasks && state.confirm == null) {
+        fun leaveTasks(next: () -> Unit = {}) {
             showTasks = false
             scope.launch { drawerState.close() }
+            next()
         }
-    }, onDismiss = { showTasks = false }, onRemote = {
-        showTasks = false
-        scope.launch { drawerState.close() }
-        onOpenSettingsPage("REMOTE")
-    }, onDownloads = {
-        showTasks = false
-        scope.launch { drawerState.close() }
-        onOpenDownloads()
-    })
+        TaskCenter(state, tasks, onOpen = { id -> if (vm.openSavedConversation(ctx, id)) leaveTasks() },
+            onDismiss = { showTasks = false }, onRemote = { leaveTasks { onOpenSettingsPage("REMOTE") } },
+            onDownloads = { leaveTasks(onOpenDownloads) }, onReview = { leaveTasks(onOpenReview) },
+            onRoutines = { leaveTasks(onOpenRoutines) })
+    }
     memoryOf?.let { c -> ConversationMemoryDialog(vm, c) { memoryOf = null } }
     if (showFiles && conv != null) {
         FilesSheet(vm, conv, inProject = conv.projectId != null, onDismiss = { showFiles = false })

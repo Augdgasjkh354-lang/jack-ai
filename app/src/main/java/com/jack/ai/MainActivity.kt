@@ -53,6 +53,7 @@ import com.jack.ai.ui.ProjectScreen
 import com.jack.ai.ui.RenameDialog
 import com.jack.ai.ui.ReviewScreen
 import com.jack.ai.ui.RoutinesScreen
+import com.jack.ai.ui.openSavedConversation
 import com.jack.ai.ui.SettingsScreen
 import com.jack.ai.ui.SkillsScreen
 import com.jack.ai.ui.UsageScreen
@@ -451,7 +452,8 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                         Screen.Routines -> RoutinesScreen(vm = vm, state = state, onBack = back, onOpenWorkflows = { stack.add(Screen.Workflows) },
-                            onOpenChat = { id -> vm.select(id); stack.clear() })
+                            onOpenChat = { id -> if (vm.openSavedConversation(this@MainActivity, id)) stack.clear() },
+                            onOpenReview = { stack.add(Screen.Review) })
                         Screen.Workflows -> com.jack.ai.ui.WorkflowsScreen(onBack = back)
                         Screen.Library -> LibraryScreen(vm = vm, state = state, onBack = back)
                         Screen.Tables -> TablesScreen(onBack = back)

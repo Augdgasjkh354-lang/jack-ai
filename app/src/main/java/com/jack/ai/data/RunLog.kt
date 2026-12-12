@@ -44,8 +44,8 @@ data class RunRecord(
     /** 「running」超过 30 分钟还没结束：多半是进程被系统杀了。 */
     fun interrupted(now: Long = System.currentTimeMillis()) = status == "running" && now - startedAt > 30 * 60_000L
 
-    fun statusText(): String = when {
-        interrupted() -> "中途被打断（App 可能被系统关掉了）"
+    fun statusText(now: Long = System.currentTimeMillis()): String = when {
+        interrupted(now) -> "中途被打断（App 可能被系统关掉了）"
         status == "running" -> "正在跑"
         status == "ok" -> if (kind == "watch") "条件满足了" else "完成"
         status == "not_met" -> "查过了，条件还没满足"

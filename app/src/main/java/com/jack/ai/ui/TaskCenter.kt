@@ -18,7 +18,10 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,25 +62,33 @@ internal fun TaskPill(tasks: TaskOverview, compact: Boolean, onOpen: () -> Unit)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun TaskCenter(state: UiState, tasks: TaskOverview, onOpen: (String) -> Unit, onDismiss: () -> Unit,
-                        onRemote: () -> Unit, onDownloads: () -> Unit) {
+internal fun TaskSheet(onDismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, shape = Radii.sheetTop,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        containerColor = MaterialTheme.colorScheme.background) {
-        TaskList(tasks, state.otherTasks(tasks), state.currentId, onOpen, onDismiss, onRemote, onDownloads)
+        containerColor = MaterialTheme.colorScheme.background, content = content)
+}
+
+@Composable
+internal fun TaskCenter(state: UiState, tasks: TaskOverview, onOpen: (String) -> Unit, onDismiss: () -> Unit,
+                        onRemote: () -> Unit, onDownloads: () -> Unit, onReview: () -> Unit, onRoutines: () -> Unit) {
+    var today by remember { mutableStateOf(false) }
+    TaskSheet(onDismiss) {
+        if (today) DailyRecapPage(state, onOpen, onReview, onRoutines, onDismiss, onBack = { today = false })
+        else TaskList(tasks, state.otherTasks(tasks), state.currentId, onOpen, onDismiss, onRemote, onDownloads) { today = true }
     }
 }
 
 @Composable
 internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, currentId: String?,
                       onOpen: (String) -> Unit, onDismiss: () -> Unit,
-                      onRemote: () -> Unit = {}, onDownloads: () -> Unit = {}) {
+                      onRemote: () -> Unit = {}, onDownloads: () -> Unit = {}, onToday: () -> Unit = {}) {
     val colors = MaterialTheme.colorScheme
     val recent = others.filter { it.phase == TaskPhase.RECENT }
     val attention = others.filterNot { it.phase == TaskPhase.RECENT }
     Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("任务中心", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            TextButton(onClick = onToday) { Text("今日回顾") }
             IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭任务中心") }
         }
         Text(tasks.summary.ifEmpty { "当前没有进行中的任务" },
@@ -90,11 +101,11 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
             if (tasks.downloads.visible) item { DownloadsRow(tasks.downloads, onDownloads) }
             if (!remoteFirst && tasks.remote.link != RemoteLink.OFF) item { RemoteRow(tasks.remote, onRemote) }
             if (attention.isNotEmpty()) {
-                item { SectionTitle("暂停和待处理") }
+                item { TaskSectionTitle("暂停和待处理") }
                 items(attention, key = { it.id }) { row -> TaskRow(row, row.id == currentId, onOpen) }
             }
             if (recent.isNotEmpty()) {
-                item { SectionTitle("最近的 Work") }
+                item { TaskSectionTitle("最近的 Work") }
                 items(recent, key = { it.id }) { row -> TaskRow(row, row.id == currentId, onOpen) }
             }
             if (tasks.active.isEmpty() && others.isEmpty() && !tasks.downloads.visible && tasks.remote.link == RemoteLink.OFF) item {
@@ -110,7 +121,7 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
 }
 
 @Composable
-private fun SectionTitle(title: String) {
+internal fun TaskSectionTitle(title: String) {
     Text(title, Modifier.padding(top = 12.dp, start = 4.dp, bottom = 2.dp),
         style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
@@ -176,7 +187,7 @@ private fun DownloadsRow(downloads: DownloadCounts, onOpen: () -> Unit) {
 }
 
 @Composable
-private fun TaskCard(icon: androidx.compose.ui.graphics.vector.ImageVector, hue: Hue, label: String, title: String,
+internal fun TaskCard(icon: androidx.compose.ui.graphics.vector.ImageVector, hue: Hue, label: String, title: String,
                      detail: String, action: String, onOpen: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().clip(Radii.l).background(raisedColor)

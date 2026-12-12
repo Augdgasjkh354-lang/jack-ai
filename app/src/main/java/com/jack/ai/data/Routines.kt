@@ -89,6 +89,8 @@ data class Routine(
     /** 接着盯时：上次提醒的时间、一共提醒了几次。 */
     val lastFiredAt: Long = 0,
     val fired: Int = 0,
+    /** 创建或修改过这条安排的项目。旧版没有记录，回顾只列时间和类型。 */
+    val sourceProjects: Set<String>? = null,
 )
 
 /** 后台任务的结果，等 App 打开时并入对应的对话。 */

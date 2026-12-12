@@ -5,6 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import com.jack.ai.UiState
 import com.jack.ai.api.BrowserDownload
@@ -22,6 +25,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -43,6 +47,26 @@ class TaskCenterTest {
         rule.onNodeWithText("最近的 Work").assertExists()
         rule.onNodeWithText("周报").performClick()
         rule.runOnIdle { assertEquals(work.id, opened) }
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun opensLocalRecapAndReturnsToTasksOrTheOriginalConversation() {
+        val c = Conversation(id = "abc", title = "今日笔记", messages = listOf(ChatMessage(role = "assistant", content = "正文")))
+        val state = UiState(conversations = listOf(c))
+        val actions = mutableListOf<String>()
+        rule.setContent {
+            JackTheme(ThemeMode.DARK, richFx = false) {
+                TaskCenter(state, state.taskOverview(emptySet()), { actions += it }, {}, {}, {}, { actions += "复习" }, { actions += "提醒" })
+            }
+        }
+        rule.onNodeWithText("今日回顾").performClick()
+        rule.onNodeWithContentDescription("返回任务中心").performClick()
+        rule.onNodeWithText("今日回顾").performClick()
+        rule.waitUntil(5000) { rule.onAllNodesWithText("待复习").fetchSemanticsNodes().isNotEmpty() }
+        rule.onNodeWithText("待复习").performClick()
+        rule.onNodeWithText("提醒和任务").performScrollTo().performClick()
+        rule.onNodeWithText("今日笔记").performScrollTo().performClick()
+        rule.runOnIdle { assertEquals(listOf("复习", "提醒", c.id), actions) }
     }
 
     @Test fun routesRemoteAndPublicDownloadsWithoutExposingPrivateDownloads() {
