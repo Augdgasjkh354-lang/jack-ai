@@ -112,6 +112,7 @@ fun HistoryDrawer(
     /** 拖动改了「其他」那组的顺序。 */
     onSaveOrder: (List<String>) -> Unit = {},
     drawerState: androidx.compose.material3.DrawerState? = null,
+    tasksButton: @Composable () -> Unit = {},
 ) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     var renaming by remember { mutableStateOf<Conversation?>(null) }
@@ -177,7 +178,8 @@ fun HistoryDrawer(
             ) {
                 LogoMark(32.dp)
                 Spacer(Modifier.size(10.dp))
-                Text("Kavi", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text("Kavi", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1)
+                tasksButton()
             }
             if (query.isNotBlank()) {
                 LazyColumn(Modifier.weight(1f).padding(top = 4.dp)) {

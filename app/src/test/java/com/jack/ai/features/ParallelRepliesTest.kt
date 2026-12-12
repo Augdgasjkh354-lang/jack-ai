@@ -29,16 +29,18 @@ class ParallelRepliesTest {
     fun confirmsQueueUpOneAtATime() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Application
         val core = AppCore(app, Store(app), CoroutineScope(Dispatchers.Unconfined))
-        val a = async { core.confirm("发邮件？", "A", "发送") }
-        val b = async { core.confirm("删文件？", "B", "删除") }
+        val a = async { core.confirm("发邮件？", "A", "发送", convId = "a") }
+        val b = async { core.confirm("删文件？", "B", "删除", convId = "b") }
         yield()
         // 先问先到的那个，后来的排在后面，不把前一个挤掉
         val first = core.state.value.confirm!!
         assertEquals("A", first.body)
+        assertEquals(listOf("a", "b"), core.state.value.confirmations.map { it.convId })
         core.answerConfirm(first.id, true)
         assertTrue(withTimeout(1000) { a.await() })
         val second = core.state.value.confirm!!
         assertEquals("B", second.body)
+        assertEquals("b", second.convId)
         core.answerConfirm(second.id, false)
         assertFalse(withTimeout(1000) { b.await() })
         assertNull(core.state.value.confirm)

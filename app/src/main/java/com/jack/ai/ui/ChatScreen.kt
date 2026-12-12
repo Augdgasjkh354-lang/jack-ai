@@ -111,6 +111,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -227,6 +230,14 @@ fun ChatScreen(
     // 引用的 Kavi 的一段话：放在输入框上面，发出去时带在前面；换了对话就不带了
     var quote by remember(conv?.id) { mutableStateOf<String?>(null) }
     var showFiles by remember { mutableStateOf(false) }
+    var showTasks by remember { mutableStateOf(false) }
+    val goalRuns by com.jack.ai.data.GoalWorker.runningIds.collectAsStateWithLifecycle()
+    val tasks = state.taskOverview(goalRuns)
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun openTasks() {
+        keyboard?.hide()
+        showTasks = true
+    }
     var memoryOf by remember { mutableStateOf<Conversation?>(null) }
     val bg = MaterialTheme.colorScheme.background
     // 眼前这个对话答完了：轻轻震一下（换对话引起的变化不算）
@@ -257,6 +268,7 @@ fun ChatScreen(
         drawerContent = {
             HistoryDrawer(
                 drawerState = drawerState,
+                tasksButton = { TaskPill(tasks, compact = true, onOpen = ::openTasks) },
                 state = state,
                 onNew = { vm.newChat(); focusInput++; scope.launch { drawerState.close() } },
                 onSelect = { vm.select(it); scope.launch { drawerState.close() } },
@@ -390,7 +402,14 @@ fun ChatScreen(
                 SkyBackdrop(Modifier.fillMaxWidth().height(320.dp), conv?.id,
                     empty = conv?.messages.isNullOrEmpty(), streaming = state.streamingHere)
                 if (conv == null || conv.messages.isEmpty()) {
-                    Box(Modifier.padding(padding)) { EmptyState(vm, state, conv, onOpenMemory, onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() }, onOpenGuide = onOpenGuide) }
+                    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.padding(padding)) {
+                        val density = androidx.compose.ui.platform.LocalDensity.current
+                        // 键盘打开、横屏或大字号挤不下时，仍可从侧栏打开。
+                        val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
+                        EmptyState(vm, state, conv, onOpenMemory,
+                            onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
+                            onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.active.isNotEmpty() }, onOpenTasks = ::openTasks)
+                    }
                 } else {
                     MessageList(vm, conv, state.streamingHere, padding, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
                         onOpenSettingsPage = onOpenSettingsPage, settings = state.settings,
@@ -405,6 +424,20 @@ fun ChatScreen(
         }
         }
     }
+    // 确认仍由原弹窗按顺序处理，任务面板不盖住它。
+    if (showTasks && state.confirm == null) TaskCenter(state, tasks, onOpen = { id ->
+        val latest = vm.state.value
+        when {
+            latest.conversations.none { it.id == id } -> Toast.makeText(ctx, "对话已移除", Toast.LENGTH_SHORT).show()
+            id != latest.currentId && (latest.importing || latest.pending.isNotEmpty()) ->
+                Toast.makeText(ctx, "先处理输入框里未发送的附件，再切换对话", Toast.LENGTH_SHORT).show()
+            else -> {
+                showTasks = false
+                if (id != latest.currentId) vm.select(id)
+                scope.launch { drawerState.close() }
+            }
+        }
+    }, onDismiss = { showTasks = false })
     memoryOf?.let { c -> ConversationMemoryDialog(vm, c) { memoryOf = null } }
     if (showFiles && conv != null) {
         FilesSheet(vm, conv, inProject = conv.projectId != null, onDismiss = { showFiles = false })

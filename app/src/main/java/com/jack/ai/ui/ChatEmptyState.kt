@@ -167,6 +167,8 @@ internal fun EmptyState(
     onOpenMemory: () -> Unit,
     onOpenRoutines: () -> Unit = {},
     onOpenGuide: () -> Unit = {},
+    tasks: TaskOverview? = null,
+    onOpenTasks: () -> Unit = {},
 ) {
     val project = state.project(state.currentProjectId)
     val colors = MaterialTheme.colorScheme
@@ -213,6 +215,10 @@ internal fun EmptyState(
             color = colors.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
         )
+        if (tasks != null) {
+            Spacer(Modifier.height(8.dp))
+            TaskPill(tasks, compact = false, onOpen = onOpenTasks)
+        }
         // 新手任务：做到哪了、下一步做什么，点开看全部阶段（项目里不显示）
         if (project == null) {
             Spacer(Modifier.height(16.dp))

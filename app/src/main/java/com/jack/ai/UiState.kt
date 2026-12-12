@@ -72,7 +72,7 @@ import java.io.IOException
 
 /** 一次「执行前确认」：标题、要确认的内容、确认按钮的字。 */
 /** [always]：这一类事能「以后都允许」时，给人看的那句（比如「在微信里点发送」）；null 就只有允许和取消。 */
-data class ConfirmRequest(val id: String, val title: String, val body: String, val action: String, val always: com.jack.ai.data.AllowRule? = null)
+data class ConfirmRequest(val id: String, val title: String, val body: String, val action: String, val always: com.jack.ai.data.AllowRule? = null, val convId: String? = null)
 
 data class UiState(
     val conversations: List<Conversation> = emptyList(),
@@ -110,12 +110,13 @@ data class UiState(
     val kbBusy: String? = null,
     val cards: List<Flashcard> = emptyList(),
     /** 工具执行前等用户确认（比如发邮件），界面弹窗。 */
-    val confirm: ConfirmRequest? = null,
+    val confirmations: List<ConfirmRequest> = emptyList(),
     /** 正在回答的对话（可以好几个同时答）。切去看别的对话不会打断它们。 */
     val streamingIds: Set<String> = emptySet(),
     /** 排队的消息（按对话分开）：回答进行中发的、不插进这一轮，等这一轮做完一条一条当新消息发。只在内存里，App 关了就没了。 */
     val queued: Map<String, List<String>> = emptyMap(),
 ) {
+    val confirm: ConfirmRequest? get() = confirmations.firstOrNull()
     /** 有回答正在进行（不管是哪个对话）。 */
     val streaming: Boolean get() = streamingIds.isNotEmpty()
     /** 当前看着的这个对话正在回答。 */

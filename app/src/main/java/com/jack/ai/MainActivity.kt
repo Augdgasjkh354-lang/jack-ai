@@ -496,14 +496,26 @@ class MainActivity : FragmentActivity() {
                 }
                 // 工具执行前的确认（发邮件之类），在哪个页面都能弹出来
                 state.confirm?.let { req ->
+                    val source = state.conversations.firstOrNull { it.id == req.convId }
+                    val origin = source?.takeIf { it.id != state.currentId || state.streamingIds.size > 1 }?.let {
+                        if (it.projectId != null && state.project(it.projectId)?.isolated != false && it.projectId != state.currentProjectId) "隐私项目对话"
+                        else "对话「${it.title.take(40)}」"
+                    }
                     AlertDialog(
                         onDismissRequest = { vm.answerConfirm(req.id, false) },
                         // 点外面不算「取消」：手指碰一下空白处，Kavi 就当被拒了、白干一场。返回键和「取消」照常拒绝
                         properties = androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false),
                         title = { Text(req.title) },
                         text = {
-                            Text(req.body, Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
-                                style = MaterialTheme.typography.bodyMedium)
+                            androidx.compose.runtime.key(req.id) {
+                                androidx.compose.foundation.layout.Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                                    val remaining = state.confirmations.size - 1
+                                    val caption = listOfNotNull(origin, "另有 $remaining 项待确认".takeIf { remaining > 0 }).joinToString(" · ")
+                                    if (caption.isNotEmpty()) Text(caption, Modifier.padding(bottom = 8.dp),
+                                        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                    Text(req.body, style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
                         },
                         confirmButton = {
                             androidx.compose.foundation.layout.Row {

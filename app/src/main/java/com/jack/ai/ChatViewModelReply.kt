@@ -83,7 +83,7 @@ internal suspend fun ChatViewModel.confirmDuringReply(
         com.jack.ai.data.Routines.notify(getApplication(), nid, "Kavi 等你确认：$title", "「${workTitle.take(20)}」停在这一步，点开回答后接着做。\n" + body.take(200), openChat = convId)
     }
     try {
-        core.confirm(title, (if (_state.value.streamingIds.size > 1) "对话「$workTitle」：\n" else "") + body, action, always)
+        core.confirm(title, body, action, always, convId)
     } finally {
         nag.cancel()
         runCatching { androidx.core.app.NotificationManagerCompat.from(getApplication<Application>()).cancel(nid.hashCode()) }
