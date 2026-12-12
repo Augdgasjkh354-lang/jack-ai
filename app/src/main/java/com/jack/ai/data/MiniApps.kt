@@ -132,15 +132,27 @@ object MiniApps {
 /** 必须先读再写。另一窗口提交后拒绝旧快照，不能靠最后退出者决定进度。 */
 internal class AppSnapshot(private val file: File) {
     private var revision: String? = null
-    fun read(): String = synchronized(lock) {
-        current().also { revision = it }
+    private var closed = false
+
+    fun close() = synchronized(lock) { closed = true; revision = null }
+    fun unreadable() = synchronized(lock) { revision = null }
+    fun read(transform: (String) -> String = { it }): String = synchronized(lock) {
+        check(!closed)
+        // 迁移失败不能把空白状态当成已读，随后自动保存会覆盖原进度。
+        revision = null
+        val raw = current()
+        transform(raw).also { revision = raw }
     }
     fun write(json: String) = synchronized(lock) {
-        require(json.length <= 8_000_000) { "存档过大" }
+        require(json.length <= MAX_CHARS) { "存档过大" }
+        checkNotNull(revision) { "存档未能读取，请先恢复原存档" }
         check(revision == current()) { "另一窗口已保存，请重新打开" }
         SafeFile.writeText(file, json)
         revision = json
     }
     private fun current() = if (file.exists()) SafeFile.readText(file) else ""
-    companion object { private val lock = Any() }
+    companion object {
+        const val MAX_CHARS = 8_000_000
+        private val lock = Any()
+    }
 }

@@ -25,6 +25,18 @@ class MiniAppsTest {
         assertEquals("42", old.read())
     }
 
+    @Test fun failedMigrationAndClosedWindowsCannotAutosaveEmptyState() {
+        val file = File(ctx.filesDir, "存档.json").apply { writeText("[1,2]") }
+        val snapshot = AppSnapshot(file)
+        snapshot.read()
+        assertTrue(runCatching { snapshot.read { JSONObject(it).toString() } }.isFailure)
+        assertTrue(runCatching { snapshot.write("{}") }.isFailure)
+        assertEquals("[1,2]", snapshot.read())
+        snapshot.close()
+        assertTrue(runCatching { snapshot.write("{}") }.isFailure)
+        assertEquals("[1,2]", file.readText())
+    }
+
     @Test fun copySurvivesChatRemovalWithProgressAndPin() {
         val dir = Workspace.dir(ctx, "example").apply { mkdirs() }
         val original = File(dir, "游戏.html").apply { writeText("<head></head>") }

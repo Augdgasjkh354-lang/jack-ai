@@ -2,6 +2,7 @@ package com.jack.ai.data
 
 import android.content.Context
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 import org.json.JSONObject
 
@@ -10,6 +11,7 @@ class AppStudio(val entry: File) {
     val home = entry.parentFile!!.parentFile!!
     private val pointer = File(home, "current")
     private val releases = File(home, "versions")
+    private val saves = File(home, "savepoints")
     private val draft = File(home, "draft")
     private val report = File(home, "check.txt")
     private val stamp = File(home, "revision")
@@ -20,7 +22,8 @@ class AppStudio(val entry: File) {
     val ready get() = draft.isDirectory && revision.isNotEmpty() && passed.takeIf { it.isFile }?.readText() == revision
     val log get() = report.takeIf { it.isFile }?.readText() ?: "尚未运行检查"
     fun source(version: Long = current) = if (version == 0L) entry else File(releases, "$version/${entry.name}")
-    fun versions() = (releases.listFiles().orEmpty().mapNotNull { it.name.toLongOrNull() } + 0L).sortedDescending()
+    fun versions() = (releases.listFiles().orEmpty().mapNotNull { it.name.toLongOrNull() } + 0L)
+        .filter { source(it).isFile }.sortedDescending()
     private fun code(root: File) = root.walkTopDown().onEnter { it == root || !it.name.startsWith(".") }
         .filter { it.isFile && !it.name.startsWith(".") }
     private fun copy(from: File, to: File) {
@@ -32,6 +35,7 @@ class AppStudio(val entry: File) {
     }
     fun prepare() = synchronized(lock) {
         if (!draft.isDirectory) {
+            check(source().isFile) { "正在使用的版本缺少入口，请恢复历史版本" }
             val temp = File(home, ".draft-${UUID.randomUUID()}")
             try {
                 copy(source().parentFile!!, temp)
@@ -40,9 +44,14 @@ class AppStudio(val entry: File) {
             } finally { temp.deleteRecursively() }
         }
     }
-    fun files() = synchronized(lock) {
-        prepare()
-        code(draft).map { it.relativeTo(draft).path }.sorted().toList()
+    /** 只查看版本和存档时，列出正式版文件即可，不必把素材复制到草稿。 */
+    fun files(prepareDraft: Boolean = true) = synchronized(lock) {
+        if (prepareDraft) prepare()
+        val root = if (draft.isDirectory) draft else {
+            check(source().isFile) { "正在使用的版本缺少入口，请恢复历史版本" }
+            source().parentFile!!
+        }
+        code(root).map { it.relativeTo(root).path }.sorted().toList()
     }
     fun summary(): String = synchronized(lock) {
         val list = files()
@@ -130,10 +139,77 @@ class AppStudio(val entry: File) {
         require(id in versions() && source(id).isFile)
         check(home !in opened) { "请先关闭正在运行的正式应用" }
         val data = MiniApps.data(entry)
-        migrate(if (data.exists()) data.readText() else "", id)
+        val raw = if (data.isFile) data.readText() else ""
+        require(migrate(raw, id).length <= AppSnapshot.MAX_CHARS) { "升级后的存档过大，请先精简数据" }
+        keep(raw)
+        val previous = current
         SafeFile.writeText(pointer, id.toString())
-        discard()
+        try {
+            discard()
+        } catch (e: Exception) {
+            SafeFile.writeText(pointer, previous.toString())
+            throw e
+        }
+        prune()
     }
+
+    /** 版本只切代码，找回进度是独立操作。副本放在应用目录，网页访问不到，整机备份会带走。 */
+    internal data class SavePoint(val at: Long, val version: Long, val digest: String) {
+        val name get() = "$at-$version-$digest.json"
+    }
+
+    internal fun savePoints(): List<SavePoint> = synchronized(lock) {
+        saves.listFiles().orEmpty().mapNotNull { file ->
+            val parts = file.nameWithoutExtension.split('-')
+            if (parts.size != 3 || file.extension != "json" || !file.isFile) return@mapNotNull null
+            SavePoint(parts[0].toLongOrNull() ?: return@mapNotNull null,
+                parts[1].toLongOrNull() ?: return@mapNotNull null, parts[2])
+        }.sortedByDescending { it.at }
+    }
+
+    private fun digest(raw: String) = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+        .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
+
+    private fun keep(raw: String) {
+        if (raw.isEmpty()) return
+        val points = savePoints()
+        val hash = digest(raw)
+        if (points.firstOrNull()?.digest == hash) return
+        val at = maxOf(System.currentTimeMillis(), (points.firstOrNull()?.at ?: 0L) + 1)
+        SafeFile.writeText(File(saves, SavePoint(at, current, hash).name), raw)
+    }
+
+    // 写完新进度才清理，磁盘写满时仍能从原副本恢复。
+    private fun prune() {
+        savePoints().drop(3).forEach { File(saves, it.name).delete() }
+    }
+
+    internal fun keepSave() = synchronized(lock) {
+        check(home !in opened) { "请先关闭正在运行的正式应用" }
+        val file = MiniApps.data(entry)
+        check(file.isFile && file.length() > 0) { "应用还没有写入存档" }
+        keep(SafeFile.readText(file))
+        prune()
+    }
+
+    internal fun restoreSave(point: SavePoint) = synchronized(lock) {
+        check(home !in opened) { "请先关闭正在运行的正式应用" }
+        check(point in savePoints()) { "这份存档已移除" }
+        val saved = File(saves, point.name)
+        check(saved.length() in 1..AppSnapshot.MAX_CHARS * 3L) { "存档大小异常" }
+        val raw = SafeFile.readText(saved)
+        check(raw.length <= AppSnapshot.MAX_CHARS && digest(raw) == point.digest) { "存档副本已损坏，当前进度没有改动" }
+        val target = MiniApps.data(entry)
+        if (target.isFile) keep(SafeFile.readText(target))
+        SafeFile.writeText(target, raw)
+        prune()
+    }
+
+    internal fun remove() = synchronized(lock) {
+        check(home !in opened) { "请先关闭正在运行的正式应用" }
+        home.deleteRecursively()
+    }
+
     fun running(open: Boolean) = synchronized(lock) {
         val n = (opened[home] ?: 0) + if (open) 1 else -1
         if (n <= 0) opened.remove(home) else opened[home] = n

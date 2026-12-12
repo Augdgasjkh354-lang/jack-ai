@@ -46,11 +46,12 @@ G.scene('帆船', assets => ({
 | scene(name, init) | 同时运行一个场景，init 同步返回回调对象。切换时调用旧场景 exit，释放资源引用并终止信号。 |
 | step(dt, pad)、draw(t, alpha) | 固定 60 Hz 逻辑步长，dt 为秒，每帧最多追赶 100 毫秒。渲染 t 为动画帧时间戳，单位毫秒。游戏计时优先用 dt。 |
 | pause、resume、trim、exit、button(index) | 处理后台、恢复、内存压力、卸载及手柄按下。需要主动停止自建 Worker，释放自建纹理和缓存。 |
-| assets.image、assets.json、assets.sound | 按应用内相对路径异步加载，返回 Promise。异步完成时先看 assets.signal.aborted。监听器可传同一 signal，切场景后自动解绑。 |
+| assets.image、assets.json、assets.sound | 按应用内相对路径异步加载，返回 Promise。异步完成时先看 assets.signal.aborted。切场景会取消尚未完成的读取，取消时可能返回 null。监听器可传同一 signal，切场景后自动解绑。 |
+| assets.release(path) | 释放本场景用完的指定路径资源，下一次访问会重新加载。收到 trim 可按需释放缓存，不再使用旧的图片对象。 |
 | canvas(node,w,h)、move(body,dt)、touches(a,b) | 逻辑分辨率绘制和 point(event) 坐标转换。位置速度使用 x、y、vx、vy，可加 ax、ay。矩形碰撞使用 x、y、w、h。 |
 | particles(limit) | 创建限制数量的粒子集合，emit(x,y,vx,vy,秒)、step(dt,重力)、draw(ctx,颜色)、clear()。 |
 | play(频率或音频缓冲,秒,音量)、mute(布尔值)、haptic() | 在用户手势后播放音效。最多 12 个并发声音，触觉遵循系统设置。 |
-| saves() | 每个页面只建一个实例。read(id)、write(state,id)、time(id) 默认 auto，手动 1、2、3。写入返回成功与否。四个档位共用 jack.save 整体容量限制，不要与其他整份写入混用。 |
+| saves() | 同一页面的不同场景共享档位表。read(id)、write(state,id)、time(id) 默认 auto，手动 1、2、3。写入返回成功与否。四个档位共用 jack.save 整体容量限制，不要与其他整份写入混用。 |
 | remember(actor,event)、speak(actor,world,fallback) | 角色保留最近八条短事件，跟随游戏状态一起存档。speak 为异步调用，无模型权限时返回离线回答。请由用户主动触发。 |
 | stats()、probe3D() | 查询场景和运行情况。需要测试 WebGL 2 时再创建短期上下文，画三角形并读取像素，随后释放。 |
 

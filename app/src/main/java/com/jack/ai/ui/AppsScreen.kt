@@ -208,18 +208,22 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
     deleting?.let { f ->
         ConfirmDeleteDialog("删除应用？", "「${MiniApps.title(f)}」和它存的数据都会被删掉。", onDismiss = { deleting = null }) {
             deleting = null
-            if (com.jack.ai.data.PinnedPages.rel(ctx, f) in state.settings.pinnedPages) onTogglePage(f)
+            val pinned = com.jack.ai.data.PinnedPages.rel(ctx, f) in state.settings.pinnedPages
             scope.launch {
-                val removed = withContext(Dispatchers.IO) {
-                    if (MiniApps.installed(ctx, f)) f.parentFile!!.parentFile!!.deleteRecursively()
+                val removed = try { withContext(Dispatchers.IO) {
+                    if (MiniApps.installed(ctx, f)) com.jack.ai.data.AppStudio(f).remove()
                     else {
                         Workspace.delete(f)
                         MiniApps.recent(f).delete()
                         MiniApps.data(f).delete()
                         !f.exists()
                     }
+                } } catch (e: IllegalStateException) {
+                    android.widget.Toast.makeText(ctx, e.message, android.widget.Toast.LENGTH_SHORT).show()
+                    return@launch
                 }
                 if (!removed) android.widget.Toast.makeText(ctx, "删除未完成", android.widget.Toast.LENGTH_SHORT).show()
+                else if (pinned) onTogglePage(f)
                 refresh++
             }
         }

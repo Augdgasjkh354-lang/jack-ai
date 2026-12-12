@@ -33,6 +33,43 @@ class AppStudioTest {
         studio.switch(0)
         assertEquals(studio.entry, studio.source())
         assertEquals(99, JSONObject(data.readText()).getInt("score"))
+        val first = studio.savePoints().last()
+        studio.restoreSave(first)
+        assertEquals(42, JSONObject(data.readText()).getInt("score"))
+        assertEquals(0L, studio.current)
+        studio.restoreSave(studio.savePoints().first())
+        assertEquals(99, JSONObject(data.readText()).getInt("score"))
+    }
+
+    @Test fun bothGameSlotsSurviveBackupAndCannotBeReplacedFromAnotherAppOrWhileRunning() {
+        assertTrue("index.html" in studio.files(prepareDraft = false))
+        assertFalse(File(studio.home, "draft").exists())
+        val data = MiniApps.data(studio.entry)
+        val original = """{"kaviSlots":{"1":{"state":{"score":18}},"2":{"state":{"score":40}}},"settings":true}"""
+        SafeFile.writeText(data, original)
+        studio.keepSave()
+        studio.keepSave()
+        val saved = studio.savePoints().single()
+        val other = AppStudio(MiniApps.start(ctx, "另一个游戏"))
+        assertTrue(runCatching { other.restoreSave(saved) }.isFailure)
+        SafeFile.writeText(data, """{"kaviSlots":{}}""")
+        val backup = java.io.ByteArrayOutputStream()
+        Backup.export(ctx, backup)
+        assertTrue(studio.remove())
+        Backup.import(ctx, backup.toByteArray().inputStream())
+        studio.running(true)
+        try {
+            assertTrue(runCatching { studio.restoreSave(saved) }.isFailure)
+            assertTrue(runCatching { studio.remove() }.isFailure)
+        } finally { studio.running(false) }
+        studio.restoreSave(saved)
+        assertEquals(original, data.readText())
+        repeat(4) { SafeFile.writeText(data, it.toString()); studio.keepSave() }
+        assertEquals(3, studio.savePoints().size)
+        val newest = studio.savePoints().first()
+        File(studio.home, "savepoints/${newest.name}").writeText("123")
+        assertTrue(runCatching { studio.restoreSave(newest) }.isFailure)
+        assertEquals("3", data.readText())
     }
 
     @Test fun staleChecksAndCrossDirectoryWritesAreRejected() {

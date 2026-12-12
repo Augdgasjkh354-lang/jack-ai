@@ -6,11 +6,14 @@
   const stats = {fps:0, slow:0, frames:0, assets:0, scene:'', paused:false}
   let sound, muted=false, current, frame, previous, elapsed=0, carry=0, samples=0, over=0
   let hidden=document.hidden, suspended=false
+  stats.paused=hidden
   const shared = new Map()
   function release(item) {
-    item.data?.close?.()
-    if (item.data instanceof HTMLImageElement) item.data.removeAttribute('src')
+    if(shared.get(item.key)!==item)return
     shared.delete(item.key)
+    item.controller.abort()
+    item.image?.removeAttribute('src')
+    if(typeof item.data?.close==='function')item.data.close()
     stats.assets=shared.size
   }
   function trim(){
@@ -25,24 +28,30 @@
       if(controllers.signal.aborted) return Promise.reject(Error('场景已卸载'))
       let item=shared.get(key)
       if(!item){
-        item={key,refs:0}
+        item={key,path,refs:0,controller:new AbortController()}
         shared.set(key,item)
         stats.assets=shared.size
         item.promise=(async()=>{
           if(type==='image'){
             const img=new Image()
+            item.image=img
             img.src=path
             await img.decode()
             item.data=img
           }else{
-            const res=await fetch(path)
+            const res=await fetch(path,{signal:item.controller.signal})
             if(!res.ok)throw Error('资源加载失败 '+path)
             if(type==='sound') item.data=await audio().decodeAudioData(await res.arrayBuffer())
             else item.data=await res.json()
           }
-          if(!item.refs && shared.get(key)===item)release(item)
-          return item.data
-        })().catch(e=>{if(shared.get(key)===item)release(item);throw e})
+          return item.controller.signal.aborted?null:item.data
+        })().catch(e=>{
+          // 旧场景取消时不再向新场景报告加载失败，也不能删掉同名的新资源。
+          if(item.controller.signal.aborted)return null
+          release(item)
+          used.delete(item)
+          throw e
+        })
       }
       if(!used.has(item)){used.add(item);item.refs++}
       return item.promise
@@ -50,9 +59,15 @@
     return {
       signal:controllers.signal,
       image:p=>load('image',p), json:p=>load('json',p), sound:p=>load('sound',p),
+      release(path){
+        for(const item of used)if(item.path===path){
+          used.delete(item)
+          if(--item.refs===0)release(item)
+        }
+      },
       close(){
         controllers.abort()
-        for(const item of used)if(--item.refs===0 && item.data && shared.get(item.key)===item)release(item)
+        for(const item of used)if(--item.refs===0)release(item)
         used.clear()
       }
     }
@@ -82,8 +97,14 @@
     if(stats.paused===paused)return
     stats.paused=paused
     previous=undefined
-    if(paused){stopVoices();current?.scene.pause?.();trim()}
-    else current?.scene.resume?.()
+    if(paused){
+      if(frame!=null)cancelAnimationFrame(frame)
+      frame=null
+      stopVoices();current?.scene.pause?.();trim()
+    }else{
+      current?.scene.resume?.()
+      startFrame()
+    }
   }
   addEventListener('kaviPause',()=>{suspended=true;pauseState()})
   addEventListener('kaviResume',()=>{suspended=false;pauseState()})
@@ -98,9 +119,13 @@
     buttons.clear();next.forEach(i=>buttons.add(i))
     return pad
   }
+  function startFrame(){
+    if(frame==null&&!stats.paused&&current)frame=requestAnimationFrame(loop)
+  }
   function loop(t){
-    frame=requestAnimationFrame(loop)
+    frame=null
     if(stats.paused||!current)return
+    startFrame()
     const dt=previous===undefined?0:Math.max(0,t-previous)
     previous=t
     samples++;stats.frames++;elapsed+=dt
@@ -118,16 +143,20 @@
     if(current===owner)owner.scene.draw?.(t,carry*60/1000)
   }
   function scene(name,init){
-    current?.scene.exit?.()
-    current?.assets.close()
-    stopVoices()
+    const old=current
+    current=null
+    try{old?.scene.exit?.()}finally{old?.assets.close();stopVoices()}
     const assets=resources()
-    current={assets,scene:{}}
+    const owner=current={assets,scene:{}}
     stats.scene=name
     carry=0
     previous=undefined
-    current.scene=init(assets)||{}
-    if(!frame)frame=requestAnimationFrame(loop)
+    try{owner.scene=init(assets)||{}}catch(e){
+      assets.close()
+      if(current===owner)current=null
+      throw e
+    }
+    startFrame()
   }
   function canvas(node,w,h){
     const scale=Math.min(2,devicePixelRatio||1)
@@ -161,20 +190,28 @@
       }
     }
   }
+  // 一个网页共享一份档位表，不让不同场景各自拿着旧副本覆盖其他档位。
+  let saveTable
   function saves(){
-    const data=jack.load()||{}
+    if(saveTable)return saveTable
+    const data=jack.load()??{}
+    const valid=o=>o&&typeof o==='object'&&!Array.isArray(o)
+    if(!valid(data)||(data.kaviSlots!=null&&!valid(data.kaviSlots)))throw Error('存档格式不兼容，请先找回旧版进度')
     const slots=data.kaviSlots||(data.kaviSlots={})
-    return {
+    return saveTable=Object.freeze({
       read(id='auto'){return slots[id]?clone(slots[id].state):null},
       time(id='auto'){return slots[id]?.time||0},
       write(state,id='auto'){
         if(!['auto','1','2','3'].includes(String(id)))throw Error('存档编号无效')
         const prior=slots[id]
         slots[id]={time:Date.now(),state:clone(state)}
-        if(!jack.save(data)){slots[id]=prior;return false}
+        if(!jack.save(data)){
+          if(prior===undefined)delete slots[id];else slots[id]=prior
+          return false
+        }
         return true
       }
-    }
+    })
   }
   function remember(actor,event){
     actor.memory=[...(actor.memory||[]),String(event).slice(0,180)].slice(-8)
