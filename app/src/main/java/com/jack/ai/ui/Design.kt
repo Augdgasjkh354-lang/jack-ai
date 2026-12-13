@@ -89,6 +89,7 @@ object Radii {
     val m = RoundedCornerShape(16.dp)
     val l = RoundedCornerShape(22.dp)
     val xl = RoundedCornerShape(30.dp)
+    val composer = RoundedCornerShape(26.dp)
 
     /** 聊天气泡：自己说的右上角收小，对方说的左上角收小。 */
     val bubbleMine = RoundedCornerShape(22.dp, 8.dp, 22.dp, 22.dp)
@@ -104,10 +105,10 @@ val isDarkSurface: Boolean
 
 /**
  * 简约列表（设置这类页面，学 Mika）：浅灰的页面上放纯白分组，灰底够深，分组不用描边也不投影就分得开；
- * 深色下页面纯黑、分组深灰。
+ * 深色下页面和分组用两档夜色。
  */
 val plainListBg: Color
-    @Composable @ReadOnlyComposable get() = if (isDarkSurface) MaterialTheme.colorScheme.background else Color(0xFFF2F2F4)
+    @Composable @ReadOnlyComposable get() = if (isDarkSurface) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surfaceContainer
 
 /** 简约列表里分组卡片的底。 */
 val plainCard: Color
@@ -175,9 +176,9 @@ object Motion {
 /** 同级页面从底栏上方轻轻展开，底栏中心留在原位。 */
 internal fun tabTransition(): ContentTransform {
     val anchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
-    return (fadeIn(tween(170, delayMillis = 20)) +
-        scaleIn(tween(215), initialScale = 0.988f, transformOrigin = anchor)) togetherWith
-        (fadeOut(tween(120)) + scaleOut(tween(150), targetScale = 0.994f, transformOrigin = anchor))
+    return (fadeIn(tween(135)) +
+        scaleIn(tween(160), initialScale = 0.994f, transformOrigin = anchor)) togetherWith
+        (fadeOut(tween(100)) + scaleOut(tween(120), targetScale = 0.994f, transformOrigin = anchor))
 }
 
 /**
@@ -361,21 +362,22 @@ object GlassConfig { @Volatile var blur = true }
 private fun blurGlass() = GlassConfig.blur && android.os.Build.VERSION.SDK_INT >= 31 &&
     !LocalLowRam.current && !LocalPowerSave.current
 
-private fun glassTint(dark: Boolean) = if (dark) Color(0xFF2A2A2D) else Color(0xFFF2F2F4)
+private fun glassTint(dark: Boolean) = if (dark) Color(0xFF182333) else Color.White
 
-/** 玻璃片的颜色：浅色是带一点灰的白，深色是比纯黑亮几档的灰；颗粒只留薄薄一层。 */
+/** 同一块玻璃，输入区更实，草稿不与下方的正文混读。 */
 @Composable
-fun glassStyle(): dev.chrisbanes.haze.HazeStyle {
+fun glassStyle(solid: Boolean = false): dev.chrisbanes.haze.HazeStyle {
     val dark = isDarkSurface
     val bg = MaterialTheme.colorScheme.background
-    return remember(dark, bg) {
+    return remember(dark, bg, solid) {
         val tint = glassTint(dark)
+        val opacity = if (solid) (if (dark) 0.92f else 0.96f) else (if (dark) 0.72f else 0.84f)
         dev.chrisbanes.haze.HazeStyle(
             backgroundColor = bg,
-            tint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = if (dark) 0.6f else 0.7f)),
-            blurRadius = 20.dp,
-            noiseFactor = 0.028f,
-            fallbackTint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = 0.92f)),
+            tint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = opacity)),
+            blurRadius = if (solid) 12.dp else 18.dp,
+            noiseFactor = 0f,
+            fallbackTint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = 0.97f)),
         )
     }
 }
@@ -397,13 +399,22 @@ fun barStyle(): dev.chrisbanes.haze.HazeStyle {
 
 /** 没有可模糊的底时，玻璃退成这层淡淡的半透明。 */
 val glassFill: Color
-    @Composable @ReadOnlyComposable get() = if (isDarkSurface) Color.White.copy(alpha = 0.10f) else Color.Black.copy(alpha = 0.045f)
+    @Composable @ReadOnlyComposable get() = if (isDarkSurface) Color(0xFFB7D4FF).copy(alpha = 0.09f)
+        else Color(0xFF244879).copy(alpha = 0.06f)
 
-/** 玻璃的边：上沿亮、下沿淡，像光从上面打下来。 */
+/** 从左上照入，右下收成一线轮廓。浅色用冷色细边，白底上也能辨认。 */
 @Composable
-@ReadOnlyComposable
-fun glassEdge(): Brush = if (isDarkSurface) Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.20f), Color.White.copy(alpha = 0.05f)))
-    else Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.04f), Color.Black.copy(alpha = 0.09f)))
+fun glassEdge(): Brush {
+    val dark = isDarkSurface
+    return remember(dark) {
+        val ink = if (dark) Color.White else Color(0xFF203973)
+        Brush.linearGradient(
+            0f to ink.copy(alpha = if (dark) 0.28f else 0.08f),
+            0.62f to ink.copy(alpha = if (dark) 0.10f else 0.11f),
+            1f to ink.copy(alpha = if (dark) 0.08f else 0.16f),
+        )
+    }
+}
 
 /** 会被模糊的那层内容。里面的东西自己不再取模糊（自己模糊自己会套娃），退成半透明。 */
 @Composable
@@ -414,36 +425,26 @@ fun GlassSource(state: dev.chrisbanes.haze.HazeState, modifier: Modifier = Modif
 }
 
 /** 一片玻璃：裁成 [shape]、模糊后面的内容、描一道上亮下淡的边。 */
-fun Modifier.glass(shape: Shape): Modifier = composed {
+fun Modifier.glass(shape: Shape, solid: Boolean = false): Modifier = composed {
     val haze = LocalGlass.current
     val clipped = clip(shape)
     val dark = isDarkSurface
     val base = when {
-        haze == null -> clipped.background(glassFill)
-        blurGlass() -> clipped.hazeEffect(haze, glassStyle())
-        // 浮在消息上的控件不能像普通卡片一样透亮，否则底下的字会重叠。
-        else -> clipped.background(glassTint(dark).copy(alpha = 0.92f))
+        haze == null && !solid -> clipped.background(glassFill)
+        haze != null && blurGlass() -> clipped.hazeEffect(haze, glassStyle(solid))
+        // 无模糊时用实色托住文字，保留同一方向的轮廓。
+        else -> clipped.background(glassTint(dark).copy(alpha = if (solid) 0.99f else 0.96f))
     }
-    if (!richFx()) return@composed base.border(0.8.dp, glassEdge(), shape)
-    // 上缘窄反光、下沿一点主题色。文字区域不叠高光，也不再采样背景。
-    val accent = MaterialTheme.colorScheme.primary
-    val sheen = remember(dark, accent) {
-        Brush.verticalGradient(
-            0f to Color.White.copy(alpha = if (dark) 0.105f else 0.46f),
-            0.32f to Color.White.copy(alpha = 0f),
-            0.64f to accent.copy(alpha = 0f),
-            1f to accent.copy(alpha = if (dark) 0.035f else 0.04f),
-        )
+    val sheen = if (!richFx() || LocalLowRam.current) base else {
+        val light = remember(dark) {
+            Brush.linearGradient(
+                0f to Color.White.copy(alpha = if (dark) 0.055f else 0.42f),
+                0.48f to Color.White.copy(alpha = 0f),
+            )
+        }
+        base.background(light)
     }
-    val rim = remember(dark) {
-        Brush.linearGradient(
-            0f to Color.White.copy(alpha = if (dark) 0.36f else 0.94f),
-            0.38f to Color.White.copy(alpha = if (dark) 0.1f else 0.45f),
-            0.72f to Color.Black.copy(alpha = if (dark) 0.1f else 0.085f),
-            1f to Color.White.copy(alpha = if (dark) 0.17f else 0.58f),
-        )
-    }
-    base.background(sheen).border(0.8.dp, rim, shape)
+    sheen.border(1.dp, glassEdge(), shape)
 }
 
 /**
@@ -577,17 +578,12 @@ fun OutlinedButton(
 /** 分段按钮和底部导航共用的玻璃滑块，顶部留一线高光。 */
 internal fun Modifier.lensFill(): Modifier = composed {
     val dark = isDarkSurface
-    val fill = if (!richFx()) {
-        background(if (dark) Color.White.copy(alpha = 0.16f) else Color.White)
-    } else {
-        val tint = auroraColors().first()
-        background(remember(dark, tint) {
-            Brush.verticalGradient(if (dark) listOf(
-                Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.14f), tint.copy(alpha = 0.16f),
-            ) else listOf(Color.White, Color.White, androidx.compose.ui.graphics.lerp(Color.White, tint, 0.08f)))
-        })
-    }
-    if (dark) fill.hairline(CircleShape) else fill.border(0.6.dp, Color.Black.copy(alpha = 0.065f), CircleShape)
+    val primary = MaterialTheme.colorScheme.primary
+    val tint = if (primary.red == primary.green && primary.green == primary.blue) {
+        if (dark) Color(0xFFA4DFE9) else Color(0xFF274890)
+    } else primary
+    val selected = androidx.compose.ui.graphics.lerp(glassTint(dark), tint, if (dark) 0.21f else 0.13f)
+    background(selected).border(1.dp, glassEdge(), CircleShape)
 }
 
 /**
@@ -602,7 +598,7 @@ fun GlassTabs(labels: List<String>, selected: Int, modifier: Modifier = Modifier
         val cell = maxWidth / labels.size.coerceAtLeast(1)
         val rich = richFx()
         val position by animateFloatAsState(selected.toFloat(),
-            spring(dampingRatio = 0.75f, stiffness = 500f), label = "tab")
+            if (rich) spring(dampingRatio = 0.88f, stiffness = 650f) else androidx.compose.animation.core.snap(), label = "tab")
         // 高度由文字决定，放大字号或换行时滑块跟着整行，不再固定在左上方的 36dp。
         Box(Modifier.matchParentSize()) {
             Box(Modifier.offset { androidx.compose.ui.unit.IntOffset((cell * position).roundToPx(), 0) }
@@ -611,7 +607,7 @@ fun GlassTabs(labels: List<String>, selected: Int, modifier: Modifier = Modifier
                     // 经过两格交界时拉长，落到格子中央时恢复原形。
                     val fraction = position - kotlin.math.floor(position)
                     val stretch = if (rich) 4f * fraction * (1f - fraction) else 0f
-                    scaleX = 1f + 0.22f * stretch
+                    scaleX = 1f + 0.12f * stretch
                     scaleY = 1f - 0.08f * stretch
                 }
                 .clip(CircleShape).lensFill())
