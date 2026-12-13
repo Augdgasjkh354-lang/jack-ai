@@ -8,6 +8,7 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="settings.xml" />
+        <exclude domain="sharedpref" path="kavi_background.xml" />
         <exclude domain="sharedpref" path="builtin_helper.xml" />
         <exclude domain="sharedpref" path="builtin_shell.xml" />
         <exclude domain="root" path="app_webview/" />
@@ -22,6 +23,7 @@
     </cloud-backup>
     <device-transfer>
         <exclude domain="sharedpref" path="settings.xml" />
+        <exclude domain="sharedpref" path="kavi_background.xml" />
         <exclude domain="sharedpref" path="builtin_helper.xml" />
         <exclude domain="sharedpref" path="builtin_shell.xml" />
         <exclude domain="root" path="app_webview/" />

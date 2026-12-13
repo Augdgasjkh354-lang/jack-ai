@@ -10,10 +10,12 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.jack.ai.api.sharedHttp
+import com.jack.ai.data.background.BackgroundPolicy
 import com.jack.ai.data.integrations.ChatGptAuth
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteModels
@@ -38,7 +40,7 @@ import kotlinx.coroutines.launch
 
 /**
  * 远程连接（设置 → 远程连接）：常驻通知里一直开着，隔几秒去站点取一次别的设备发来的消息，交给 [RemoteChat] 回答。
- * 有活或刚有过活时两秒取一次，闲着五秒一次，连不上就慢慢拉长到半分钟。开着时拿一把部分唤醒锁，屏幕关了也能收到（耗电，设置里写明了）。
+ * 有活时快速取件；后台空闲退到低频，不持有唤醒锁。没有服务器推送时，Doze 不保证及时取件。
  * 一次答一条，按先来后到；网页上点「停止」就停掉那条。
  */
 class RemoteService : Service() {
@@ -48,34 +50,56 @@ class RemoteService : Service() {
     private var lastSync = 0L
     private var failure: String? = null
     private var wake: PowerManager.WakeLock? = null
+    private var wakeAt = 0L
+    private var admitted = false
     @Volatile private var lastWork = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) { stoppedByUser = true; stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_STOP) {
+            stoppedByUser = true
+            // 在冷启动已请求但尚未晋升的窗口里，必须先履行系统握手。
+            if (!admitted && starting.get()) runCatching {
+                ServiceCompat.startForeground(this, ID, notice("远程连接已停止"), type())
+            }
+            starting.set(false)
+            loop?.cancel()
+            releaseWake()
+            runCatching { Store(this).updateSettings { if (it.remoteOn) it.copy(remoteOn = false) else it } }
+            stopSelf()
+            return START_NOT_STICKY
+        }
         try {
             val text = when {
-                loop == null -> "正在连站点…"
+                loop == null -> "正在读取连接设置…"
                 _activity.value.link == RemoteLink.FAILED -> "暂时连不上站点"
                 else -> _status.value
             }
             ServiceCompat.startForeground(this, ID, notice(text), type())
+            admitted = true
         } catch (e: Exception) {
+            starting.set(false)
             startFailed = true
             cannotStart("开不了远程连接的常驻通知，请在应用内重新连接")
             stopSelf()
             return START_NOT_STICKY
         }
+        starting.set(false)
+        val desired = Store(this).loadSettings().let { it.remoteOn && it.remoteUrl.isNotBlank() && it.remoteKey.isNotBlank() }
+        if (!desired) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (loop == null) start()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private var loop: Job? = null
     private var startFailed = false
 
     private fun start() {
-        wake = (getSystemService(POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kavi:remote").apply { setReferenceCounted(false); acquire() }
         update(RemoteLink.CONNECTING)
         loop = scope.launch {
             var fails = 0
@@ -90,6 +114,13 @@ class RemoteService : Service() {
                 val store = Store(this@RemoteService)
                 val s = store.loadSettings()
                 if (!s.remoteOn || s.remoteUrl.isBlank() || s.remoteKey.isBlank()) { stopSelf(); return@launch }
+                val beforePoll = BackgroundPolicy.evaluate(this@RemoteService)
+                if (!beforePoll.allowNetwork) {
+                    releaseWake()
+                    update(RemoteLink.PAUSED, beforePoll.reason)
+                    delay(remotePollDelay(fails, busy = false, interactive = beforePoll.interactive, allowNetwork = false))
+                    continue
+                }
                 val client = RemoteClient(s.remoteUrl, s.remoteKey, sharedHttp)
                 try {
                     // 只有当前连接的目录上报明确获得站点确认后才领带模式的任务。
@@ -145,7 +176,8 @@ class RemoteService : Service() {
                     p.messages.forEach { m ->
                         lastWork = System.currentTimeMillis()
                         suspend fun stopped() {
-                            runCatching { client.reply(m.id, "（已停止）", emptyList(), emptyList(), "done") }
+                            runCatching { client.reply(m.id, "（已停止）", emptyList(), emptyList(), "done",
+                                deferDelivery = !BackgroundPolicy.evaluate(this@RemoteService).allowNetwork) }
                         }
                         if (m.id in p.stops) { launch { stopped() }; return@forEach }
                         session.submit(m, ::stopped) { waiting ->
@@ -155,7 +187,8 @@ class RemoteService : Service() {
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Exception) {
-                                runCatching { client.reply(m.id, "出错了：" + com.jack.ai.tools.ToolSession.errorText(e), emptyList(), emptyList(), "error") }
+                                runCatching { client.reply(m.id, "出错了：" + com.jack.ai.tools.ToolSession.errorText(e), emptyList(), emptyList(), "error",
+                                    deferDelivery = !BackgroundPolicy.evaluate(this@RemoteService).allowNetwork) }
                             } finally {
                                 lastWork = System.currentTimeMillis()
                             }
@@ -168,10 +201,32 @@ class RemoteService : Service() {
                     update(RemoteLink.FAILED, (e.message ?: e.javaClass.simpleName).take(80))
                 }
                 val busy = turns.load.busy || turns.load.queued > 0 || System.currentTimeMillis() - lastWork < 2 * 60_000
-                delay(if (fails > 0) minOf(30_000L, 2_000L * (1 shl minOf(fails, 4))) else if (busy) 2_000L else 5_000L)
+                val policy = BackgroundPolicy.evaluate(this@RemoteService)
+                val load = turns.load
+                if (fails == 0 && load.busy && !load.waiting && policy.allowNetwork && policy.wakeMillis > 0) {
+                    holdWake(minOf(policy.wakeMillis, 20_000L))
+                } else releaseWake()
+                delay(remotePollDelay(fails, busy, policy.interactive, policy.allowNetwork))
             }
         }
     }
+
+    @Synchronized
+    private fun holdWake(duration: Long) {
+        if (!scope.isActive || stoppedByUser) return
+        val now = SystemClock.elapsedRealtime()
+        if (wake?.isHeld == true && now - wakeAt < 5_000L) return
+        runCatching {
+            val lock = wake ?: getSystemService(PowerManager::class.java)
+                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Kavi:remote-active")
+                .apply { setReferenceCounted(false) }.also { wake = it }
+            lock.acquire(duration)
+            wakeAt = now
+        }
+    }
+
+    @Synchronized
+    private fun releaseWake() { runCatching { wake?.takeIf { it.isHeld }?.release() } }
 
     /** 只有轮询成功才恢复在线，任务结束不能覆盖断线信息。通知栏不展示站点返回的文字。 */
     @Synchronized
@@ -186,6 +241,7 @@ class RemoteService : Service() {
         _activity.value = RemoteActivity(link, load, if (link == RemoteLink.FAILED) lastSync else 0, unsent)
         val text = when {
             link == RemoteLink.FAILED -> "暂时连不上站点"
+            link == RemoteLink.PAUSED -> "取件和网页停止指令已暂停，可在手机断开"
             link == RemoteLink.CONNECTING -> "正在连站点…"
             load.waiting -> "等待你在远程设备上确认"
             load.busy -> "正在回答远程消息" + if (load.queued > 0) "，另有 ${load.queued} 条排队" else ""
@@ -210,6 +266,7 @@ class RemoteService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, RemoteService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         NotificationCompat.Builder(this, CHANNEL)
+            .publicTask(this, CHANNEL, "Kavi 远程连接")
             .setSmallIcon(R.drawable.ic_widget_chat)
             .setContentTitle("Kavi 远程连接")
             .setContentText(text)
@@ -222,7 +279,7 @@ class RemoteService : Service() {
     override fun onDestroy() {
         loop?.cancel()
         scope.cancel()
-        runCatching { wake?.release() }
+        releaseWake()
         if (!startFailed) {
             _status.value = "没开"
             _activity.value = RemoteActivity()
@@ -239,6 +296,7 @@ class RemoteService : Service() {
         private const val CHANNEL = "remote"
         private const val ID = 7401
         private const val ACTION_STOP = "com.jack.ai.REMOTE_STOP"
+        private val starting = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile private var stoppedByUser = false
         private val _activity = MutableStateFlow(RemoteActivity())
         internal val activity: StateFlow<RemoteActivity> = _activity
@@ -263,15 +321,26 @@ class RemoteService : Service() {
             val s = Store(ctx).loadSettings()
             val i = Intent(ctx, RemoteService::class.java)
             if (s.remoteOn && s.remoteUrl.isNotBlank() && s.remoteKey.isNotBlank()) {
+                if (!starting.compareAndSet(false, true)) return
                 runCatching { ContextCompat.startForegroundService(ctx, i) }.onFailure {
+                    starting.set(false)
                     if (_activity.value.link == RemoteLink.OFF) cannotStart("系统未能启动远程连接，请在应用内重新连接")
                 }
             } else {
-                ctx.stopService(i)
+                // 开关快速反转时让已受理的请求在 onStartCommand 读最新设置并完成握手后停。
+                if (!starting.get()) ctx.stopService(i)
                 _status.value = "没开"
                 _activity.value = RemoteActivity()
             }
         }
 
     }
+}
+
+internal fun remotePollDelay(fails: Int, busy: Boolean, interactive: Boolean, allowNetwork: Boolean): Long = when {
+    !allowNetwork -> 60_000L
+    fails > 0 -> minOf(30_000L, 2_000L * (1 shl minOf(fails, 4)))
+    busy -> 2_000L
+    interactive -> 5_000L
+    else -> 30_000L
 }

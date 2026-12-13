@@ -29,6 +29,7 @@ import com.jack.ai.data.ThinkStep
 import com.jack.ai.data.activeSkills
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.globalAllowed
+import com.jack.ai.data.background.BackgroundPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -48,6 +49,15 @@ import java.io.File
 object RemoteChat {
     internal suspend fun reply(ctx: Context, client: RemoteClient, m: RemoteMessage, approvals: RemoteApprovals,
                                waiting: (Boolean) -> Unit) = coroutineScope {
+        fun networkAllowed() = BackgroundPolicy.evaluate(ctx).allowNetwork
+        fun checkNextStep() {
+            if (!networkAllowed()) throw java.io.IOException("设备后台条件不允许开始下一步。已做的操作请先核对，不会自动重做。")
+        }
+        if (!networkAllowed()) {
+            client.reply(m.id, "设备后台条件不允许开始任务。本轮没有执行，请在条件恢复后重新发起。", emptyList(), emptyList(),
+                "error", deferDelivery = true)
+            return@coroutineScope
+        }
         val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
@@ -94,6 +104,7 @@ object RemoteChat {
 
         // 用户传的文件：取下来，和手机上发图、发文件一样处理
         val atts = m.files.mapNotNull { f ->
+            checkNextStep()
             runCatching {
                 // 文件名是网页端传来的：先清洗，免得 ../ 把文件写到 remote_in 之外（比如 shared_prefs）
                 val local = client.download(f, File(ctx.cacheDir, "remote_in/${System.nanoTime()}/${com.jack.ai.data.Workspace.safeName(f.name)}"))
@@ -137,7 +148,10 @@ object RemoteChat {
             override suspend fun confirm(title: String, body: String, action: String): Boolean {
                 steps += "等你在这边确认：$title"
                 return withContext(Dispatchers.IO) {
-                    approvals.confirm({ client.ask(m.id, title, body, action) }, client::cancelAsk, waiting) && store.stillConnected(s)
+                    checkNextStep()
+                    approvals.confirm({ client.ask(m.id, title, body, action) }, {
+                        if (networkAllowed()) client.cancelAsk(it)
+                    }, waiting) && store.stillConnected(s) && networkAllowed()
                 }
             }
         })
@@ -155,7 +169,10 @@ object RemoteChat {
         }
 
         val client2 = DeepSeekClient()
-        val agent = Agent({ msgs, t -> client2.stream(ep, msgs, thinking, s.temperature, t) }, sendReasoning = thinkingOn, splitNotes = true)
+        val agent = Agent({ msgs, t ->
+            checkNextStep()
+            client2.stream(ep, msgs, thinking, s.temperature, t, avoidUncertainReplay = true)
+        }, sendReasoning = thinkingOn, splitNotes = true)
         fun allSteps() = agent.notes.map { it.text } + steps
         // 一秒推一次（有变化才推）
         val pusher = launch(Dispatchers.IO) {
@@ -165,7 +182,7 @@ object RemoteChat {
                 val text = agent.content.toString()
                 val st = allSteps()
                 val sig = text.length.toString() + "|" + st.size
-                if (sig != last) { last = sig; runCatching { client.reply(m.id, text, st, emptyList(), "running") } }
+                if (sig != last && networkAllowed()) { last = sig; runCatching { client.reply(m.id, text, st, emptyList(), "running") } }
             }
         }
         var actualKey: String? = null
@@ -179,6 +196,7 @@ object RemoteChat {
                     maxRounds = { session.maxRounds },
                     maxToolCalls = { session.maxRounds },
                     execute = { name, args ->
+                        checkNextStep()
                         if (!RemoteModes.canExecute(conv.remoteMode, offered, name)) "这个远程对话没有开放这项工具，请直接用文字回答。"
                         else if (conv.remoteMode == RemoteModes.WORK && name == "phone" &&
                             store.loadSettings().let { !it.remotePhone || !it.phoneApps.containsAll(s.phoneApps) }
@@ -194,6 +212,7 @@ object RemoteChat {
                         store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "远程", exact = ev.exactCost)
                             ?.let(gate::add)
                     },
+                    avoidUncertainReplay = true,
                 )
             }
         } catch (e: CancellationException) {
@@ -209,7 +228,7 @@ object RemoteChat {
             // 旧站点也能工作：等最后一次进度写完，不能让迟到的进度盖住最终回复。
             pusher.join()
             val uploaded = made.mapNotNull { f ->
-                if (!store.stillConnected(s)) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
+                if (!store.stillConnected(s) || !networkAllowed()) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
             }
             if (uploaded.size < made.size) notices += "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。"
             val content = agent.content.toString().ifBlank { agent.lastRound } +
@@ -218,7 +237,7 @@ object RemoteChat {
             // 网页只有一块正文。手机端单独显示错误，今日回顾也能识别未完成的回答。
             val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
             runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
-                actualKey?.let(catalog::receipt)) }
+                actualKey?.let(catalog::receipt), deferDelivery = !networkAllowed()) }
             val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
             val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = actualKey ?: model,
                 trail = agent.trail.toList(), files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },

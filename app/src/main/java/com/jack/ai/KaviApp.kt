@@ -24,16 +24,32 @@ class KaviApp : Application(), ViewModelStoreOwner {
     internal val loadedState: UiState? get() = if (chat.isInitialized()) chat.value.state.value else null
     internal val replyEngine = ReplyEngine(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate))
 
+    // 只认真正能操作的前台界面。前台服务、画中画和解锁提示都不能代替它。
+    private val resumed = mutableSetOf<Activity>()
+    internal val browserInputVisible: Boolean get() = resumed.any { activity ->
+        !activity.isFinishing && !activity.isDestroyed && when (activity) {
+            is MainActivity -> activity.browserInputAllowed
+            is com.jack.ai.ui.BrowserActivity -> activity.browserInputAllowed && !activity.isInPictureInPictureMode
+            else -> false
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityStarted(activity: Activity) = BrowserCdp.foreground()
+            override fun onActivityStarted(activity: Activity) = Unit
             override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
-            override fun onActivityResumed(activity: Activity) = Unit
-            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) {
+                resumed.add(activity)
+                BrowserDownloadService.policyChanged()
+            }
+            override fun onActivityPaused(activity: Activity) {
+                if (resumed.remove(activity) && !browserInputVisible) BrowserCdp.background()
+                BrowserDownloadService.policyChanged()
+            }
             override fun onActivityStopped(activity: Activity) = Unit
             override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityDestroyed(activity: Activity) { resumed.remove(activity) }
         })
         CrashLog.install(this)
         val main = android.os.Build.VERSION.SDK_INT < 28 || getProcessName() == packageName

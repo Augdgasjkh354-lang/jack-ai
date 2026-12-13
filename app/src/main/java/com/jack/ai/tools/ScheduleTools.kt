@@ -36,6 +36,7 @@ internal suspend fun ToolSession.setAlarm(args: JsonObject): String {
         if (label.isNotBlank()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label)
         // 1=周一 … 7=周日 → Calendar 的 2…7、1
         if (days.isNotEmpty()) intent.putExtra(AlarmClock.EXTRA_DAYS, ArrayList(days.map { it % 7 + 1 }))
+        ToolTimeout.dispatchMarker().invoke()
         startClock(intent)
         val hm = String.format(Locale.US, "%02d:%02d", h, min)
         val repeat = if (days.isEmpty()) "一次性" else "每周" + days.sorted().joinToString("、") { "一二三四五六日"[it - 1].toString() } + "重复"
@@ -107,7 +108,7 @@ internal suspend fun ToolSession.makeRoutine(kind: String, args: JsonObject): St
         else Routine(kind = "task", sourceProjects = setOfNotNull(conv.projectId), title = args["title"].text(), prompt = args["prompt"].text(), hour = h, minute = m, repeat = repeat, date = date,
             offPeak = args["off_peak"].text() == "true", work = args["work"].text() == "true")
         if (r.nextAt() == null) throw IllegalArgumentException("这个时间已经过去了")
-        withContext(Dispatchers.Main) { host.saveRoutine(r) }
+        withContext(Dispatchers.Main) { ToolTimeout.dispatchMarker().invoke(); host.saveRoutine(r) }
         val warn = if (!Routines.canNotify(app)) "（注意：App 还没有通知权限，用户需要打开左侧菜单「提醒和任务」页面授权）" else ""
         "已设置：${r.describe()}，${if (kind == "reminder") "提醒" else "任务"}「${r.title}」。编号 ${r.id.take(8)}。$warn" + verifySaved(r.id) to
             SearchRecord("$label：${r.title}")
@@ -152,6 +153,7 @@ internal suspend fun ToolSession.addEvent(args: JsonObject): String {
         if (oldId != null && CalendarTool.canWrite(app)) {
             // 没写的就不动：地点、备注、提醒、重复方式都沿用原来的
             val updated = withContext(Dispatchers.IO) {
+                ToolTimeout.dispatchMarker().invoke()
                 CalendarTool.update(
                     app, oldId, title, begin, end, allDay,
                     location = args["location"]?.let { location }, notes = args["notes"]?.let { notes },
@@ -176,6 +178,7 @@ internal suspend fun ToolSession.addEvent(args: JsonObject): String {
             }
         }
         val id = if (CalendarTool.canWrite(app)) withContext(Dispatchers.IO) {
+            ToolTimeout.dispatchMarker().invoke()
             CalendarTool.insert(app, title, begin, end, allDay, location, notes, remind.takeIf { it >= 0 }, rrule)
         } else null
         if (id != null) {
@@ -261,7 +264,7 @@ private suspend fun ToolSession.updateRoutine(old: Routine, args: JsonObject): S
         val r = editedRoutine(old, args, System.currentTimeMillis())
             .copy(sourceProjects = old.sourceProjects?.plus(setOfNotNull(conv.projectId)))
         if (r == old.copy(enabled = true) && old.enabled) return@runTool "没有要改的地方（给的内容和原来一样）。" to SearchRecord("修改$name：没变")
-        withContext(Dispatchers.Main) { host.saveRoutine(r) }
+        withContext(Dispatchers.Main) { ToolTimeout.dispatchMarker().invoke(); host.saveRoutine(r) }
         "已改好$name「${r.title}」：${r.describe()}。编号还是 ${r.id.take(8)}。" + verifySaved(r.id) to SearchRecord("修改$name：${r.title}")
     }
 }
@@ -374,7 +377,7 @@ private suspend fun ToolSession.makeWatch(args: JsonObject, name: String): Strin
             // 要在网站上看（登录后的页面、要点几下才看得到的）就用浏览器，走 Work
             work = args["work"].text() == "true",
         )
-        withContext(Dispatchers.Main) { host.saveRoutine(r) }
+        withContext(Dispatchers.Main) { ToolTimeout.dispatchMarker().invoke(); host.saveRoutine(r) }
         val warn = if (!Routines.canNotify(app)) "（注意：App 还没有通知权限，有结果也弹不出通知，用户需要打开左侧菜单「提醒和任务」页面授权）" else ""
         "已开始监控「${r.title}」：${r.describe()}。" +
             (if (r.keep) (if (r.then.isNotBlank()) "满足时会接着做：${r.then.take(60)}，做完通知用户，然后继续盯。" else "满足时通知用户，然后继续盯到截止时间。")

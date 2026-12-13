@@ -158,7 +158,7 @@ internal suspend fun ToolSession.sendEmail(args: JsonObject): String {
             return@runTool "用户取消了发送，邮件没有发出。" to SearchRecord("发邮件：已取消")
         }
         val result = withContext(Dispatchers.IO) {
-            MailClient.send(acc, to, cc, subject, body, files, replyUid?.let { replyFolder!! to it })
+            MailClient.send(acc, to, cc, subject, body, files, replyUid?.let { replyFolder!! to it }, ToolTimeout.dispatchMarker())
         }
         withContext(Dispatchers.IO) { runCatching { host.store.addRecipients(recipients) } }
         "$result。" to SearchRecord("已发邮件给 $to")

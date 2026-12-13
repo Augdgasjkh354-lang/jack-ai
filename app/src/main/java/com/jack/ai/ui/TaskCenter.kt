@@ -29,10 +29,16 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.jack.ai.UiState
 import com.jack.ai.data.integrations.RemoteActivity
 import com.jack.ai.data.integrations.RemoteLink
 import com.jack.ai.data.integrations.RemoteModes
+
+/** 通知只导航，不启动任务；等主界面（及其解锁页）准备好再消费。 */
+internal object TaskCenterEntry {
+    val open = kotlinx.coroutines.flow.MutableStateFlow(false)
+}
 
 /** 首页或侧栏的一枚玻璃胶囊。首页没有后台工作时不占位置。 */
 @Composable
@@ -84,6 +90,9 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
                       onOpen: (String) -> Unit, onDismiss: () -> Unit,
                       onRemote: () -> Unit = {}, onDownloads: () -> Unit = {}, onToday: () -> Unit = {}) {
     val colors = MaterialTheme.colorScheme
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val canPause by com.jack.ai.WorkService.pausableIds.collectAsStateWithLifecycle()
+    val willPause by com.jack.ai.WorkService.pauseRequestedIds.collectAsStateWithLifecycle()
     val recent = others.filter { it.phase == TaskPhase.RECENT }
     val attention = others.filterNot { it.phase == TaskPhase.RECENT }
     Column(Modifier.fillMaxWidth().padding(horizontal = listGutter)) {
@@ -98,7 +107,25 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             val remoteFirst = tasks.remoteFailed || tasks.remote.load.waiting || tasks.remote.unsent > 0
             if (remoteFirst) item { RemoteRow(tasks.remote, onRemote) }
-            items(tasks.active, key = { it.id }) { row -> TaskRow(row, row.id == currentId, onOpen) }
+            items(tasks.active, key = { it.id }) { row ->
+                Column {
+                    TaskRow(row, row.id == currentId, onOpen)
+                    // 隐私对话只有先回到本对话、经过现有应用锁流程，才显示就地控制。
+                    if (!row.privateProject || row.id == currentId) {
+                        when {
+                            row.id in tasks.manuallyPaused -> TextButton(
+                                onClick = { com.jack.ai.WorkService.resume(ctx, row.id) }, modifier = Modifier.align(Alignment.End),
+                            ) { Text("继续任务") }
+                            row.id in willPause -> Text("当前步骤结束后暂停", Modifier.align(Alignment.End).padding(8.dp),
+                                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                            row.id in canPause -> TextButton(
+                                onClick = { com.jack.ai.WorkService.pause(ctx, row.id) }, modifier = Modifier.align(Alignment.End),
+                            ) { Text("暂停任务") }
+                            else -> Unit
+                        }
+                    }
+                }
+            }
             if (tasks.downloads.visible) item { DownloadsRow(tasks.downloads, onDownloads) }
             if (!remoteFirst && tasks.remote.link != RemoteLink.OFF) item { RemoteRow(tasks.remote, onRemote) }
             if (attention.isNotEmpty()) {
@@ -153,6 +180,7 @@ private fun RemoteRow(remote: RemoteActivity, onOpen: () -> Unit) {
     val failed = remote.link == RemoteLink.FAILED
     val phase = when {
         failed -> if (remote.lastSync > 0) "连接中断" else "未连上"
+        remote.link == RemoteLink.PAUSED -> "取件暂停"
         remote.link == RemoteLink.CONNECTING -> "连接中"
         load.waiting -> "等待确认"
         load.busy -> "回答中"

@@ -1,7 +1,14 @@
 package com.jack.ai.ui
 
-import android.os.Handler
-import android.os.Looper
+import android.app.Application
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.PowerManager
+import androidx.core.content.ContextCompat
+import com.jack.ai.KaviApp
 import android.os.Process
 import android.webkit.WebView
 import com.wangzan101.mika.core.cap.web.ElementFusion
@@ -14,13 +21,16 @@ import com.wangzan101.mika.core.cap.web.cdp.evaluate
 import com.wangzan101.mika.core.shell.DevtoolsSocket
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -46,47 +56,83 @@ internal object BrowserCdp {
     )
     private data class KnownPage(val key: String, val viewport: ElementFusion.Box, val refs: Map<Int, AxRef>)
     private val pages = ConcurrentHashMap<Int, KnownPage>()
-    @Volatile private var users = 0
-    private var debuggingOn = false
-    private val handler by lazy { Handler(Looper.getMainLooper()) }
-    private val backgroundClose = Runnable { disable() }
-
-    /** 工具开始时打开；最后一个工具结束立即关掉 USB 可见的调试接口。主线程调用。 */
-    fun begin() {
-        handler.removeCallbacks(backgroundClose)
-        users++
-        if (!debuggingOn) {
-            WebView.setWebContentsDebuggingEnabled(true)
-            debuggingOn = true
+    private val visits = BrowserVisits()
+    private var owner: Application? = null
+    private val stopOnLock by lazy {
+        object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action == Intent.ACTION_SCREEN_OFF) background()
+            }
         }
     }
 
-    fun end() {
-        if (users <= 0) return
-        if (--users == 0) disable()
+    const val CHECK_FIRST = "网页操作已中断，结果待核实。请解锁并打开 Kavi，重新读页确认，不要自动重试或提交。"
+
+    private fun available(app: Application): Boolean {
+        if ((app as? KaviApp)?.browserInputVisible != true) return false
+        val keyguard = app.getSystemService(KeyguardManager::class.java) ?: return false
+        return app.getSystemService(PowerManager::class.java)?.isInteractive == true &&
+            !keyguard.isDeviceLocked && !keyguard.isKeyguardLocked
     }
 
-    /** App 在后台超过半分钟时，不继续暴露登录中的网页。主线程调用。 */
+    fun currentWindow(app: Application): BrowserWindow? {
+        if (available(app)) return visits.window
+        background()
+        return null
+    }
+
+    /** 主线程。后台只读操作也能执行，但不能开启全局调试、借用其他任务的会话或发送交互。 */
+    fun begin(app: Application, parent: BrowserVisit?, requested: BrowserWindow?): BrowserVisit {
+        val visit = visits.begin(currentWindow(app) != null, parent, requested)
+        if (visits.valid(visit) && owner == null) {
+            try {
+                ContextCompat.registerReceiver(app, stopOnLock, IntentFilter(Intent.ACTION_SCREEN_OFF),
+                    ContextCompat.RECEIVER_NOT_EXPORTED)
+                owner = app
+                WebView.setWebContentsDebuggingEnabled(true)
+            } catch (e: Exception) {
+                background()
+                throw e
+            }
+        }
+        return visit
+    }
+
+    fun end(visit: BrowserVisit) {
+        if (visits.end(visit)) disable()
+    }
+
     fun background() {
-        if (debuggingOn) handler.postDelayed(backgroundClose, 30_000L)
+        visits.revoke()
+        pages.clear()
+        disable()
     }
 
-    fun foreground() { handler.removeCallbacks(backgroundClose) }
+    /** 同一协程跨越等待、确认或页面变化后，在实际输入前再次检查。只在主线程直接调用。 */
+    fun allowed(visit: BrowserVisit?): Boolean {
+        if (!visits.valid(visit)) return false
+        if (owner?.let(::available) == true) return true
+        background()
+        return false
+    }
+
+    suspend fun canInteract() = withContext(Dispatchers.Main.immediate) { allowed(coroutineContext[BrowserVisit]) }
 
     private fun disable() {
-        if (!debuggingOn) return
+        val app = owner ?: return
+        owner = null
+        runCatching { app.unregisterReceiver(stopOnLock) }
         BrowserNetwork.detachAll()
-        // 一个个取出来再关：遍历和清空之间新放进来的也会被关掉，不会只清掉不关
         sessions.keys.toList().forEach { sessions.remove(it)?.close() }
         targets.clear()
         WebView.setWebContentsDebuggingEnabled(false)
-        debuggingOn = false
     }
 
     private suspend fun session(tab: JackBrowser.Tab): CdpSession? {
-        if (users == 0 || !debuggingOn || tab.web == null) return null
+        if (!canInteract() || tab.web == null) return null
         val lock = withContext(Dispatchers.Main) { locks.getOrPut(tab.id) { Mutex() } }
         return lock.withLock {
+            if (!canInteract()) return@withLock null
             sessions[tab.id]?.takeUnless { it.closed.value }?.let { return@withLock it }
             sessions.remove(tab.id)?.close()
             val view = withContext(Dispatchers.Main) { tab.web } ?: return@withLock null
@@ -111,19 +157,29 @@ internal object BrowserCdp {
                 val candidates = TargetMatch.candidates(
                     CdpDiscovery.list(transport, endpoint, timeoutMs = 2_000), claimed, url)
                 for (target in candidates) {
+                    if (!canInteract()) return@withLock null
                     val s = runCatching {
                         CdpSession.connect(transport, endpoint,
                             CdpDiscovery.webSocketPath(target.webSocketDebuggerUrl!!), handshakeTimeoutMs = 1_500)
                     }.getOrNull() ?: continue
-                    val found = runCatching {
-                        s.evaluate(TargetMatch.READ_SCRIPT, timeoutMs = 1_500)["value"]?.jsonPrimitive?.contentOrNull
-                    }.getOrNull()
-                    if (TargetMatch.isMarker(found, marker)) {
-                        sessions[tab.id] = s
-                        targets[tab.id] = target.id
-                        return@withLock s
+                    var retained = false
+                    try {
+                        val found = runCatching {
+                            s.evaluate(TargetMatch.READ_SCRIPT, timeoutMs = 1_500)["value"]?.jsonPrimitive?.contentOrNull
+                        }.getOrNull()
+                        if (TargetMatch.isMarker(found, marker)) {
+                            withContext(Dispatchers.Main.immediate) {
+                                if (allowed(coroutineContext[BrowserVisit]) && tab.web === view && locks[tab.id] === lock) {
+                                    sessions[tab.id] = s
+                                    targets[tab.id] = target.id
+                                    retained = true
+                                }
+                            }
+                            return@withLock s.takeIf { retained }
+                        }
+                    } finally {
+                        if (!retained) s.close()
                     }
-                    s.close()
                 }
                 null
             } catch (e: CancellationException) {
@@ -131,7 +187,7 @@ internal object BrowserCdp {
             } catch (_: Exception) {
                 null
             } finally {
-                withContext(Dispatchers.Main) { runCatching { view.evaluateJavascript(TargetMatch.CLEAR_SCRIPT, null) } }
+                withContext(NonCancellable + Dispatchers.Main) { runCatching { view.evaluateJavascript(TargetMatch.CLEAR_SCRIPT, null) } }
             }
         }
     }
@@ -155,13 +211,15 @@ internal object BrowserCdp {
     private suspend fun perform(tab: JackBrowser.Tab, action: String, block: suspend CdpInputScript.() -> Unit): Outcome {
         val s = session(tab)
         if (s == null) {
+            if (!canInteract()) return Outcome.UNCERTAIN
             tab.diag.add("CDP 连不上，$action 退回旧输入")
             return Outcome.FALLBACK
         }
         var eventAttempted = false
         val input = CdpInputScript(send = { method, params ->
+            check(canInteract() && sessions[tab.id] === s) { CHECK_FIRST }
             // 单纯移动鼠标失败时，没有发生点击或编辑，可以退回脚本。
-            if (method != "Input.dispatchMouseEvent" ||
+            if (action == "hover" || method != "Input.dispatchMouseEvent" ||
                 params["type"]?.jsonPrimitive?.contentOrNull != "mouseMoved") eventAttempted = true
             s.send(method, params, timeoutMs = 2_000)
         })
@@ -172,9 +230,11 @@ internal object BrowserCdp {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            sessions.remove(tab.id)?.close()
-            targets.remove(tab.id)
-            val status = failureOutcome(eventAttempted)
+            if (sessions.remove(tab.id, s)) {
+                s.close()
+                targets.remove(tab.id)
+            }
+            val status = failureOutcome(eventAttempted, canInteract())
             tab.diag.add("CDP $action 失败：${e.javaClass.simpleName}，" +
                 if (status == Outcome.FALLBACK) "退回旧输入" else "不重复输入")
             status
@@ -221,7 +281,12 @@ internal object BrowserCdp {
                     f.box.l.toFloat(), f.box.t.toFloat(), f.box.width.toFloat(), f.box.height.toFloat())
             }
         }
-        pages[tab.id] = KnownPage(key, viewport, refs)
+        val retained = withContext(Dispatchers.Main.immediate) {
+            (allowed(coroutineContext[BrowserVisit]) && sessions[tab.id] === s).also {
+                if (it) pages[tab.id] = KnownPage(key, viewport, refs)
+            }
+        }
+        if (!retained) return page
         tab.diag.add("CDP 元素融合：${probe.stats}，新增 ${refs.size}")
         return page.copy(items = items)
     }
@@ -266,6 +331,7 @@ internal object BrowserCdp {
     suspend fun focus(tab: JackBrowser.Tab, n: Int): Boolean {
         val ref = pages[tab.id]?.refs?.get(n) ?: return false
         val s = session(tab) ?: return false
+        if (!canInteract() || sessions[tab.id] !== s) return false
         return runCatching { s.send("DOM.focus", buildJsonObject {
             put("backendNodeId", ref.backendId)
         }, timeoutMs = 1_000) }.isSuccess
@@ -280,7 +346,16 @@ internal object BrowserCdp {
         locks.remove(tab.id)
     }
 
-    internal fun failureOutcome(eventAttempted: Boolean) = if (eventAttempted) Outcome.UNCERTAIN else Outcome.FALLBACK
+    /** jack_browser.js 只有明确的 {ok:true} 才是输入完成；空回调不等于成功，不能接着回车。 */
+    internal fun scriptInputError(raw: String): String? {
+        val answer = runCatching { Json.parseToJsonElement(raw) as? JsonObject }
+            .getOrNull() ?: return CHECK_FIRST
+        if ("err" in answer) return (answer["err"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: CHECK_FIRST
+        return if (answer["ok"] == JsonPrimitive(true)) null else CHECK_FIRST
+    }
+
+    internal fun failureOutcome(eventAttempted: Boolean, visitActive: Boolean = true) =
+        if (eventAttempted || !visitActive) Outcome.UNCERTAIN else Outcome.FALLBACK
 
     suspend fun act(tab: JackBrowser.Tab, x: Double, y: Double, op: String, arg: String, clear: Boolean): Outcome {
         if (op == "key" && BrowserCdpKeys.named(arg) == null) return Outcome.FALLBACK

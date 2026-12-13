@@ -1,6 +1,8 @@
 package com.jack.ai.tools
 
 import com.jack.ai.data.SafeFile
+import com.jack.ai.data.GeneratedFile
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -25,7 +27,14 @@ object TaskCheckpoint {
     const val UNKNOWN = "（任务在这一步做到一半时被系统打断，结果不明：可能已经做了，也可能没做。发送、提交、下单、删除、付款这类往外做的事，" +
         "先查清楚有没有做成（看已发送、订单、对话记录、网页上的状态），确认没做过才做；查不清就别做，在结果里写明这一步需要用户确认。只读的步骤重做就行。）"
 
-    data class Saved(val messages: List<JsonObject>, val spent: Double) {
+    data class Saved(
+        val messages: List<JsonObject>,
+        val spent: Double,
+        val files: List<GeneratedFile> = emptyList(),
+        val requesting: Boolean = false,
+        val answer: String? = null,
+        val roundId: String? = null,
+    ) {
         /** 断点里已有的外发、追加类操作，不因模型换了调用编号或 JSON 字段顺序就再做一次。 */
         fun guardReplay(next: JsonObject) {
             val requested = effects(next).toSet()
@@ -47,8 +56,9 @@ object TaskCheckpoint {
     class Blocked(message: String, cause: Exception? = null) : Exception(message, cause)
     class Delivered : Exception()
 
+    const val UNCONFIRMED_REQUEST = "上次模型请求是否完成或计费还不确定，已停止自动重发。请核对用量和已有结果后手动处理。"
     private const val UNREADABLE = "无法确认上次的任务进度，已停止自动执行。请检查存储和操作记录后手动处理。"
-    private const val UNCERTAIN = "上次操作的结果不明，已停止自动执行。请先核对发送、提交等记录，再手动处理。"
+    internal const val UNCERTAIN = "上次操作的结果不明，已停止自动执行。请先核对发送、提交等记录，再手动处理。"
 
     fun file(dir: File, id: String): File {
         // UUID 和旧版目标路径不变。其他编号不能简单替换成下划线，否则不同任务会串用进度。
@@ -63,6 +73,12 @@ object TaskCheckpoint {
     fun keyOf(prompt: String) = java.security.MessageDigest.getInstance("SHA-256")
         .digest(prompt.toByteArray()).joinToString("") { "%02x".format(it) }
 
+    // 只对明确无需联网的内置工具放宽断网限制。脚本、浏览器、自定义工具可能访问网络，不能假定离线。
+    private val local = setOf("get_goal", "update_goal", "read_file", "list_files", "list_tables", "query_table",
+        "list_routines", "list_library", "file_history", "work_note", "update_plan")
+    internal fun permitted(policy: com.jack.ai.data.background.BackgroundDecision, tool: String?): Boolean =
+        if (tool in local) policy.allowLocal else policy.allowNetwork
+
     /** 必须先落盘才准执行工具。写入失败保留原断点，不让上层把异常当成网络错误重试。 */
     @Synchronized
     private fun write(f: File, o: JsonObject) {
@@ -73,10 +89,18 @@ object TaskCheckpoint {
         }
     }
 
-    fun save(f: File, key: String, messages: List<JsonObject>, spent: Double, now: Long = System.currentTimeMillis(), run: String? = null) {
+    fun save(
+        f: File, key: String, messages: List<JsonObject>, spent: Double, now: Long = System.currentTimeMillis(),
+        run: String? = null, requesting: Boolean = false, files: List<GeneratedFile> = emptyList(),
+        answer: String? = null, roundId: String? = null,
+    ) {
         write(f, buildJsonObject {
             put("key", key); put("at", now); put("spent", spent)
             if (run != null) put("run", run)
+            if (requesting) put("requesting", true)
+            if (answer != null) put("answer", answer)
+            if (roundId != null) put("round", roundId)
+            if (files.isNotEmpty()) put("files", Json.encodeToJsonElement(ListSerializer(GeneratedFile.serializer()), files))
             put("messages", JsonArray(messages))
         })
     }
@@ -84,11 +108,22 @@ object TaskCheckpoint {
     /** 收件箱写完后只留本次执行的回执，避免系统在 Worker 返回之前杀进程导致从头重跑。 */
     fun delivered(f: File, run: String) = write(f, buildJsonObject { put("delivered", run) })
 
+    /** 只给调度层判断是否仅需交付；真正读取时仍须核对任务指令和执行号。 */
+    fun completed(f: File, runId: String): Boolean {
+        if (!f.exists()) return false
+        return runCatching {
+            val o = Json.parseToJsonElement(f.readText()).jsonObject
+            o["delivered"] == JsonPrimitive(runId) ||
+                (o["run"] == JsonPrimitive(runId) && o["answer"] is JsonPrimitive && o["requesting"] == null)
+        }.getOrDefault(false)
+    }
+
     /** 只读工具可重查。其余缺结果时，不靠模型自行判断是否重试。 */
     private val repeatable = setOf("use_skill", "read_file", "get_goal", "web_search", "read_webpage")
 
     fun resume(f: File, key: String, run: String?, legacyPrompt: String?, legacyRun: String?): Saved? {
         val saved = load(f, key, run = run, legacyPrompt = legacyPrompt, legacyRun = legacyRun) ?: return null
+        if (saved.requesting) throw Blocked(UNCONFIRMED_REQUEST)
         val last = saved.messages.indexOfLast { it["role"] == JsonPrimitive("assistant") && it["tool_calls"] != null }
         if (last < 0) return saved
         val calls = saved.messages[last]["tool_calls"] as? JsonArray ?: throw Blocked(UNREADABLE)
@@ -125,12 +160,23 @@ object TaskCheckpoint {
         val msgs = try { (o["messages"] as JsonArray).map { it.jsonObject } } catch (e: Exception) { throw Blocked(UNREADABLE, e) }
         if (old && ((msgs.getOrNull(1)?.get("content") as? JsonPrimitive)?.content?.endsWith(legacyPrompt!!) != true))
             throw Blocked(UNREADABLE)
+        val requesting = when (o["requesting"]) {
+            null, JsonPrimitive(false) -> false
+            JsonPrimitive(true) -> true
+            else -> throw Blocked(UNREADABLE)
+        }
+        val answer = o["answer"]?.let { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content ?: throw Blocked(UNREADABLE) }
+        val files = try {
+            o["files"]?.let { Json.decodeFromJsonElement(ListSerializer(GeneratedFile.serializer()), it) }.orEmpty()
+        } catch (e: Exception) { throw Blocked(UNREADABLE, e) }
+        val spent = s("spent")?.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 } ?: throw Blocked(UNREADABLE)
         val repaired = repair(msgs)
         if (repaired.none { (it["role"] as? JsonPrimitive)?.content == "tool" }) {
             if (msgs.any { it["tool_calls"] != null }) throw Blocked(UNREADABLE)
-            return null
+            // 第一次请求可能已计费但还没调工具。本人核实后清掉请求栅栏，也不能丢失该次花费和文件。
+            if (!requesting && answer == null && !(sameRun && (spent > 0 || files.isNotEmpty()))) return null
         }
-        return Saved(repaired, s("spent")?.toDoubleOrNull() ?: throw Blocked(UNREADABLE))
+        return Saved(repaired, spent, files, requesting, answer, s("round"))
     }
 
     fun clear(f: File) { f.delete() }

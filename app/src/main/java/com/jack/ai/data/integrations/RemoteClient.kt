@@ -166,7 +166,8 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     }
 
     /** 写回答（同一条消息反复写，网页上实时更新）。state：running / done / error。 */
-    fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String, actualModel: Pair<String, String>? = null) {
+    fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String,
+              actualModel: Pair<String, String>? = null, deferDelivery: Boolean = false) {
         val payload = buildJsonObject {
             put("reply_to", replyTo); put("text", text); put("state", state)
             actualModel?.let { (ref, label) -> put("actualModelRef", ref); put("actualModelLabel", label) }
@@ -174,6 +175,10 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
             put("files", buildJsonArray { files.forEach { add(json.encodeToJsonElement(RemoteFile.serializer(), it)) } })
         }
         val queue = outbox
+        if (deferDelivery) {
+            if (state == "done" || state == "error") queue?.defer(replyTo, payload)
+            return
+        }
         if (queue != null && (state == "done" || state == "error")) queue.finish(replyTo, payload, ::postReply)
         else postReply(payload)
     }

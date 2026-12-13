@@ -75,10 +75,19 @@ object BrowserDownloads {
     private fun pump() {
         BrowserQueue.starts(tasks.map { it.state }).forEach { index ->
             val t = tasks[index]
+            if (t.state != State.QUEUED) return@forEach
+            BrowserDownloadService.backgroundBlock(app, network = t.pausable)?.let { reason ->
+                interruptBackground(reason) { it.pausable == t.pausable }
+                if (tasks.any { it.state == State.QUEUED }) pump()
+                return
+            }
             t.state = State.RUNNING
             t.control.interrupted = false
             t.pauseRequested = false
-            BrowserDownloadService.start(app)
+            if (!BrowserDownloadService.start(app) && !BrowserDownloadService.visibleInKavi(app)) {
+                interruptBackground("系统未允许启动后台下载，请打开 Kavi 后继续")
+                return
+            }
             t.job = scope.launch {
                 var lastTime = System.currentTimeMillis()
                 var lastBytes = t.got
@@ -89,7 +98,10 @@ object BrowserDownloads {
                         val now = System.currentTimeMillis()
                         val speed = (got - lastBytes).coerceAtLeast(0) * 1000 / (now - lastTime).coerceAtLeast(1)
                         lastTime = now; lastBytes = got
-                        scope.launch { t.got = got; t.total = total; t.speed = speed }
+                        scope.launch {
+                            t.got = got; t.total = total; t.speed = speed
+                            BrowserDownloadService.changed()
+                        }
                     }
                     t.saved = saved; t.state = State.COMPLETE; t.result.complete(saved)
                     if (JackBrowser.userViewing && t.request.byUser) JackBrowser.tabs.find { it.id == t.request.tab }?.saved = saved
@@ -100,7 +112,7 @@ object BrowserDownloads {
                             t.state = State.CANCELLED
                             t.result.completeExceptionally(BrowserDownload.DownloadException("下载已取消"))
                         }
-                        t.pauseRequested -> t.state = State.PAUSED
+                        t.pauseRequested && e is BrowserDownload.Interrupted -> t.state = State.PAUSED
                         else -> {
                             t.state = State.FAILED; t.message = e.message ?: "下载失败"
                             t.result.completeExceptionally(e)
@@ -111,9 +123,28 @@ object BrowserDownloads {
                     t.job = null
                     if (t.incognito && t.result.isCompleted && JackBrowser.tabs.none { it.id == t.request.tab }) tasks.remove(t)
                     pump()
+                    BrowserDownloadService.changed(transition = true)
                 }
             }
         }
+    }
+
+    internal fun interruptBackground(reason: String, applies: (Task) -> Boolean = { true }) {
+        // 先冻结排队项；中断正在传输的任务时，finally 不会马上提起下一项。
+        val live = tasks.filter { applies(it) && (it.state == State.QUEUED || (it.state == State.RUNNING && it.job == null)) }
+        for (t in live) {
+            t.message = reason
+            if (t.pausable) t.state = State.PAUSED
+            else {
+                t.state = State.FAILED
+                t.result.completeExceptionally(BrowserDownload.DownloadException(reason))
+            }
+        }
+        tasks.filter { it.state == State.RUNNING && applies(it) }.forEach { t ->
+            t.message = reason
+            if (t.pausable) pause(t) else cancel(t)
+        }
+        BrowserDownloadService.changed(transition = true)
     }
     fun pause(t: Task) {
         if (!t.pausable) return
@@ -122,6 +153,7 @@ object BrowserDownloads {
     }
     fun resume(t: Task) {
         if (t.job != null || t.state != State.PAUSED) return
+        t.message = ""
         t.state = BrowserQueue.resume(t.state); pump()
     }
     fun cancel(t: Task) {

@@ -18,7 +18,7 @@ import kotlinx.coroutines.yield
 
 /** 任务中心只拿到状态和数量，不带站点、请求文字、文件或确认内容。 */
 internal data class RemoteLoad(val busy: Boolean = false, val waiting: Boolean = false, val queued: Int = 0, val mode: String? = null)
-internal enum class RemoteLink { OFF, CONNECTING, ONLINE, FAILED }
+internal enum class RemoteLink { OFF, CONNECTING, ONLINE, FAILED, PAUSED }
 internal data class RemoteActivity(val link: RemoteLink = RemoteLink.OFF, val load: RemoteLoad = RemoteLoad(),
                                    val lastSync: Long = 0, val unsent: Int = 0)
 

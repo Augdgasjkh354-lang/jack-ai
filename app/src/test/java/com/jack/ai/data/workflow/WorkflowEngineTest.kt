@@ -144,4 +144,43 @@ class WorkflowEngineTest {
         assertNull(WorkflowFormat.nextAt(w.copy(enabled = false), 0, tz))
         assertEquals("每周三、日 20:30", WorkflowFormat.describe(weekly.trigger))
     }
+
+    @Test fun rejectedExternalStepOrFailedReceiptMustNotRepeatAnAction() {
+        val w = wf("""{"name":"隔离测试","steps":[{"id":"a","type":"tool","tool":"send_email","onError":"retry","retries":2}]}""")
+        val network = Host().apply { failTimes = 1 }
+        val (failure, _) = run(w, network)
+        assertEquals("failed", failure.status)
+        assertEquals(1, network.calls.size)
+        assertTrue(failure.error.contains("未自动重试"))
+        val disk = Host()
+        val done = runBlocking { WorkflowEngine(disk).run(w) { throw java.io.IOException("no space") } }
+        assertEquals("failed", done.status)
+        assertEquals(1, disk.calls.size)
+        assertTrue(done.error.contains("剩余空间"))
+    }
+
+    @Test fun clockCatchupAndAtomicOutputRespectExistingData() {
+        val w = Workflow(name = "监控", trigger = WfTrigger(type = "schedule", repeat = "watch", everyMin = 15), createdAt = 123)
+        val now = w.createdAt + 16 * 60_000
+        assertEquals(w.createdAt + 15 * 60_000, Workflows.missed(w, now))
+        assertNull(Workflows.missed(w.copy(lastFiredAt = now), now))
+        assertNull(Workflows.missed(w.copy(enabled = false), now))
+        assertTrue(listOf(WfStep(type = "if", then = listOf(WfStep(type = "ai")))).needsNetwork())
+        assertFalse(listOf(WfStep(type = "file")).needsNetwork())
+        val dir = java.nio.file.Files.createTempDirectory("kavi-workflow-output").toFile()
+        try {
+            val existing = dir.resolve("result.txt.tmp").apply { writeText("用户文件") }
+            val target = dir.resolve("result.txt").apply { writeText("旧结果") }
+            writeWorkflowOutput(target, "新结果")
+            assertEquals("用户文件", existing.readText())
+            assertEquals("新结果", target.readText())
+            val blocked = dir.resolve("folder").apply { mkdir() }
+            blocked.resolve("kept").writeText("原件")
+            assertTrue(runCatching { writeWorkflowOutput(blocked, "替换") }.isFailure)
+            assertEquals("原件", blocked.resolve("kept").readText())
+            assertTrue(dir.listFiles()!!.none { it.name.startsWith(".tmp-") })
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

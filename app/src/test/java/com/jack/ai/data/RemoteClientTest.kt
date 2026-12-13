@@ -26,6 +26,28 @@ class RemoteClientTest {
     private val base = System.getenv("REMOTE_SITE_URL").orEmpty()
     private val key = System.getenv("REMOTE_SITE_KEY").orEmpty()
 
+    @Test fun backgroundPolicyDefersOnlyTheFinalReplyWithoutSendingAnything() {
+        val root = Files.createTempDirectory("deferred-outbox").toFile()
+        try {
+            MockWebServer().use { site ->
+                val url = site.url("/").toString()
+                fun queue() = RemoteOutbox(root, url, "synthetic-key", { true }) {}
+                val client = RemoteClient(url, "synthetic-key", OkHttpClient()).apply { outbox = queue() }
+                client.reply(7, "部分进度", emptyList(), emptyList(), "running", deferDelivery = true)
+                assertEquals(0, client.outbox!!.count)
+                client.reply(7, "已停止新步骤", emptyList(), emptyList(), "error", deferDelivery = true)
+                assertEquals(0, site.requestCount)
+                client.outbox = queue()
+                assertEquals(1, client.outbox!!.count)
+                site.enqueue(MockResponse().setBody("""{"ok":true}"""))
+                client.resendReplies()
+                client.resendReplies()
+                assertEquals(1, site.requestCount)
+                assertTrue(site.takeRequest().body.readUtf8().contains("已停止新步骤"))
+            }
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun onlyTheFinalPacketIsResentAfterReconnectingWithTheSameIdentity() {
         val root = Files.createTempDirectory("outbox").toFile()
         try {

@@ -22,6 +22,7 @@ import com.jack.ai.ui.PageReader
 /** 「朗读这页」切到后台、锁屏时保活，通知栏和锁屏上能暂停、继续、停（耳机按键也行）。念的事在 PageReader。 */
 class ReadAloudService : Service() {
     private lateinit var session: MediaSessionCompat
+    private var foreground = false
 
     override fun onCreate() {
         super.onCreate()
@@ -50,7 +51,8 @@ class ReadAloudService : Service() {
     }
 
     private fun update() {
-        val title = PageReader.title ?: "朗读网页"
+        // 媒体会话元数据也会出现在系统锁屏、车载和耳机界面，不只受通知可见性控制。
+        val title = "Kavi 正在朗读"
         val playing = PageReader.active && !PageReader.paused
         val progress = if (PageReader.total > 0) "第 ${PageReader.index + 1} / ${PageReader.total} 段" else ""
         session.setMetadata(MediaMetadataCompat.Builder().putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
@@ -62,13 +64,17 @@ class ReadAloudService : Service() {
         fun action(name: String) = PendingIntent.getService(this, name.hashCode(), Intent(this, ReadAloudService::class.java).setAction(name),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this, 0, Intent(this, BrowserActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_widget_chat)
+        val n = NotificationCompat.Builder(this, CHANNEL).publicTask(this, CHANNEL, "Kavi 正在朗读")
+            .setSmallIcon(R.drawable.ic_widget_chat)
             .setContentTitle(title).setContentText("朗读中 · $progress").setContentIntent(open).setOngoing(playing).setOnlyAlertOnce(true)
             .addAction(if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
                 if (playing) "暂停" else "继续", action("toggle"))
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", action("stop"))
             .setStyle(MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1)).build()
-        ServiceCompat.startForeground(this, ID, n, if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+        if (!foreground) {
+            ServiceCompat.startForeground(this, ID, n, if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+            foreground = true
+        } else runCatching { getSystemService(NotificationManager::class.java).notify(ID, n) }
     }
 
     override fun onDestroy() {
@@ -93,7 +99,7 @@ class ReadAloudService : Service() {
         fun refresh() { runCatching { current?.update() } }
 
         fun stop() {
-            current?.let {
+            current?.takeIf { it.foreground }?.let {
                 ServiceCompat.stopForeground(it, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 it.stopSelf()
             }

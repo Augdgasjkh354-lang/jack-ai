@@ -266,6 +266,19 @@ class Store(context: Context) {
         return out
     }
 
+    /** 步骤边界只刷这一个对话。与普通保存走同一把锁、同一条串行队列，不覆盖 Worker 的新目标。 */
+    internal fun saveReplySnapshot(c: Conversation) = synchronized(LOCK) {
+        val old = loadConversation(c.id)
+        if (old == null) {
+            val f = convFile(c.id)
+            if (f.exists() || File(convDir, "${f.name}.bak").exists())
+                throw java.io.IOException("无法核对原对话编号，已停止写入")
+        }
+        val next = if (old != null && old.goalChangedAt > c.goalChangedAt)
+            c.copy(goal = old.goal, goalChangedAt = old.goalChangedAt) else c
+        if (old != next) writeConv(next)
+    }
+
     /** 全部对话，最近更新的在前。 */
     fun loadConversations(): List<Conversation> = synchronized(LOCK) {
         loadConversationFiles().apply { sortByDescending { it.updatedAt } }
@@ -362,7 +375,9 @@ class Store(context: Context) {
     fun saveRoutines(list: List<Routine>) = save("routines.json", Routine.serializer(), list)
 
     fun addInbox(item: InboxItem) = synchronized(LOCK) {
-        val list = loadUnlocked("inbox.json", InboxItem.serializer()) + item
+        val current = loadUnlocked("inbox.json", InboxItem.serializer())
+        if (current.any { it.convId == item.convId && it.answerId == item.answerId }) return@synchronized
+        val list = current + item
         atomicWrite("inbox.json", json.encodeToString(ListSerializer(InboxItem.serializer()), list))
         Unit
     }

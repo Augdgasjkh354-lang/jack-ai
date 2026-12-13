@@ -207,6 +207,10 @@ internal fun ChatViewModel.continueWriting() {
     val conv = _state.value.current ?: return
     if (busy(conv.id) || tooMany(conv.id)) return
     val m = conv.messages.lastOrNull()?.takeIf { it.role == "assistant" && it.truncated && it.content.isNotBlank() } ?: return
+    if (m.replyStage in setOf("request", "tool", "review")) {
+        _state.update { it.copy(toast = "上一次请求或操作结果不明，请先核对进度和费用，再发送新的继续指令。") }
+        return
+    }
     val settings = _state.value.settings
     val ep0 = settings.endpoint(m.model.ifBlank { settings.model })?.takeIf { it.apiKey.isNotBlank() }
         ?: settings.endpoint()?.takeIf { it.apiKey.isNotBlank() }
@@ -214,7 +218,12 @@ internal fun ChatViewModel.continueWriting() {
     val convId = conv.id
     patchMessage(convId, m.id) { it.copy(truncated = false) }
     launchReply(convId) { done ->
-        WorkService.start(getApplication(), convId, conv.title, false)
+        clearReplyBackgroundLoss(convId)
+        val token = WorkService.start(getApplication(), convId, conv.title, false,
+            ownerJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job])
+        var finished = false
+        var sent = false
+        var cut = false
         try {
             val (chatMemory, projectMemory) = knowledge.memoryTexts(conv)
             val input = PromptBuilder.Input(settings, conv, _state.value.project(conv.projectId),
@@ -231,25 +240,50 @@ internal fun ChatViewModel.continueWriting() {
                 hist += msg("user", "你上一条回答写到长度上限被截断了。从中断的地方直接接着写，不要重复已经写过的内容，不要加开场白。")
                 ep0
             }
-            var cut = false
-            client.stream(ep, hist, ThinkLevel.OFF, settings.temperature, null).collect { ev ->
+            WorkService.awaitTurn(getApplication(), convId)
+            guardReplyBackground(convId)
+            checkpointReply(convId, m.id, "request")
+            guardReplyBackground(convId)
+            sent = true
+            var lastSaved = 0L
+            client.stream(ep, hist, ThinkLevel.OFF, settings.temperature, null, avoidUncertainReplay = true).collect { ev ->
                 when (ev) {
-                    is StreamEvent.Text -> if (ev.content.isNotEmpty()) patchMessage(convId, m.id) { it.copy(content = it.content + ev.content) }
+                    is StreamEvent.Text -> if (ev.content.isNotEmpty()) {
+                        WorkService.stream(getApplication(), convId)
+                        patchMessage(convId, m.id) { it.copy(content = it.content + ev.content) }
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (lastSaved == 0L || now - lastSaved >= 5000) {
+                            checkpointReply(convId, m.id, null)
+                            lastSaved = now
+                        }
+                    }
                     is StreamEvent.Usage -> core.recordSpend(convId, ev.endpoint ?: ep0, ev.promptTokens, ev.cacheHit, ev.completionTokens, ev.prefix, exact = ev.exactCost)
                     is StreamEvent.Finish -> cut = ev.reason == "length"
                     else -> {}
                 }
             }
             if (cut) patchMessage(convId, m.id) { it.copy(truncated = true) }
+            finished = true
         } catch (e: CancellationException) {
+            patchMessage(convId, m.id) { it.copy(truncated = true) }
             throw e
         } catch (e: Exception) {
             patchMessage(convId, m.id) { it.copy(truncated = true) }
             _state.update { it.copy(toast = "接着写失败：${e.message ?: "网络问题"}") }
         } finally {
+            try {
+                withContext(NonCancellable) {
+                    checkpointReply(convId, m.id, if (finished) "" else if (sent) "review" else "interrupted")
+                }
+            } catch (_: com.jack.ai.tools.TaskCheckpoint.Blocked) {
+                _state.update { it.copy(toast = "继续写的进度未能保存，请检查剩余空间。") }
+                finished = false
+            }
+            clearReplyBackgroundLoss(convId)
             done()
             persist()
-            WorkService.finish(getApplication(), convId, conv.title, "接着写完了", false)
+            WorkService.finish(getApplication(), convId, conv.title, if (cut) "到达输出长度限制，已保留进度" else "接着写完了",
+                false, notifyResult = finished, token = token)
         }
     }
 }

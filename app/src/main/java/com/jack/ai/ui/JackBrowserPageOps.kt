@@ -75,7 +75,8 @@ internal fun JackBrowser.ensureLaidOut(w: WebView) {
     w.layout(0, 0, dm.widthPixels, dm.heightPixels)
 }
 
-internal suspend fun JackBrowser.eval(ctx: Context, js: String): String = withContext(Dispatchers.Main) {
+internal suspend fun JackBrowser.eval(ctx: Context, js: String, input: Boolean = false): String = withContext(Dispatchers.Main) {
+    if (input) check(BrowserCdp.allowed(coroutineContext[BrowserVisit])) { BrowserCdp.CHECK_FIRST }
     val w = pinned()?.web ?: webView(ctx)
     ensureLaidOut(w)
     suspendCancellableCoroutine { cont -> w.evaluateJavascript(js) { r -> if (cont.isActive) cont.resume(r ?: "null") } }
@@ -142,6 +143,7 @@ internal suspend fun JackBrowser.inspect(ctx: Context, n: Int): JsonObject? {
 
 /** 对某个编号的元素做动作；CDP 不可用时沿用脚本输入。 */
 internal suspend fun JackBrowser.act(ctx: Context, n: Int, op: String, arg: String = "", clear: Boolean = false): String? {
+    if (!BrowserCdp.canInteract()) return BrowserCdp.CHECK_FIRST
     agentAt = System.currentTimeMillis()
     withContext(Dispatchers.Main) { error = null; pageDone = CompletableDeferred() }
     val t = pinned() ?: tab
@@ -185,7 +187,7 @@ internal suspend fun JackBrowser.act(ctx: Context, n: Int, op: String, arg: Stri
             if ((at?.get("found") as? JsonPrimitive)?.content == "true") {
                 fun coord(k: String) = (at[k] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: 0.0
                 delay(300)
-                val focused = op != "key" || unwrap(eval(ctx, BrowserScripts.focus(ctx, n))) == "true"
+                val focused = op != "key" || unwrap(eval(ctx, BrowserScripts.focus(ctx, n), input = true)) == "true"
                 if (focused) outcome = BrowserCdp.act(pinned() ?: tab, coord("x"), coord("y"), op, arg, clear)
             }
         }
@@ -195,8 +197,8 @@ internal suspend fun JackBrowser.act(ctx: Context, n: Int, op: String, arg: Stri
         return "CDP 输入中途断开，网页可能已经收到这次操作。先读页面确认，不要直接重复提交。"
     }
     val err = if (outcome == BrowserCdp.Outcome.DONE) null else {
-        val raw = unwrap(eval(ctx, BrowserScripts.act(ctx, n, op, arg, clear)))
-        runCatching { (json.parseToJsonElement(raw).jsonObject["err"] as? JsonPrimitive)?.content }.getOrNull()
+        val raw = unwrap(eval(ctx, BrowserScripts.act(ctx, n, op, arg, clear), input = true))
+        BrowserCdp.scriptInputError(raw)
     }
     settle()
     return err ?: withContext(Dispatchers.Main) { error }
@@ -216,6 +218,7 @@ internal suspend fun JackBrowser.markText(ctx: Context, text: String): JsonObjec
  * 要滑动的组件都认。坐标是截图（look）上的像素。网页窗口不在屏幕上时退回用脚本点那个位置。
  */
 internal suspend fun JackBrowser.touch(ctx: Context, x1: Float, y1: Float, x2: Float = x1, y2: Float = y1, durationMs: Long = 60): String? {
+    if (!BrowserCdp.canInteract()) return BrowserCdp.CHECK_FIRST
     agentAt = System.currentTimeMillis()
     val w = withContext(Dispatchers.Main) { (pinned()?.web ?: webView(ctx)).also { ensureLaidOut(it) } }
     val t = pinned() ?: tab
@@ -244,8 +247,10 @@ internal suspend fun JackBrowser.touch(ctx: Context, x1: Float, y1: Float, x2: F
             withContext(Dispatchers.Main) { gesture(w, ax, ay, bx, by, durationMs) }
         } else {
             // 不在屏幕上：触摸事件不一定送得到，退回脚本（只能点，不能划）
+            if (isSwipe) return "网页未挂到窗口，不能安全滑动，请打开对应标签页。"
             val k = w.width.toFloat() / cssWidth
-            eval(ctx, "(function(){var e=document.elementFromPoint(${ax / k},${ay / k});if(e){e.click();}})();1")
+            val sent = eval(ctx, "(function(){var e=document.elementFromPoint(${ax / k},${ay / k});if(!e)return false;e.click();return true})()", input = true)
+            if (sent != "true") return BrowserCdp.CHECK_FIRST
         }
     }
     settle()
@@ -260,16 +265,24 @@ internal suspend fun JackBrowser.gesture(w: WebView, x1: Float, y1: Float, x2: F
     fun send(action: Int, x: Float, y: Float, at: Long) {
         val e = android.view.MotionEvent.obtain(t0, at, action, x, y, 0)
         e.source = android.view.InputDevice.SOURCE_TOUCHSCREEN
-        w.dispatchTouchEvent(e)
-        e.recycle()
+        try { check(w.dispatchTouchEvent(e)) { BrowserCdp.CHECK_FIRST } } finally { e.recycle() }
     }
+    val visit = kotlin.coroutines.coroutineContext[BrowserVisit]
+    check(BrowserCdp.allowed(visit)) { BrowserCdp.CHECK_FIRST }
     send(android.view.MotionEvent.ACTION_DOWN, x1, y1, t0)
-    for (i in 1..steps) {
-        delay(durationMs / steps)
-        val f = i.toFloat() / steps
-        send(android.view.MotionEvent.ACTION_MOVE, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, android.os.SystemClock.uptimeMillis())
+    var sent = false
+    try {
+        for (i in 1..steps) {
+            delay(durationMs / steps)
+            check(w.isAttachedToWindow && BrowserCdp.allowed(visit)) { BrowserCdp.CHECK_FIRST }
+            val f = i.toFloat() / steps
+            send(android.view.MotionEvent.ACTION_MOVE, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f, android.os.SystemClock.uptimeMillis())
+        }
+        send(android.view.MotionEvent.ACTION_UP, x2, y2, android.os.SystemClock.uptimeMillis())
+        sent = true
+    } finally {
+        if (!sent) runCatching { send(android.view.MotionEvent.ACTION_CANCEL, x1, y1, android.os.SystemClock.uptimeMillis()) }
     }
-    send(android.view.MotionEvent.ACTION_UP, x2, y2, android.os.SystemClock.uptimeMillis())
 }
 
 /** 截图上这个位置是什么（动手前看要不要问用户）：和 inspect 一样的信息，或 frame=true（读不到的嵌入框）。 */
@@ -368,20 +381,32 @@ internal fun JackBrowser.tableRows(o: JsonObject?): Int {
  * 上传对话文件夹里的文件：用手指点编号 n 的上传按钮（网页只认真的点击才肯弹选文件），
  * 网页要文件时把这个文件交过去。返回出错原因，成功返回 null。
  */
-internal suspend fun JackBrowser.upload(ctx: Context, n: Int, file: java.io.File): String? {
+internal suspend fun JackBrowser.upload(ctx: Context, n: Int, file: java.io.File, source: Tab, navigation: Long, url: String): String? {
+    val visit = kotlin.coroutines.coroutineContext[BrowserVisit] ?: return BrowserCdp.CHECK_FIRST
     val (x, y) = centerOf(ctx, n) ?: return "找不到编号 $n，页面可能变了"
     val uri = androidx.core.content.FileProvider.getUriForFile(app, app.packageName + ".files", file)
-    uploadTaken = false
-    agentUpload = uri
+    val pending = JackBrowser.AgentUpload(uri, visit, navigation, url)
     try {
+        val ready = withContext(Dispatchers.Main) {
+            if (!BrowserCdp.allowed(visit) || tab !== source || source.navigation != navigation ||
+                source.web?.url != url || source.upload != null) return@withContext false
+            source.upload = pending
+            true
+        }
+        if (!ready) return "页面或授权已变化，请重新核实上传目标。"
         touch(ctx, x, y)?.let { return it }
-        val end = System.currentTimeMillis() + 3000
-        while (!uploadTaken && System.currentTimeMillis() < end) delay(200)
-        if (!uploadTaken) return "点了编号 $n，但网页没有要文件（可能不是上传按钮，或者网页窗口不在屏幕上）。可以 look 看看上传按钮在哪，或者请用户自己传。"
+        val end = android.os.SystemClock.elapsedRealtime() + 3000
+        while (!pending.taken && android.os.SystemClock.elapsedRealtime() < end) {
+            if (!BrowserCdp.canInteract()) return BrowserCdp.CHECK_FIRST
+            delay(200)
+        }
+        if (!pending.taken) return "网页没有领取文件，请核实上传目标或请用户自己上传。"
         settle()
         return null
     } finally {
-        agentUpload = null
+        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+            if (source.upload === pending) source.upload = null
+        }
     }
 }
 
@@ -405,7 +430,8 @@ internal fun JackBrowser.tabList(ids: Set<Int>): String = taskTabs(ids).joinToSt
 
 /** 关掉挡着网页的弹窗（下 App、领券、Cookie 提示），返回关掉了什么。 */
 internal suspend fun JackBrowser.dismissPopups(ctx: Context): List<String> {
-    val raw = unwrap(eval(ctx, BrowserScripts.dismiss(ctx)))
+    if (!BrowserCdp.canInteract()) return emptyList()
+    val raw = unwrap(eval(ctx, BrowserScripts.dismiss(ctx), input = true))
     val closed = runCatching { (json.parseToJsonElement(raw) as kotlinx.serialization.json.JsonArray).map { (it as JsonPrimitive).content } }.getOrDefault(emptyList())
     if (closed.isNotEmpty()) delay(300)
     return closed
@@ -446,6 +472,7 @@ internal suspend fun JackBrowser.back(ctx: Context): Boolean {
     BrowserPacing.before(t)
     BrowserCdp.observeNetwork(t)
     val ok = withContext(Dispatchers.Main) {
+        check(BrowserCdp.allowed(coroutineContext[BrowserVisit])) { BrowserCdp.CHECK_FIRST }
         val w = webView(ctx)
         if (w.canGoBack()) { pageDone = CompletableDeferred(); clearError(); w.goBack(); true } else false
     }
@@ -487,6 +514,7 @@ internal suspend fun JackBrowser.netFailsSince(ctx: Context, seq: Int): List<Bro
  */
 internal suspend fun JackBrowser.snapshot(ctx: Context, out: java.io.File, maxWidth: Int = 480): Boolean {
     val bmp = withContext(Dispatchers.Main) {
+        if (!BrowserCdp.allowed(coroutineContext[BrowserVisit])) return@withContext null
         val w = webView(ctx)
         ensureLaidOut(w)
         if (w.width <= 0 || w.height <= 0) return@withContext null
@@ -517,6 +545,7 @@ internal suspend fun JackBrowser.snapshot(ctx: Context, out: java.io.File, maxWi
  * 网页窗口没放在任何界面里时可能截不出东西，返回 null。
  */
 internal suspend fun JackBrowser.screenshot(ctx: Context, page: Page): String? = withContext(Dispatchers.Main) {
+    if (!BrowserCdp.allowed(coroutineContext[BrowserVisit])) return@withContext null
     val w = webView(ctx)
     ensureLaidOut(w)
     if (w.width <= 0 || w.height <= 0) return@withContext null

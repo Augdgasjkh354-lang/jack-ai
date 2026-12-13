@@ -60,6 +60,13 @@ sealed interface StreamEvent {
 
 class ApiException(message: String, val code: Int = 0, val serviceCode: String = "") : Exception(message)
 
+/** 有确切拒绝或连接尚未建立时才允许自动重发。读超时、断流和网关错误都可能已计费。 */
+internal fun safeToResend(e: Throwable): Boolean = when (e) {
+    is ApiException -> e.code in setOf(400, 401, 402, 403, 404, 422, 429)
+    is java.net.ConnectException, is java.net.UnknownHostException, is java.net.NoRouteToHostException -> true
+    else -> false
+}
+
 internal fun JsonElement?.str(): String =
     if (this == null || this is JsonNull) "" else (this as? JsonPrimitive)?.content ?: ""
 
@@ -115,21 +122,22 @@ class DeepSeekClient(
         thinking: ThinkLevel,
         temperature: Float,
         tools: JsonArray? = null,
+        avoidUncertainReplay: Boolean = false,
     ): Flow<StreamEvent> {
-        if (ep.fallbacks.isEmpty()) return streamOne(ep, messages, thinking, temperature, tools)
+        if (ep.fallbacks.isEmpty()) return streamOne(ep, messages, thinking, temperature, tools, avoidUncertainReplay = avoidUncertainReplay)
         return kotlinx.coroutines.flow.flow {
             val order = Failover.order(ep)
             for ((i, cand) in order.withIndex()) {
                 var started = false
                 try {
-                    streamOne(cand, messages, if (cand.reasoning) thinking else ThinkLevel.OFF, temperature, tools).collect { ev ->
+                    streamOne(cand, messages, if (cand.reasoning) thinking else ThinkLevel.OFF, temperature, tools, avoidUncertainReplay = avoidUncertainReplay).collect { ev ->
                         started = true
                         emit(if (ev is StreamEvent.Usage && cand.key != ep.key) ev.copy(endpoint = cand) else ev)
                     }
                     Failover.succeeded(ep, cand)
                     return@flow
                 } catch (e: Throwable) {
-                    if (started || i == order.lastIndex || !Failover.worthSwitching(e)) throw e
+                    if (started || i == order.lastIndex || !Failover.worthSwitching(e) || (avoidUncertainReplay && !safeToResend(e))) throw e
                 }
             }
         }
@@ -142,6 +150,7 @@ class DeepSeekClient(
         temperature: Float,
         tools: JsonArray? = null,
         jsonMode: Boolean = false,
+        avoidUncertainReplay: Boolean = false,
     ): Flow<StreamEvent> = callbackFlow {
         val format = ApiFormat.of(ep)
         val native = when (format) {
@@ -196,11 +205,18 @@ class DeepSeekClient(
             if (viaSocket) { channel.close(); return@callbackFlow }
         }
 
+        val payload = body.toRequestBody("application/json".toMediaType())
         val request = Request.Builder()
             .url(native?.url ?: (ep.baseUrl.trimEnd('/') + "/chat/completions"))
             .apply { if (native != null) native.headers.forEach { (k, v) -> header(k, v) } else header("Authorization", "Bearer ${ep.apiKey}") }
             .header("Accept", "text/event-stream")
-            .post(body.toRequestBody("application/json".toMediaType()))
+            // 连接已写入后不让 HTTP 库绕过上层断点自行重发同一份生成请求。
+            .post(if (!avoidUncertainReplay) payload else object : okhttp3.RequestBody() {
+                override fun contentType() = payload.contentType()
+                override fun contentLength() = payload.contentLength()
+                override fun writeTo(sink: okio.BufferedSink) = payload.writeTo(sink)
+                override fun isOneShot() = true
+            })
             .build()
 
         val call = http.newCall(request)

@@ -1,111 +1,402 @@
 package com.jack.ai
 
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
+import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
+import android.os.Looper
+import android.os.SystemClock
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.jack.ai.WorkTaskNotifications.ID
+import com.jack.ai.WorkTaskNotifications.Row
 import com.jack.ai.data.Routines
+import com.jack.ai.data.background.BackgroundPolicy
+import com.jack.ai.tools.TaskCheckpoint
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.UUID
 
-/**
- * 回答期间（Chat 和 Work 都是）开着的前台服务：App 切到后台也不会被系统停掉，通知栏显示进度。
- * 应用进程里的回答引擎负责干活，服务负责保持进程运行和显示通知。
- */
+/** 回答由应用进程持有。只有系统已经准入且仍有活跃步骤时，服务才能持有唤醒锁。 */
 class WorkService : Service() {
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        try {
-            ServiceCompat.startForeground(
-                this, ID, summary(this),
-                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
-            )
-            resumeWakeAfterForeground(this)
-        } catch (e: Exception) {
-            // 某些情况下（比如 App 不在前台时）系统不让开前台服务：不开也能照常干活，只是可能被停掉
-            stopSelf()
-        }
-        return START_NOT_STICKY
+    private var wake: WorkWake? = null
+    private val main = Handler(Looper.getMainLooper())
+    private var nextPost = 0L
+    private val pendingPost = Runnable {
+        synchronized(Companion) { if (owner === this) post(this) }
     }
 
-    override fun onTimeout(startId: Int, fgsType: Int) {
-        // Android 15 用完后台时限。停服务而不是停回答：不伪报完成，也不重跑已发出去的请求。
-        pauseWakeAfterTimeout()
+    /** 密集的工具和输出回调共用一次尾部刷新，不为耗时显示轮询。 */
+    private fun progressChanged() {
+        val now = SystemClock.elapsedRealtime()
+        if (now >= nextPost) post(this)
+        else {
+            main.removeCallbacks(pendingPost)
+            main.postDelayed(pendingPost, nextPost - now)
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun promote(notification: Notification) =
+        ServiceCompat.startForeground(this, ID, notification,
+            if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0)
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = synchronized(Companion) {
+        // 迟到的启动请求、系统重建或旧通知都不能凭空重新执行任务。
+        if (requested == null || intent?.getStringExtra("request") != requested || runs.values.none { it.active }) {
+            if (owner == null) {
+                // 即便任务先结束，也必须兑现已发出的 startForegroundService；否则部分版本会杀进程。
+                // 仅同步确认后撤下，不建立执行权、不拿锁，也不能停止排队中的另一个新请求。
+                if (intent?.hasExtra("request") == true) runCatching {
+                    promote(WorkTaskNotifications.closing(this))
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                stopSelfResult(startId)
+            }
+            return START_NOT_STICKY
+        }
+        requested = null
+        try {
+            promote(notification(this))
+        } catch (_: Exception) {
+            stopSelf()
+            denied(this, "系统未允许后台运行，请回到 Kavi 查看进度")
+            return START_NOT_STICKY
+        }
+        owner = this
+        wake = WorkWake(applicationContext) {
+            synchronized(Companion) {
+                if (owner === this) {
+                    wake?.sample()
+                    updateWake()
+                }
+            }
+        }.also { it.observe() }
+        admitted(this)
+        START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) = synchronized(Companion) {
+        // Android 15 只给几秒钟，不能等网络回包、文件落盘或下一次进度。
         stopSelf()
+        if (owner === this) {
+            quotaClosed = true
+            detach()
+            denied(this, "系统后台运行时长已用完，请回到 Kavi 查看进度")
+        }
+    }
+
+    private fun detach() {
+        owner = null
+        main.removeCallbacks(pendingPost)
+        wake?.close()
+        wake = null
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onDestroy() {
+        synchronized(Companion) {
+            if (owner === this) {
+                detach()
+                denied(this, "后台服务已停止，请回到 Kavi 查看进度")
+            }
+        }
+        super.onDestroy()
     }
 
     companion object {
-        private const val CHANNEL = "work"
-        private const val ID = 7301
-        /** 上次更新通知的时间，免得刷太勤。 */
-        @Volatile private var lastUpdate = 0L
+        private enum class Phase { RUNNING, REQUESTED, SAVING, PAUSED, RESUMING }
+        private class Run(var work: Boolean, val canPause: Boolean, val job: Job?) {
+            val token = UUID.randomUUID().toString()
+            val started = SystemClock.elapsedRealtime()
+            var last = started
+            var step = 0
+            var status = "正在准备"
+            var waiting = 0
+            var loss: String? = null
+            var phase = Phase.RUNNING
+            var gate: CompletableDeferred<Unit>? = null
+            val active get() = waiting == 0 && phase != Phase.PAUSED
 
-        /** 一个正在进行的回答：对话标题、最新进度、是不是 Work、什么时候开始的。 */
-        private data class Run(val title: String, val text: String, val work: Boolean, val at: Long)
-        /** 正在进行的回答（几个对话可以同时答），一条通知里一起显示；全都结束才关前台服务。 */
-        private val runs = java.util.concurrent.ConcurrentHashMap<String, Run>()
+            fun row(id: String): Row {
+                val stage = when (phase) {
+                    Phase.REQUESTED -> "当前步骤结束后暂停"
+                    Phase.SAVING -> "正在保存进度"
+                    Phase.PAUSED -> "已暂停"
+                    Phase.RESUMING -> "正在恢复"
+                    Phase.RUNNING -> if (step == 0) status else "第 ${step} 步 · $status"
+                }
+                return Row(id, token, work, System.currentTimeMillis() - (SystemClock.elapsedRealtime() - started),
+                    stage, canPause && phase == Phase.RUNNING)
+            }
+        }
 
-        /**
-         * 回答期间不让手机睡着：前台服务只保证进程不被停掉，息屏后 CPU 照样会休眠，
-         * 模型的回答传到一半就卡住、断开。干完（或半小时没有新进度）就放开。
-         */
-        private var wake: android.os.PowerManager.WakeLock? = null
-        private var wakeAt = 0L
-        @Volatile private var timedOut = false
-        private const val WAKE_MS = 30 * 60_000L
+        // 启动、结束、系统回调共用这把锁，最后一个任务收尾不能误撤后来任务的通知。
+        private val runs = linkedMapOf<String, Run>()
+        private var owner: WorkService? = null
+        private var requested: String? = null
+        private var quotaClosed = false
+        private val paused = MutableStateFlow<Set<String>>(emptySet())
+        internal val pausedIds = paused.asStateFlow()
+        private val pausable = MutableStateFlow<Set<String>>(emptySet())
+        internal val pausableIds = pausable.asStateFlow()
+        private val pauseRequested = MutableStateFlow<Set<String>>(emptySet())
+        internal val pauseRequestedIds = pauseRequested.asStateFlow()
 
-        @Synchronized
-        private fun keepAwake(ctx: Context) {
-            if (timedOut || runs.isEmpty()) return
-            val now = android.os.SystemClock.elapsedRealtime()
-            if (wake?.isHeld == true && now - wakeAt < WAKE_MS / 6) return
-            runCatching {
-                val w = wake ?: (ctx.applicationContext.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager)
-                    .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "Kavi:work").apply { setReferenceCounted(false) }.also { wake = it }
-                // 不计数的锁：再要一次就是把到期时间往后推
-                w.acquire(WAKE_MS)
-                wakeAt = now
+        private fun publishControls() {
+            pausable.value = runs.filterValues { it.active && it.canPause && it.phase == Phase.RUNNING }.keys
+            pauseRequested.value = runs.filterValues { it.phase == Phase.REQUESTED || it.phase == Phase.SAVING }.keys
+        }
+
+        private fun updateWake() {
+            owner?.wake?.update(runs.values.filter { it.active }.maxOfOrNull { it.last })
+        }
+
+        private fun notification(ctx: Context) =
+            WorkTaskNotifications.summary(ctx, runs.filterValues { it.active }.map { (id, r) -> r.row(id) })
+
+        private fun post(ctx: Context) {
+            val service = owner ?: return
+            if (!Routines.canNotify(ctx)) return
+            service.main.removeCallbacks(service.pendingPost)
+            service.nextPost = SystemClock.elapsedRealtime() + 1_000L
+            runCatching { NotificationManagerCompat.from(ctx).notify(ID, notification(ctx)) }
+        }
+
+        private fun denied(ctx: Context, reason: String) {
+            requested = null
+            val app = ctx.applicationContext as? KaviApp
+            for ((id, run) in runs) {
+                if (run.phase == Phase.RESUMING) {
+                    run.phase = Phase.PAUSED
+                    WorkTaskNotifications.paused(ctx, run.row(id), reason = reason)
+                }
+                if (run.active) run.loss = reason
+                if (run.active && app?.loadedState != null) {
+                    Handler(Looper.getMainLooper()).post {
+                        if (synchronized(this) { owner == null && runs[id] === run && run.active }) {
+                            app.chatViewModel.backgroundLost(id, reason)
+                        }
+                    }
+                }
+            }
+        }
+
+        private fun admitted(ctx: Context) {
+            // 另一任务先获准、旧任务稍后才确认时，两者可共用当前服务。不能沿用旧的拒绝原因。
+            for ((id, run) in runs) if (run.active && run.loss != null) {
+                run.loss = null
+                val app = ctx.applicationContext as? KaviApp
+                if (app?.loadedState != null) app.chatViewModel.clearReplyBackgroundLoss(id)
+            }
+            for ((id, run) in runs) if (run.phase == Phase.RESUMING) {
+                run.phase = Phase.RUNNING
+                run.last = SystemClock.elapsedRealtime()
+                paused.value -= id
+                WorkTaskNotifications.clearPaused(ctx, run.token)
+                val gate = run.gate
+                run.gate = null
+                // 恢复用户代码不能占着服务锁。
+                Handler(Looper.getMainLooper()).post { gate?.complete(Unit) }
+            }
+            publishControls()
+            updateWake()
+        }
+
+        /** 仅新任务、用户回答确认和用户主动继续可发起服务请求。进度更新不能自我拉活。 */
+        private fun refresh(ctx: Context, mayStart: Boolean) {
+            publishControls()
+            if (runs.values.none { it.active }) {
+                requested = null
+                owner?.let { it.detach(); it.stopSelf() }
+                return
+            }
+            if (owner != null) {
+                admitted(ctx)
+                post(ctx)
+            } else if (mayStart && requested == null) {
+                if (MainActivity.visible) quotaClosed = false
+                if (quotaClosed) {
+                    denied(ctx, "系统后台运行时长已用完，请回到 Kavi 查看进度")
+                    return
+                }
+                val request = UUID.randomUUID().toString()
+                requested = request
+                val intent = Intent(ctx, WorkService::class.java).putExtra("request", request)
+                if (runCatching { ContextCompat.startForegroundService(ctx, intent) }.getOrNull() == null) {
+                    denied(ctx, "系统未允许后台运行，请回到 Kavi 查看进度")
+                }
             }
         }
 
         @Synchronized
-        private fun letSleep() { runCatching { wake?.takeIf { it.isHeld }?.release() } }
-
-        @Synchronized
-        private fun pauseWakeAfterTimeout() {
-            timedOut = true
-            letSleep()
-        }
-
-        @Synchronized
-        private fun resumeWakeAfterForeground(ctx: Context) {
-            if (!timedOut) return
-            timedOut = false
-            keepAwake(ctx)
-        }
-
-        private fun channel(ctx: Context) {
-            val nm = ctx.getSystemService(NotificationManager::class.java)
-            if (nm.getNotificationChannel(CHANNEL) == null) {
-                nm.createNotificationChannel(NotificationChannel(CHANNEL, "回答和任务进度", NotificationManager.IMPORTANCE_LOW))
+        internal fun refreshPrivacy(ctx: Context) {
+            post(ctx)
+            runs.forEach { (id, run) ->
+                if (run.phase == Phase.PAUSED) WorkTaskNotifications.paused(ctx, run.row(id))
             }
         }
 
-        private fun openIntent(ctx: Context, convId: String?) = PendingIntent.getActivity(
-            ctx, (convId ?: "work").hashCode(),
-            Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN_CHAT)
-                .putExtra("convId", convId).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        @Synchronized
+        internal fun owns(id: String, token: String) = runs[id]?.token == token
 
-        /** 通知的标题和文字：一个回答就照旧；几个同时进行就写「N 个在回答」，下面一行一个。点开最新开始的那个。 */
+        @Synchronized
+        fun start(ctx: Context, convId: String, title: String, work: Boolean, canPause: Boolean = false, ownerJob: Job? = null): String {
+            val run = Run(work, canPause, ownerJob ?: (ctx.applicationContext as? KaviApp)?.replyEngine?.jobs?.get(convId))
+            runs.put(convId, run)?.let { old ->
+                old.gate?.cancel()
+                if (convId in paused.value) {
+                    paused.value -= convId
+                    WorkTaskNotifications.clearPaused(ctx, old.token)
+                }
+            }
+            refresh(ctx, mayStart = true)
+            return run.token
+        }
+
+        private fun advance(ctx: Context, run: Run, stage: String, newStep: Boolean = false) {
+            if (!run.active || run.phase == Phase.RESUMING) return
+            val now = SystemClock.elapsedRealtime()
+            val changed = newStep || stage != run.status
+            if (!changed && now - run.last < 1_000) return
+            run.last = now
+            run.status = stage
+            updateWake()
+            if (changed) owner?.progressChanged()
+        }
+
+        @Synchronized
+        fun progress(ctx: Context, convId: String, title: String, text: String, work: Boolean) {
+            val run = runs[convId] ?: return
+            run.work = run.work || work
+            advance(ctx, run, "正在使用工具")
+        }
+
+        @Synchronized
+        internal fun stream(ctx: Context, convId: String) {
+            runs[convId]?.let { advance(ctx, it, "模型正在生成") }
+        }
+
+        @Synchronized
+        internal fun waiting(ctx: Context, convId: String, value: Boolean) {
+            val run = runs[convId] ?: return
+            // 取消确认也会执行 finally；这不是用户同意继续，不能因此重开服务。
+            if (!value && (run.waiting == 0 || run.job?.isActive == false)) return
+            run.waiting += if (value) 1 else -1
+            if (run.waiting == 0) run.last = SystemClock.elapsedRealtime()
+            refresh(ctx, mayStart = run.waiting == 0)
+        }
+
+        @Synchronized
+        internal fun pause(ctx: Context, convId: String): Boolean {
+            val r = runs[convId] ?: return false
+            if (!r.canPause || r.phase != Phase.RUNNING || !r.active) return false
+            r.gate = CompletableDeferred()
+            r.phase = Phase.REQUESTED
+            publishControls()
+            post(ctx)
+            return true
+        }
+
+        /** 只在模型请求、工具调用之间暂停。保留当前调用的结果，绝不取消后再重放。 */
+        internal suspend fun awaitTurn(ctx: Context, convId: String, beforePause: suspend () -> Unit = {}) {
+            val run = synchronized(this) { runs[convId] } ?: throw CancellationException("任务已停止")
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                var save = false
+                val gate = synchronized(this) {
+                    val r = runs[convId]?.takeIf { it === run } ?: throw CancellationException("任务已停止")
+                    if (r.phase == Phase.RUNNING) {
+                        // 主线程记录提示前另一线程也可能已经来到下一次调用边界。
+                        if (!MainActivity.visible) r.loss?.let { throw TaskCheckpoint.Blocked(it) }
+                        r.step++
+                        advance(ctx, r, "正在处理", newStep = true)
+                        return
+                    }
+                    if (r.phase == Phase.REQUESTED) {
+                        save = true
+                        r.phase = Phase.SAVING
+                    }
+                    requireNotNull(r.gate)
+                }
+                if (save) {
+                    try {
+                        beforePause()
+                    } catch (t: Throwable) {
+                        gate.cancel()
+                        throw t
+                    }
+                    synchronized(this) {
+                        val r = runs[convId]?.takeIf { it.gate === gate } ?: throw CancellationException("任务已结束")
+                        r.phase = Phase.PAUSED
+                        paused.value += convId
+                        refresh(ctx, mayStart = false)
+                        WorkTaskNotifications.paused(ctx, r.row(convId))
+                    }
+                }
+                gate.await()
+            }
+        }
+
+        @Synchronized
+        internal fun resume(ctx: Context, convId: String): Boolean {
+            val r = runs[convId]?.takeIf { it.phase == Phase.PAUSED } ?: return false
+            if (!MainActivity.visible) {
+                val policy = BackgroundPolicy.evaluate(ctx)
+                if (!policy.allowNetwork) {
+                    WorkTaskNotifications.paused(ctx, r.row(convId), reason = policy.reason ?: "请打开对话后继续")
+                    return false
+                }
+            }
+            r.phase = Phase.RESUMING
+            refresh(ctx, mayStart = true)
+            return r.phase != Phase.PAUSED
+        }
+
+        @Synchronized
+        internal fun control(ctx: Context, id: String, token: String, action: String) {
+            val r = runs[id]?.takeIf { it.token == token } ?: return
+            val app = ctx.applicationContext as? KaviApp ?: return
+            if (app.loadedState == null || r.job == null || !r.job.isActive || app.replyEngine.jobs[id] !== r.job) return
+            when (action) {
+                "pause" -> pause(ctx, id)
+                "resume" -> resume(ctx, id)
+                "stop" -> app.chatViewModel.stop(id)
+            }
+        }
+
+        fun goalInfo(ctx: Context, convId: String, workerId: UUID, startedAt: Long, goalId: String, step: String = "") =
+            WorkTaskNotifications.goal(ctx, convId, workerId, startedAt, goalId, step)
+
+        fun finish(ctx: Context, convId: String, title: String, result: String, work: Boolean,
+                   notifyResult: Boolean = true, token: String? = null) {
+            synchronized(this) {
+                val run = runs[convId] ?: return
+                if (token != null && run.token != token) return
+                runs.remove(convId)
+                run.gate?.cancel()
+                if (convId in paused.value) {
+                    paused.value -= convId
+                    WorkTaskNotifications.clearPaused(ctx, run.token)
+                }
+                refresh(ctx, mayStart = false)
+            }
+            if (notifyResult && !MainActivity.visible) {
+                Routines.notify(ctx, "work-$convId", "Kavi 的回答已结束", "点开对话查看结果或中断原因", openChat = convId)
+            }
+        }
+
         internal fun summaryText(runs: List<Pair<String, Triple<String, String, Boolean>>>,
                                  preview: (String) -> Boolean = { true }): Pair<String, String> {
             val list = runs.map { (id, row) ->
@@ -117,78 +408,5 @@ class WorkService : Service() {
             }
             return "${list.size} 个在同时进行" to list.joinToString("\n") { (_, r) -> "${r.first}：${r.second.ifBlank { "进行中…" }}" }
         }
-
-        private fun summary(ctx: Context) = run {
-            channel(ctx)
-            val list = runs.entries.sortedBy { it.value.at }.map { it.key to Triple(it.value.title, it.value.text, it.value.work) }
-                .ifEmpty { listOf("" to Triple("", "", false)) }
-            val state = (ctx.applicationContext as? KaviApp)?.loadedState
-            val locked = ctx.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true
-            val (title, text) = summaryText(list) { !locked && state?.canPreviewTask(it) == true }
-            NotificationCompat.Builder(ctx, CHANNEL)
-                .publicTask(ctx, CHANNEL, "Kavi 正在处理任务")
-                .setSmallIcon(R.drawable.ic_widget_chat)
-                .setContentTitle(title)
-                .setContentText(text.lineSequence().first())
-                .setStyle(NotificationCompat.BigTextStyle().bigText(text))
-                .setOngoing(true)
-                .setOnlyAlertOnce(true)
-                .setProgress(0, 0, true)
-                .setContentIntent(openIntent(ctx, list.last().first.ifEmpty { null }))
-                .build()
-        }
-
-        private fun post(ctx: Context) {
-            if (timedOut || !Routines.canNotify(ctx)) return
-            try {
-                NotificationManagerCompat.from(ctx).notify(ID, summary(ctx))
-            } catch (_: SecurityException) {
-            }
-        }
-
-        internal fun refreshPrivacy(ctx: Context) {
-            if (runs.isNotEmpty()) post(ctx)
-        }
-
-        fun start(ctx: Context, convId: String, title: String, work: Boolean) {
-            runs[convId] = Run(title, "", work, System.currentTimeMillis())
-            keepAwake(ctx)
-            // 已经在前台就只是更新通知；没开过就开（重复开会更新同一条通知）
-            runCatching { androidx.core.content.ContextCompat.startForegroundService(ctx, Intent(ctx, WorkService::class.java)) }
-        }
-
-        /** 更新通知上的进度文字（最多每秒一次）。 */
-        fun progress(ctx: Context, convId: String, title: String, text: String, work: Boolean) {
-            runs.computeIfPresent(convId) { _, old -> old.copy(title = title, text = text, work = work) } ?: return
-            keepAwake(ctx)
-            val now = System.currentTimeMillis()
-            if (now - lastUpdate < 1000) return
-            lastUpdate = now
-            post(ctx)
-        }
-
-        /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。续做复用任务进度通知。 */
-        fun foregroundInfo(ctx: Context): androidx.work.ForegroundInfo =
-            if (Build.VERSION.SDK_INT >= 29) androidx.work.ForegroundInfo(ID, summary(ctx), ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            else androidx.work.ForegroundInfo(ID, summary(ctx))
-
-        /** 干完了：别的还在进行就只更新通知，全都完了才关掉前台服务；App 不在眼前时发一条完成通知。 */
-        fun finish(ctx: Context, convId: String, title: String, result: String, work: Boolean, notifyResult: Boolean = true) {
-            runs.remove(convId)
-            if (runs.isEmpty()) {
-                letSleep()
-                ctx.stopService(Intent(ctx, WorkService::class.java))
-                // 前台服务没开成时，进度是普通的常驻通知，停服务撤不掉它，要自己撤（不然一直挂着「正在回答」划不掉）
-                runCatching { NotificationManagerCompat.from(ctx).cancel(ID) }
-            } else post(ctx)
-            if (notifyResult && !MainActivity.visible) Routines.notify(ctx, "work-$convId", (if (work) "完成了：" else "回答好了：") + title, result, openChat = convId)
-        }
     }
 }
-
-/** 系统隐藏通知详情时仍能看到状态，不带对话名称、工具参数或回答。 */
-internal fun NotificationCompat.Builder.publicTask(ctx: Context, channel: String, label: String): NotificationCompat.Builder =
-    setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(
-        NotificationCompat.Builder(ctx, channel).setSmallIcon(R.drawable.ic_widget_chat)
-            .setContentTitle(label).setContentText("打开 Kavi 查看详情").build(),
-    )

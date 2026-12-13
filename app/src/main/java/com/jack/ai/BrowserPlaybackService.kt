@@ -11,7 +11,6 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
-import com.jack.ai.api.BrowserPages
 import com.jack.ai.ui.BrowserActivity
 import com.jack.ai.ui.JackBrowser
 
@@ -20,6 +19,7 @@ class BrowserPlaybackService : Service() {
     private lateinit var session: MediaSessionCompat
     private val handler = Handler(Looper.getMainLooper())
     private var idleSince = 0L
+    private var shown: Pair<Int, Boolean>? = null
     private val tick = object : Runnable {
         override fun run() {
             var t = JackBrowser.tabs.find { it.id == tabId }
@@ -52,10 +52,11 @@ class BrowserPlaybackService : Service() {
         if (action == "stop") stopSelf()
     }
     private fun update(t: JackBrowser.Tab) {
-        val title = if (t.incognito) "隐身标签页" else t.title.ifBlank { BrowserPages.host(t.address) }
-        val site = if (t.incognito) "" else BrowserPages.host(t.address)
-        session.setMetadata(MediaMetadataCompat.Builder().putString(MediaMetadataCompat.METADATA_KEY_TITLE, title)
-            .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, site).build())
+        val state = t.id to t.audible
+        if (shown == state) return
+        shown = state
+        val title = "Kavi 网页播放"
+        session.setMetadata(MediaMetadataCompat.Builder().putString(MediaMetadataCompat.METADATA_KEY_TITLE, title).build())
         session.setPlaybackState(PlaybackStateCompat.Builder().setActions(PlaybackStateCompat.ACTION_PLAY or
             PlaybackStateCompat.ACTION_PAUSE or PlaybackStateCompat.ACTION_PLAY_PAUSE or PlaybackStateCompat.ACTION_STOP)
             .setState(if (t.audible) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
@@ -63,13 +64,13 @@ class BrowserPlaybackService : Service() {
         fun action(name: String) = PendingIntent.getService(this, name.hashCode(), Intent(this, BrowserPlaybackService::class.java).setAction(name),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val open = PendingIntent.getActivity(this, 0, Intent(this, BrowserActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = NotificationCompat.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_widget_chat)
-            .setContentTitle(title).setContentText(site).setContentIntent(open).setOngoing(t.audible).setOnlyAlertOnce(true)
+        val n = NotificationCompat.Builder(this, CHANNEL).publicTask(this, CHANNEL, title).setSmallIcon(R.drawable.ic_widget_chat)
+            .setContentTitle(title).setContentIntent(open).setOngoing(t.audible).setOnlyAlertOnce(true)
             .addAction(if (t.audible) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
                 if (t.audible) "暂停" else "播放", action(if (t.audible) "pause" else "play"))
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止", action("stop"))
             .setStyle(MediaStyle().setMediaSession(session.sessionToken).setShowActionsInCompactView(0, 1)).build()
-        ServiceCompat.startForeground(this, ID, n, if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+        runCatching { getSystemService(NotificationManager::class.java).notify(ID, n) }
     }
     /** 系统要求一启动就进前台：先挂一个简单的通知，tick 里再换成带标题和按钮的。 */
     private var foreground = false
@@ -91,7 +92,7 @@ class BrowserPlaybackService : Service() {
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         session.release()
-        current = null
+        if (current === this) current = null
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = null
@@ -106,6 +107,6 @@ class BrowserPlaybackService : Service() {
             runCatching { androidx.core.content.ContextCompat.startForegroundService(ctx, Intent(ctx, BrowserPlaybackService::class.java)) }
         }
         /** 只停已经在跑的；还没起来的会在 tick 里发现没在放、自己停。 */
-        fun stop() { current?.stopSelf() }
+        fun stop() { current?.takeIf { it.foreground }?.stopSelf() }
     }
 }

@@ -21,6 +21,9 @@ internal suspend fun ToolSession.goalTool(name: String, args: JsonObject): Strin
         else -> Goals.change(app, conv.id, conv) { old ->
             requireNotNull(old) { "还没有目标，请先 create_goal" }
             val status = args["status"].text().ifBlank { old.status }
+            require(!(old.inRound && old.status in setOf("paused", "blocked") && status != old.status)) {
+                "未结算的任务已暂停，请用户核对进度、操作和费用后在对话顶部继续"
+            }
             old.update(status, args["progress"].text()).let { g ->
                 if (interactive && status == "active" && old.status != "active") g.copy(autoRounds = 0, inRound = false) else g
             }

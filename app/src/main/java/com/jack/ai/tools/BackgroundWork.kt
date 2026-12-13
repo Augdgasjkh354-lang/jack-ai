@@ -22,6 +22,7 @@ import com.jack.ai.data.Store
 import com.jack.ai.data.ThinkLevel
 import com.jack.ai.data.activeSkills
 import com.jack.ai.data.backgroundEndpoint
+import com.jack.ai.data.background.BackgroundPolicy
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.globalAllowed
 import com.jack.ai.data.workMemoryAllowed
@@ -44,13 +45,10 @@ class BackgroundToolHost(ctx: Context) : ToolHost {
     override fun setMemories(list: List<MemoryItem>) {}
     override fun editCards(transform: (List<Flashcard>) -> List<Flashcard>) = store.saveCards(transform(store.loadCards()))
     override fun saveRoutine(r: Routine) {
-        val list = Routines.edited(store.loadRoutines(), r)
-        store.saveRoutines(list)
-        Routines.schedule(app, list.first { it.id == r.id })
+        Routines.saveEdited(app, r)
     }
     override fun deleteRoutine(id: String) {
-        Routines.cancel(app, id)
-        store.saveRoutines(store.loadRoutines().filterNot { it.id == id })
+        Routines.delete(app, id)
     }
     override fun libraryIndex() = LibraryIndex(com.jack.ai.data.KnowledgeBases.searchable(store))
     override fun projectIndex(p: Project) =
@@ -99,6 +97,8 @@ suspend fun runBackgroundWork(
     goalSpent: Double = 0.0,
     /** 目标：这一轮是上次被杀、接着做的（断点里记的花费是这一轮被杀前花的，要接上）；新的一轮从 0 算。 */
     roundResumed: Boolean = false,
+    /** 同一目标有多轮；一轮只有一个交付编号。 */
+    goalRoundId: String? = null,
     /** 拿到这次的工具会话（手机操作考试看它读到过哪些屏幕）。 */
     onSession: (ToolSession) -> Unit = {},
     /** 这是哪一次执行（WorkManager 的任务编号）：同一次的断点隔多久都接着用，见 TaskCheckpoint.save。 */
@@ -107,7 +107,15 @@ suspend fun runBackgroundWork(
     keepCheckpoint: Boolean = false,
     onProgress: (String) -> Unit = {},
 ): TaskResult {
-    val startedAt = System.currentTimeMillis()
+    val checkpoint = TaskCheckpoint.file(ctx.filesDir, r.id)
+    val prompt = r.prompt.ifBlank { r.title }
+    val cpKey = goalId ?: TaskCheckpoint.keyOf((brief ?: "") + prompt)
+    val cpRun = goalId ?: runId
+    val previous = TaskCheckpoint.resume(checkpoint, cpKey, cpRun, prompt.takeIf { brief == null && goalId == null }, r.id)
+    // 上次已拿到结果，仅交付。这里不能先要求网络、模型凭据或预算，也不能重复扣费。
+    if (cpRun != null && previous?.answer != null && previous.roundId == goalRoundId) {
+        return TaskResult(previous.answer, previous.files, spent = previous.spent)
+    }
     val host = BackgroundToolHost(ctx)
     val store = host.store
     val s = store.loadSettings()
@@ -148,14 +156,8 @@ suspend fun runBackgroundWork(
         },
     )
     // 上次半路被打断了：从断点接着做（系统提示换成这次的，时间是新的）
-    val checkpoint = TaskCheckpoint.file(ctx.filesDir, r.id)
-    val prompt = r.prompt.ifBlank { r.title }
-    val cpKey = goalId ?: TaskCheckpoint.keyOf((brief ?: "") + prompt)
-    // 目标的断点按目标认（同一个目标隔几天接着做），定时任务按这一次执行认
-    val cpRun = goalId ?: runId
     var resumed = false
     var spent = 0.0
-    val previous = TaskCheckpoint.resume(checkpoint, cpKey, cpRun, prompt.takeIf { brief == null && goalId == null }, r.id)
     previous?.let { saved ->
         resumed = true
         val fresh = messages.first()
@@ -165,10 +167,17 @@ suspend fun runBackgroundWork(
         val notes = runCatching { com.jack.ai.data.WorkNotes.recall(com.jack.ai.data.Workspace.dir(ctx, com.jack.ai.data.Workspace.key(conv))) }.getOrDefault("")
         messages += buildJsonObject { put("role", "user"); put("content", TaskCheckpoint.RESUME_NOTE + notes) }
         // 目标的断点一直留着（一轮接一轮），里面的花费是上一轮存的：新的一轮从 0 算，免得每轮都把以前的再加一遍
-        spent = if (goalId == null || roundResumed) saved.spent else 0.0
+        spent = if (goalId == null || (roundResumed && (saved.roundId == null || saved.roundId == goalRoundId))) saved.spent else 0.0
         onProgress("接着上次断掉的地方做")
     }
-    val files = mutableListOf<GeneratedFile>()
+    val files = previous?.takeIf { it.roundId == goalRoundId }?.files.orEmpty().toMutableList()
+    fun checkpointNow(requesting: Boolean = false, answer: String? = null) = TaskCheckpoint.save(
+        checkpoint, cpKey, messages, spent, run = cpRun, requesting = requesting, files = files, answer = answer, roundId = goalRoundId)
+    fun allowed(tool: String? = null) {
+        if (cpRun == null) return
+        val state = BackgroundPolicy.evaluate(ctx)
+        if (!TaskCheckpoint.permitted(state, tool)) throw TaskCheckpoint.Blocked(state.reason ?: "后台运行条件不满足，请稍后继续。")
+    }
     val session = ToolSession(host, s, conv, project, skills, object : ToolUi {
         override fun started(label: String) = onProgress(label)
         override fun finished(label: String, record: SearchRecord) {}
@@ -194,7 +203,7 @@ suspend fun runBackgroundWork(
     }
     val thinking = if (ep.reasoning && ep.deepseek) s.workThinking else ThinkLevel.OFF
     val client = DeepSeekClient()
-    val agent = Agent({ msgs, t -> client.stream(ep, msgs, thinking, s.temperature, t) }, sendReasoning = ep.deepseek && thinking.effort != null)
+    val agent = Agent({ msgs, t -> client.stream(ep, msgs, thinking, s.temperature, t, avoidUncertainReplay = cpRun != null) }, sendReasoning = ep.deepseek && thinking.effort != null)
     // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。只观察本次会话占用的手机端口。
     val goalMonitor = if (goalId != null) kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch {
         while (true) {
@@ -214,6 +223,7 @@ suspend fun runBackgroundWork(
             maxRounds = { session.maxRounds },
             maxToolCalls = { session.maxRounds },
             execute = { name, args ->
+                allowed(name)
                 val limit = s.workCostLimit
                 val quota = com.jack.ai.data.Quota.blocked(ctx, s)
                 if (quota != null) {
@@ -231,42 +241,57 @@ suspend fun runBackgroundWork(
                 else session.perform(name, args).also { log(com.jack.ai.data.RunLog.stepOf(name, it.status, it.text)) }.text
             },
             retool = { toolsFor(session.unlocked.toSet()) },
-            onTools = { TaskCheckpoint.save(checkpoint, cpKey, messages, spent, run = cpRun) },
+            onTools = { checkpointNow() },
             beforeTools = {
                 previous?.guardReplay(messages.last())
-                TaskCheckpoint.save(checkpoint, cpKey, messages, spent, run = cpRun)
+                checkpointNow()
             },
             slim = { msgs -> com.jack.ai.chat.ContextSlim.slim(msgs) },
+            avoidUncertainReplay = cpRun != null,
             beforeRequest = { _, _ ->
+                allowed()
                 // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。每次模型请求前现读状态与月度预算。
                 if (goalId != null) {
                     val g = com.jack.ai.data.Goals.current(ctx, conv.id)
                     if (g?.id != goalId || g.status != "active" || com.jack.ai.data.Goals.pauseForBudget(ctx, conv.id)) throw com.jack.ai.data.GoalStopped()
                 }
+                if (cpRun != null) checkpointNow(requesting = true)
             },
             onFinish = { final ->
-                if (goalId != null) {
+                if (cpRun != null) {
                     messages += final
-                    TaskCheckpoint.save(checkpoint, cpKey, messages, spent, run = cpRun)
+                    val answer = agent.lastRound.trim().ifBlank { agent.content.toString().trim() }
+                    if (answer.isBlank()) throw TaskCheckpoint.Blocked("这次没有收到有效结果，请核对用量后手动继续。")
+                    checkpointNow(answer = answer)
                 }
             },
             onUsage = { ev ->
                 val used = ev.endpoint ?: ep
-                store.addUsage(used, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "任务「${r.title.take(12)}」", exact = ev.exactCost)
                 spent += ev.exactCost ?: Pricing.priceAt(used, System.currentTimeMillis())
                     ?.let { Pricing.cost(it, ev.promptTokens, ev.cacheHit ?: 0, ev.completionTokens) } ?: 0.0
+                // 在结果落定之前仍保留“可能已执行”栅栏。断流返回的估算用量也不能随着下一次重启消失。
+                try {
+                    store.addUsage(used, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "任务「${r.title.take(12)}」", exact = ev.exactCost)
+                } finally {
+                    if (cpRun != null) checkpointNow(requesting = true)
+                }
             },
         )
     } catch (e: com.jack.ai.data.GoalStopped) {
         val g = com.jack.ai.data.Goals.current(ctx, conv.id)
-        if (g?.status == "complete") TaskCheckpoint.clear(checkpoint)
-        return TaskResult("目标${g?.label.orEmpty()}：${g?.objective.orEmpty()}\n${g?.progress?.lastOrNull().orEmpty()}", files, spent = spent)
+        val answer = "目标${g?.label.orEmpty()}：${g?.objective.orEmpty()}\n${g?.progress?.lastOrNull().orEmpty()}"
+        checkpointNow(answer = answer)
+        return TaskResult(answer, files, spent = spent)
+    } catch (e: Exception) {
+        // 安全拒绝可以重试；断流、超时及取消必须保留请求发出后的栅栏。
+        if (cpRun != null && com.jack.ai.api.safeToResend(e)) checkpointNow()
+        throw e
     } finally {
         goalMonitor?.cancel()
         // 占着浏览器的话放出来，聊天里等着用的回答接着用
         session.releaseBrowser()?.let { log(com.jack.ai.data.RunStep("phone-close", true, it)) }
     }
-    if (!keepCheckpoint && (goalId == null || com.jack.ai.data.Goals.current(ctx, conv.id)?.status == "complete")) TaskCheckpoint.clear(checkpoint)
+    if (!keepCheckpoint && goalId == null) TaskCheckpoint.clear(checkpoint)
     val text = agent.lastRound.trim().ifBlank { agent.content.toString().trim() }
     return if (text.isBlank()) TaskResult("（这次没有生成内容）", files, TaskStatus.FAILED, spent) else TaskResult(text, files, spent = spent)
 }

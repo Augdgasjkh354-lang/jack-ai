@@ -509,9 +509,9 @@ private fun RunHistory(routineId: String) {
     val fmt = remember { java.text.SimpleDateFormat("M月d日 HH:mm", java.util.Locale.CHINA) }
     fun mark(r: com.jack.ai.data.RunRecord) = when {
         r.interrupted() || r.status == "failed" || r.status == "needs_setup" -> "✗"
-        r.status == "running" -> "…"
+        r.status == "running" || r.status == "waiting" -> "…"
         r.status == "not_met" || r.status == "unchanged" || r.status == "cooldown" -> "○"
-        r.status == "unknown" || r.status == "partial" || r.status == "paused" -> "△"
+        r.status == "unknown" || r.status == "partial" || r.status == "paused" || r.status == "review" -> "△"
         else -> "✓"
     }
     val last = runs.first()

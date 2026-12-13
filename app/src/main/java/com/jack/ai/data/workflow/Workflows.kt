@@ -4,11 +4,8 @@ import android.app.AlarmManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -21,6 +18,15 @@ import com.jack.ai.data.queuedName
 import com.jack.ai.data.restoreAlarmIdentity
 import com.jack.ai.data.SearchRecord
 import com.jack.ai.data.Settings
+import com.jack.ai.data.SafeFile
+import com.jack.ai.data.ScheduleJournal
+import com.jack.ai.data.ScheduledTicket
+import com.jack.ai.data.background.BackgroundPolicy
+import com.jack.ai.data.background.ExitKind
+import com.jack.ai.data.background.RecoveryPolicy
+import com.jack.ai.data.scheduleKavi
+import com.jack.ai.data.scheduledConstraints
+import com.jack.ai.data.scheduledForeground
 import com.jack.ai.data.Store
 import com.jack.ai.data.Workspace
 import com.jack.ai.data.allSkills
@@ -77,9 +83,7 @@ object Workflows {
     }
 
     private fun saveAll(ctx: Context, list: List<Workflow>) = synchronized(LOCK) {
-        val f = file(ctx); val tmp = File(f.path + ".tmp")
-        tmp.writeText(WorkflowFormat.json.encodeToString(ListSerializer(Workflow.serializer()), list))
-        tmp.renameTo(f)
+        SafeFile.writeText(file(ctx), WorkflowFormat.json.encodeToString(ListSerializer(Workflow.serializer()), list))
         _all.value = list
         shareEntry(ctx, list)
     }
@@ -124,27 +128,31 @@ object Workflows {
     }
 
     /** 新建或替换（同 id），排好下一次。 */
-    fun save(ctx: Context, w: Workflow, now: Long = System.currentTimeMillis()): Workflow {
+    fun save(ctx: Context, w: Workflow, now: Long = System.currentTimeMillis()): Workflow = synchronized(LOCK) {
         val old = get(ctx, w.id)
-        val saved = w.copy(restoreEpoch = old?.restoreEpoch.orEmpty(), createdAt = old?.createdAt ?: w.createdAt.takeIf { it > 0 } ?: now, updatedAt = now,
+        val saved = w.copy(restoreEpoch = old?.restoreEpoch.orEmpty(), createdAt = old?.createdAt ?: w.createdAt.takeIf { it > 0 } ?: now,
+            updatedAt = maxOf(now, (old?.updatedAt ?: -1L) + 1),
             // 改了定时就从现在重新算
             lastFiredAt = if (old != null && old.trigger == w.trigger) old.lastFiredAt else 0)
         saveAll(ctx, load(ctx).filterNot { it.id == w.id } + saved)
         schedule(ctx, saved)
-        return saved
+        saved
     }
 
-    fun update(ctx: Context, id: String, f: (Workflow) -> Workflow) {
-        val w = get(ctx, id) ?: return
-        val n = f(w)
+    fun update(ctx: Context, id: String, f: (Workflow) -> Workflow) = synchronized(LOCK) {
+        val w = get(ctx, id) ?: return@synchronized
+        val n = f(w).let {
+            if (it.enabled != w.enabled) it.copy(updatedAt = maxOf(System.currentTimeMillis(), w.updatedAt + 1)) else it
+        }
         saveAll(ctx, load(ctx).map { if (it.id == id) n else it })
         schedule(ctx, n)
     }
 
-    fun delete(ctx: Context, id: String) {
+    fun delete(ctx: Context, id: String) = synchronized(LOCK) {
         cancel(ctx, id)
         saveAll(ctx, load(ctx).filterNot { it.id == id })
         runsFile(ctx, id).delete()
+        Unit
     }
 
     // ---------- 运行记录 ----------
@@ -153,22 +161,41 @@ object Workflows {
         runCatching { WorkflowFormat.json.decodeFromString(ListSerializer(WfRun.serializer()), runsFile(ctx, id).readText()) }.getOrDefault(emptyList())
     }
 
-    private fun addRun(ctx: Context, r: WfRun) = synchronized(LOCK) {
-        val list = (listOf(r) + runs(ctx, r.workflowId)).take(KEEP_RUNS)
-        runsFile(ctx, r.workflowId).apply { parentFile?.mkdirs() }.writeText(WorkflowFormat.json.encodeToString(ListSerializer(WfRun.serializer()), list))
+    internal fun addRun(ctx: Context, r: WfRun) = synchronized(LOCK) {
+        val list = (listOf(r) + runs(ctx, r.workflowId).filterNot { it.id == r.id }).take(KEEP_RUNS)
+        SafeFile.writeText(runsFile(ctx, r.workflowId), WorkflowFormat.json.encodeToString(ListSerializer(WfRun.serializer()), list))
     }
 
     // ---------- 定时 ----------
 
-    fun scheduleAll(ctx: Context) = load(ctx).forEach { runCatching { schedule(ctx, it) } }
+    fun scheduleAll(ctx: Context) = load(ctx).forEach { w ->
+        runCatching {
+            val due = missed(w, System.currentTimeMillis())
+            if (due != null) fire(ctx, w.id, w.restoreEpoch, due, w.updatedAt) else schedule(ctx, w)
+        }.onFailure {
+            runCatching { Routines.notify(ctx, "wf_${w.id}", "工作流未能安排", "请核对系统限制和存储空间", open = openIntent(ctx, w)) }
+        }
+    }
+
+    /** 只补最近的一次，不把新建或改过时间的工作流往过去套。 */
+    internal fun missed(w: Workflow, now: Long): Long? {
+        if (!w.enabled || w.trigger.type != "schedule") return null
+        val after = maxOf(w.createdAt, w.updatedAt, w.lastFiredAt)
+        if (after <= 0) return null
+        if (w.trigger.repeat in setOf("interval", "watch")) {
+            val interval = w.trigger.everyMin.coerceAtLeast(15) * 60_000L
+            return if (now - after >= interval) now - (now - after) % interval else null
+        }
+        val window = if (w.trigger.repeat == "once") Routines.CATCH_UP_MS else Routines.CATCH_UP_REPEAT_MS
+        return WorkflowFormat.nextAt(w, maxOf(after, now - window - 1))?.takeIf { it <= now }
+    }
 
     fun schedule(ctx: Context, w: Workflow) {
         val am = ctx.getSystemService(AlarmManager::class.java) ?: return
         val pi = alarm(ctx, w.id, w.restoreEpoch)
         am.cancel(pi)
         val t = WorkflowFormat.nextAt(w, System.currentTimeMillis()) ?: return
-        if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
-        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
+        am.scheduleKavi(t, alarm(ctx, w.id, w.restoreEpoch, t, w.updatedAt), reminder = false)
     }
 
     fun cancel(ctx: Context, id: String) {
@@ -180,19 +207,40 @@ object Workflows {
         wm.cancelAllWorkByTag("workflow:$id")
     }
 
-    private fun alarm(ctx: Context, id: String, restoreEpoch: String = "") = PendingIntent.getBroadcast(
+    private fun alarm(ctx: Context, id: String, restoreEpoch: String = "", due: Long = 0, version: Long = 0) = PendingIntent.getBroadcast(
         ctx, ("wf:$id").hashCode(),
         Intent(ctx, com.jack.ai.data.AlarmReceiver::class.java).setAction(ACTION)
-            .setData(restoreAlarmIdentity("workflow", id, restoreEpoch)).putExtra("id", id).putExtra("restoreEpoch", restoreEpoch),
+            .setData(restoreAlarmIdentity("workflow", id, restoreEpoch) ?: android.net.Uri.Builder().scheme("kavi-task").authority("workflow").appendPath(id).build())
+            .putExtra("id", id).putExtra("restoreEpoch", restoreEpoch).putExtra("due", due).putExtra("version", version),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
-    /** 到点了：交给后台跑，记下这次到点，排下一次。 */
-    fun fire(ctx: Context, id: String, restoreEpoch: String) {
+    /** 闹钟登记失败时保留原记录；在 Worker 真正开始时才划掉此次。 */
+    fun fire(ctx: Context, id: String, restoreEpoch: String, due: Long = 0L, version: Long = 0L) {
         val w = get(ctx, id) ?: return
-        if (!w.enabled || w.restoreEpoch != restoreEpoch) return
-        enqueue(ctx, w, "schedule")
-        update(ctx, id) { it.copy(lastFiredAt = System.currentTimeMillis(), enabled = it.trigger.repeat != "once" && it.enabled) }
+        if (!w.enabled || w.restoreEpoch != restoreEpoch || w.trigger.type != "schedule" || version != 0L && w.updatedAt != version) return
+        val now = System.currentTimeMillis()
+        val at = due.takeIf { it > 0 } ?: missed(w, now) ?: return
+        if (at <= w.lastFiredAt || at > now) return
+        try {
+            enqueue(ctx, w, "schedule", due = at).result.get(5, java.util.concurrent.TimeUnit.SECONDS)
+        } finally {
+            synchronized(LOCK) {
+                val current = get(ctx, id)
+                if (current != null && current.restoreEpoch == w.restoreEpoch && current.updatedAt == w.updatedAt && current.enabled)
+                    schedule(ctx, current.copy(lastFiredAt = now, enabled = current.trigger.repeat != "once"))
+            }
+        }
+    }
+
+    internal fun claimScheduled(ctx: Context, w: Workflow, due: Long, now: Long): Boolean = synchronized(LOCK) {
+        val current = get(ctx, w.id) ?: return@synchronized false
+        if (!current.enabled || current.restoreEpoch != w.restoreEpoch || current.updatedAt != w.updatedAt ||
+            current.lastFiredAt >= due || due > now) return@synchronized false
+        saveAll(ctx, load(ctx).map {
+            if (it.id == w.id) current.copy(lastFiredAt = now, enabled = current.trigger.repeat != "once") else it
+        })
+        true
     }
 
     /** 放到后台跑（手动点「跑一下」也走这里，切出 App 也不停）。 */
@@ -202,15 +250,17 @@ object Workflows {
         enqueue(ctx, w, trigger, input)
     }
 
-    private fun enqueue(ctx: Context, w: Workflow, trigger: String, input: String = "") {
+    private fun enqueue(ctx: Context, w: Workflow, trigger: String, input: String = "", due: Long = 0): androidx.work.Operation {
         val id = w.id
         val req = OneTimeWorkRequestBuilder<WorkflowWorker>()
             .addTag("workflow:$id")
-            .setInputData(workDataOf("id" to id, "trigger" to trigger, "input" to input, "restoreEpoch" to w.restoreEpoch))
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build())
+            .setInputData(workDataOf("id" to id, "trigger" to trigger, "input" to input, "restoreEpoch" to w.restoreEpoch,
+                "version" to w.updatedAt, "due" to due))
+            .setConstraints(scheduledConstraints(ctx, trigger !in setOf("manual", "share") && w.steps.needsNetwork()))
+            .setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 5, java.util.concurrent.TimeUnit.MINUTES)
             .build()
         // 同一个工作流只排一份：上一次还没跑完，这次就不再排
-        WorkManager.getInstance(ctx).enqueueUniqueWork(queuedName("workflow:$id", w.restoreEpoch), ExistingWorkPolicy.KEEP, req)
+        return WorkManager.getInstance(ctx).enqueueUniqueWork(queuedName("workflow:$id", w.restoreEpoch), ExistingWorkPolicy.KEEP, req)
     }
 
     /**
@@ -219,22 +269,26 @@ object Workflows {
      */
     suspend fun run(
         ctx: Context, w: Workflow, trigger: String, input: JsonElement? = null,
-        callTool: (suspend (String, JsonObject) -> String)? = null, onStep: (WfStepLog) -> Unit = {},
+        callTool: (suspend (String, JsonObject) -> String)? = null, executionId: String? = null, onStep: (WfStepLog) -> Unit = {},
     ): WfRun {
         running.update { it + w.id }
         try {
             val store = Store(ctx)
             val settings = withContext(Dispatchers.IO) { store.loadSettings() }
             val files = mutableListOf<GeneratedFile>()
-            val host = AppWfHost(ctx, settings, w, callTool, files)
-            val r = WorkflowEngine(host).run(w, trigger, input, onStep)
+            val host = AppWfHost(ctx, settings, w, callTool, files, managed = executionId != null && trigger != "test")
+            val r = try {
+                WorkflowEngine(host).run(w, trigger, input, onStep).let { if (executionId == null) it else it.copy(id = executionId) }
+            } finally {
+                host.release()
+            }
             // 编辑器里试跑：不记运行记录，结果不另外送（步骤里自己发的通知、收件箱照常发）
             if (trigger != "test") withContext(Dispatchers.IO) {
                 addRun(ctx, r)
                 deliver(ctx, store, w, r, files)
                 // 监控：这次没「停下」就是满足了，满足一次就关掉，不再查
                 if (trigger == "schedule" && w.trigger.type == "schedule" && w.trigger.repeat == "watch" && r.status == "ok") {
-                    update(ctx, w.id) { it.copy(enabled = false) }
+                    stopCurrent(ctx, w)
                     Routines.notify(ctx, "wf_${w.id}_hit", "⚙ 「${w.name}」等到了", r.output.take(200).ifBlank { "监控的条件满足了，已经停止监控" }, open = openIntent(ctx, w))
                 }
             }
@@ -244,10 +298,16 @@ object Workflows {
         }
     }
 
+    internal fun stopCurrent(ctx: Context, w: Workflow) = synchronized(LOCK) {
+        val current = get(ctx, w.id)
+        if (current != null && current.restoreEpoch == w.restoreEpoch && current.updatedAt == w.updatedAt && current.enabled)
+            update(ctx, w.id) { it.copy(enabled = false) }
+    }
+
     /** 点了工作流的通知：工作流页打开后直接展开这一个。 */
     val openRequest = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
 
-    private fun openIntent(ctx: Context, w: Workflow) = android.content.Intent(ctx, com.jack.ai.MainActivity::class.java)
+    internal fun openIntent(ctx: Context, w: Workflow) = android.content.Intent(ctx, com.jack.ai.MainActivity::class.java)
         .setAction(com.jack.ai.MainActivity.ACTION_OPEN_WORKFLOW).putExtra("wfId", w.id)
         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
 
@@ -262,7 +322,7 @@ object Workflows {
         if (sent && files.isEmpty()) return
         val text = (if (r.status == "stopped") "停下了：${r.error}\n\n" else "") + r.output.ifBlank { "跑完了，没有要说的结果。" }
         when (w.deliver) {
-            "inbox" -> store.addInbox(InboxItem(w.id, convId(w.id), "⚙ ${w.name}", "工作流 · ${triggerLabel(r.trigger)}", text, files = files, work = true))
+            "inbox" -> store.addInbox(InboxItem(w.id, convId(w.id), "⚙ ${w.name}", "工作流 · ${triggerLabel(r.trigger)}", text, files = files, work = true, answerId = r.id))
             "notify" -> Routines.notify(ctx, "wf_${w.id}", "⚙ ${w.name}", text.take(300), open = openIntent(ctx, w))
         }
     }
@@ -282,6 +342,7 @@ private class AppWfHost(
     private val w: Workflow,
     private val callTool: (suspend (String, JsonObject) -> String)?,
     private val files: MutableList<GeneratedFile>,
+    private val managed: Boolean,
 ) : WfHost {
     private val store = Store(ctx)
     private val conv by lazy { Conversation(id = Workflows.convId(w.id), title = "⚙ ${w.name}") }
@@ -289,25 +350,54 @@ private class AppWfHost(
     @Volatile private var granted = false
     /** 这一步问过、没放行的那句（报错时告诉用户）。 */
     @Volatile private var refused: String? = null
-    private val session by lazy {
+    @Volatile private var stopped: String? = null
+
+    override suspend fun blocked(): String? {
+        if (!managed) return null
+        return withContext(Dispatchers.IO) {
+            val live = Workflows.get(ctx, w.id)
+            when {
+                // 一次性安排领取后会自动关闭，只有用户编辑/开关才改变 updatedAt。
+                live == null || live.restoreEpoch != w.restoreEpoch || live.updatedAt != w.updatedAt ->
+                    "工作流已变更、移除或无法读取，已停止执行，请核对已完成步骤。"
+                // 原授权的时间、范围和步骤必须仍在；不能借用运行之后才增加的新授权。
+                !live.grants.containsAll(w.grants) -> "工作流授权已撤销或变更，已停止执行，请核对已完成步骤。"
+                else -> null
+            }
+        }
+    }
+
+    private val lazySession = lazy {
         val ui = object : com.jack.ai.tools.ToolUi {
             override fun started(label: String) {}
             override fun finished(label: String, record: SearchRecord) {}
             override fun attach(file: File) { files += GeneratedFile(file.name, file.path, mime(file.name), file.length()) }
             // 后台没人看着：保存时授权过的放行（付款、密码这类除外），别的一律不做
             override suspend fun confirm(title: String, body: String, action: String): Boolean {
-                val ok = granted && !WfGrants.NEVER.containsMatchIn(title + body)
+                // 工具可能等待一段时间后才要求确认，不能只看进入本步骤时的快照。
+                stopped = blocked()
+                val ok = stopped == null && granted && !WfGrants.NEVER.containsMatchIn(title + body)
                 if (!ok) refused = title
                 return ok
             }
         }
         com.jack.ai.tools.ToolSession(com.jack.ai.tools.BackgroundToolHost(ctx), settings, conv, null, settings.allSkills().filter { it.enabled }, ui)
+            .apply { interactive = false }
     }
+    private val session by lazySession
+
+    suspend fun release() {
+        if (lazySession.isInitialized()) session.releaseBrowser()
+    }
+
+    override fun canRepeat(step: WfStep): Boolean = if (step.type == "tool")
+        step.tool in setOf("read_file", "list_files", "get_goal", "query_trains") else super.canRepeat(step)
 
     override suspend fun tool(name: String, args: JsonObject, step: WfStep): String {
         callTool?.let { return it(name, args) }
-        granted = WfGrants.allowed(w, step); refused = null
+        granted = WfGrants.allowed(w, step); refused = null; stopped = null
         val out = try { session.perform(name, args.toString()) } finally { granted = false }
+        stopped?.let { throw IllegalStateException(it) }
         if (out.status != com.jack.ai.tools.ToolStatus.OK) {
             val why = out.text.lineSequence().firstOrNull().orEmpty().take(300)
             throw IllegalStateException(when {
@@ -340,7 +430,7 @@ private class AppWfHost(
     override suspend fun file(name: String, text: String): String = withContext(Dispatchers.IO) {
         val safe = name.replace(Regex("""[\\/:*?"<>|\n\r\t]"""), "_").trim().ifBlank { "结果.txt" }.take(80)
         val f = File(Workflows.filesDir(ctx, w.id).apply { mkdirs() }, safe)
-        f.writeText(text)
+        writeWorkflowOutput(f, text)
         files += GeneratedFile(f.name, f.path, mime(f.name), f.length())
         f.path
     }
@@ -362,29 +452,114 @@ private object NoPowers : PackHost {
         if (op == "sleep") JsonNull else throw IllegalStateException("工作流的「跑代码」只能算东西；联网、调模型用别的步骤")
 }
 
+/** 不能使用用户可能已有的同名 .tmp 文件做暂存，失败时原文件不动。 */
+internal fun writeWorkflowOutput(target: File, text: String) {
+    require(target.name != "." && target.name != "..") { "文件名无效" }
+    val temp = File.createTempFile(".tmp-", ".part", target.parentFile)
+    try {
+        temp.outputStream().use { out -> out.write(text.toByteArray()); out.fd.sync() }
+        java.nio.file.Files.move(temp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+    } finally {
+        temp.delete()
+    }
+}
+
+internal fun List<WfStep>.needsNetwork(): Boolean = any {
+    it.type == "ai" || it.type == "tool" && it.tool !in setOf("read_file", "list_files", "get_goal") ||
+        it.then.needsNetwork() || it.otherwise.needsNetwork() || it.steps.needsNetwork()
+}
+
 class WorkflowWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result =
-        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker {
+            try {
+                withContext(Dispatchers.IO) { runAdmitted() }
+            } catch (_: java.io.IOException) {
+                runCatching { Routines.notify(applicationContext, "wf-error-$id", "工作流存储失败", "请检查可用空间，再核对执行进度和用量。") }
+                Result.retry()
+            }
+        }
 
     private suspend fun runAdmitted(): Result {
-        val id = inputData.getString("id") ?: return Result.failure()
-        val w = Workflows.get(applicationContext, id) ?: return Result.success()
-        if (!w.acceptsQueued(inputData.getString("restoreEpoch"))) return Result.success()
-        // 通知触发的是 JSON（app、title、text），分享的是文字
+        val ctx = applicationContext
+        val key = inputData.getString("id") ?: return Result.failure()
+        val w = Workflows.get(ctx, key) ?: return Result.success()
+        val trigger = inputData.getString("trigger") ?: "manual"
+        val due = inputData.getLong("due", 0L)
+        val revision = inputData.getLong("version", -1)
+        if (!w.acceptsQueued(inputData.getString("restoreEpoch")) || revision != -1L && w.updatedAt != revision) return Result.success()
+        val worker = id.toString()
+        val journal = ScheduleJournal(ctx.noBackupFilesDir, "workflow", key, "${w.restoreEpoch}:${w.updatedAt}")
+        val now = System.currentTimeMillis()
+        val old = try { journal.read() } catch (_: Exception) {
+            return review(w, trigger, null, "执行记录损坏")
+        }
+        when (old?.state(worker, now)) {
+            ScheduledTicket.State.FINISHED -> return Result.success()
+            ScheduledTicket.State.RECHECK -> {
+                // 网络刚断、服务超时或进程退出后，不重做整条工作流（外部步骤可能已经生效）。
+                val result = review(w, trigger, old, "上次的工作流中断")
+                journal.finish(old)
+                return result
+            }
+            else -> Unit
+        }
+        if (!w.enabled && trigger != "manual" && !(revision == -1L && trigger == "schedule" && w.trigger.repeat == "once"))
+            return Result.success()
+        if (revision == -1L && runAttemptCount > 0) return review(w, trigger, null, "旧任务缺少执行回执")
+        if (trigger !in setOf("manual", "share")) {
+            val policy = BackgroundPolicy.evaluate(ctx)
+            if (!policy.allowLocal || w.steps.needsNetwork() && !policy.allowNetwork) return Result.retry()
+        }
+        if (trigger == "schedule" && due > 0) {
+            if (w.lastFiredAt >= due) return Result.success()
+            if (RecoveryPolicy.exitSince(ctx, due) == ExitKind.USER) return review(w, trigger, null, ExitKind.USER.label)
+        }
+        val ticket = journal.begin(worker, now, old) ?: return Result.success()
+        if (trigger == "schedule" && due > 0 && !Workflows.claimScheduled(ctx, w, due, now)) {
+            journal.finish(ticket)
+            return Result.success()
+        }
         val input = inputData.getString("input").orEmpty().takeIf { it.isNotBlank() }?.let { s ->
             if (s.startsWith("{")) WfTemplate.parseLoose(s) else JsonPrimitive(s)
         }
-        runCatching { setForeground(foreground(w.name)) }
-        Workflows.run(applicationContext, w, inputData.getString("trigger") ?: "manual", input)
+        val foreground = try {
+            setForeground(scheduledForeground(ctx, id, key, now, "正在执行工作流", workflow = true))
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
+        var count = 0
+        var cost = 0.0
+        var lastProgress = 0L
+        Workflows.run(ctx, w, trigger, input, executionId = worker) { step ->
+            count++
+            cost += step.costYuan
+            if (step.type in setOf("tool", "message", "file", "ai", "notify") || count % 16 == 0)
+                journal.progress(ticket, count, cost)
+            val elapsed = android.os.SystemClock.elapsedRealtime()
+            if (foreground && !isStopped && elapsed - lastProgress >= 1_000) {
+                lastProgress = elapsed
+                runCatching { setForegroundAsync(scheduledForeground(ctx, id, key, now, "已处理 $count 个步骤", workflow = true)) }
+            }
+        }
+        journal.finish(ticket)
         return Result.success()
     }
 
-    private fun foreground(name: String): androidx.work.ForegroundInfo {
-        val nm = applicationContext.getSystemService(android.app.NotificationManager::class.java)
-        if (nm.getNotificationChannel("work") == null) nm.createNotificationChannel(android.app.NotificationChannel("work", "回答和任务进度", android.app.NotificationManager.IMPORTANCE_LOW))
-        val n = androidx.core.app.NotificationCompat.Builder(applicationContext, "work").setSmallIcon(com.jack.ai.R.drawable.ic_widget_chat)
-            .setContentTitle("正在跑工作流：$name").setOngoing(true).setOnlyAlertOnce(true).setProgress(0, 0, true).build()
-        return if (Build.VERSION.SDK_INT >= 29) androidx.work.ForegroundInfo(7311, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else androidx.work.ForegroundInfo(7311, n)
+    private fun review(w: Workflow, trigger: String, previous: ScheduledTicket?, why: String): Result {
+        val ctx = applicationContext
+        val text = "$why，记录到第 ${previous?.steps ?: 0} 步。请核对操作结果和用量，再决定是否重新执行。"
+        val now = System.currentTimeMillis()
+        val run = previous?.run ?: id.toString()
+        if (Workflows.runs(ctx, w.id).none { it.id == run })
+            Workflows.addRun(ctx, WfRun(id = run, workflowId = w.id, workflowName = w.name, trigger = trigger,
+                startedAt = previous?.started ?: now, endedAt = now, status = "failed", error = text, costYuan = previous?.cost ?: 0.0))
+        if (trigger != "manual" && w.enabled) Workflows.stopCurrent(ctx, w)
+        Routines.notify(ctx, "wf_${w.id}", "工作流等待核对", text, open = Workflows.openIntent(ctx, w))
+        return Result.failure()
     }
 }

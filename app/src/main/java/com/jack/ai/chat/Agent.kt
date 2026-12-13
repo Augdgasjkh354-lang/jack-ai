@@ -93,6 +93,8 @@ class Agent(
         slim: ((MutableList<JsonObject>) -> Unit)? = null,
         beforeRequest: suspend (MutableList<JsonObject>, JsonArray?) -> Unit = { _, _ -> },
         onFinish: (JsonObject) -> Unit = {},
+        /** 计费请求无法确认结果时，不因断流或切网重新提交。 */
+        avoidUncertainReplay: Boolean = false,
     ) {
         // 补过图片的消息位置：新图来了就把旧的换成一句话，免得每轮都重发
         val imageAt = mutableListOf<Int>()
@@ -107,6 +109,7 @@ class Agent(
             // 每次请求前都瘦身，包括第一次：上一条回答跑了几百步，追问时旧工具结果会整个带进来
             slim?.invoke(messages)
             beforeRequest(messages, currentTools)
+            var received = false
             val calls = sortedMapOf<Int, Call>()
             val roundReasoning = StringBuilder()
             val roundContent = StringBuilder()
@@ -118,6 +121,7 @@ class Agent(
             try {
                 stream(messages, currentTools).collect { ev ->
                     if (steerPending()) throw Steered()
+                    received = true
                     when (ev) {
                         is StreamEvent.Text -> {
                             reasoning.append(ev.reasoning); roundReasoning.append(ev.reasoning)
@@ -156,6 +160,8 @@ class Agent(
                     onText()
                     continue
                 }
+                if (avoidUncertainReplay && (received || !com.jack.ai.api.safeToResend(e)))
+                    throw com.jack.ai.tools.TaskCheckpoint.Blocked(com.jack.ai.tools.TaskCheckpoint.UNCONFIRMED_REQUEST, e)
                 // 服务一时忙不过来、网断了一下：等几秒重发这一轮（最多两次），长任务不至于半路断掉。
                 // 限流、服务器出错只在这一轮还什么都没收到时重发；网络断开（传到一半没了）则把这一轮写了一半的
                 // 字、思考、工具调用都退掉再重发——用户看到的是这一段重新写一遍，而不是整条回答报错停下。

@@ -4,11 +4,11 @@ import android.content.Intent
 import android.provider.AlarmClock
 import com.jack.ai.data.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import java.io.File
-import java.io.IOException
 import kotlinx.serialization.json.JsonNull
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,10 +50,7 @@ internal suspend fun ToolSession.renderFile(tool: String, original: JsonObject, 
     val wordImages = if (tool == "create_word") wordImages(args["markdown"].text(), cache) else null
     var warnings = emptyList<String>()
     withContext(Dispatchers.IO) {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, ".tmp-" + file.name)
-        try {
-            tmp.outputStream().buffered().use { out ->
+        val synced = publishGeneratedFile(file, beforePublish = { ensureActive() }) { out ->
                 when (tool) {
                     "create_word" -> warnings = OfficeWriter.writeDocx(args["markdown"].text(), out, wordOptions(args), wordImages!!)
                     "create_ppt" -> warnings = style?.let { listOf(INFO + it.summary) }.orEmpty() +
@@ -66,14 +63,8 @@ internal suspend fun ToolSession.renderFile(tool: String, original: JsonObject, 
                     "create_app" -> out.write(args["html"].text().toByteArray(Charsets.UTF_8))
                     else -> throw IllegalArgumentException("不认识的文件类型")
                 }
-            }
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                if (!tmp.renameTo(file)) throw IOException("保存文件失败")
-            }
-        } finally {
-            tmp.delete()
         }
+        if (!synced) warnings = warnings + (INFO + "文件已写入，但系统未确认目录落盘；断电后请先检查文件，不要直接重做")
     }
     return templateNote + warnings
 }

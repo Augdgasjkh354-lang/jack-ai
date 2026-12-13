@@ -41,20 +41,24 @@ internal data class TaskOverview(
     val active: List<ConversationTask>,
     val remote: RemoteActivity = RemoteActivity(),
     val downloads: DownloadCounts = DownloadCounts(0, 0, 0, 0),
+    val manuallyPaused: Set<String> = emptySet(),
 ) {
     val remoteFailed = remote.link == RemoteLink.FAILED
     val count = active.size + downloads.active + remote.load.queued + if (remote.load.busy) 1 else 0
-    val showOnHome = count > 0 || remoteFailed || remote.unsent > 0
+    val showOnHome = count > 0 || remoteFailed || remote.link == RemoteLink.PAUSED || remote.unsent > 0
     val waiting = active.count { it.phase == TaskPhase.CONFIRM }
     val running = active.count { it.phase == TaskPhase.RUNNING }
+    val paused = active.count { it.phase == TaskPhase.PAUSED }
     val queued = active.sumOf { it.queued }
     val summary = buildList {
         if (waiting > 0) add("$waiting 个待确认")
         if (remoteFailed) add(if (remote.lastSync > 0) "远程连接中断" else "远程未连上")
+        else if (remote.link == RemoteLink.PAUSED) add("远程取件暂停")
         else if (remote.load.waiting) add("远程待确认")
         else if (remote.load.busy) add("远程回答中")
         if (remote.unsent > 0) add("${remote.unsent} 条远程回答待补发")
         if (running > 0) add("$running 个对话进行中")
+        if (paused > 0) add("$paused 个对话已暂停")
         if (queued + remote.load.queued > 0) add("${queued + remote.load.queued} 条消息排队")
         if (downloads.active > 0) add("${downloads.active} 项下载")
     }.joinToString(" · ")
@@ -86,22 +90,25 @@ private fun UiState.task(c: Conversation, phase: TaskPhase, goalRunning: Boolean
 
 /** 以实际执行者为准。同一对话同时在续做、接管、排队时仍然只占一行。 */
 internal fun UiState.taskOverview(runningGoals: Set<String>, remote: RemoteActivity = RemoteActivity(),
-                                  downloads: DownloadCounts = DownloadCounts(0, 0, 0, 0)): TaskOverview {
-    if (streamingIds.isEmpty() && queued.isEmpty() && confirmations.isEmpty() && runningGoals.isEmpty())
+                                  downloads: DownloadCounts = DownloadCounts(0, 0, 0, 0),
+                                  manuallyPaused: Set<String> = emptySet()): TaskOverview {
+    if (streamingIds.isEmpty() && queued.isEmpty() && confirmations.isEmpty() && runningGoals.isEmpty() && manuallyPaused.isEmpty())
         return TaskOverview(emptyList(), remote, downloads)
     val confirming = confirmations.mapNotNull { it.convId }.toSet()
-    val ids = confirming + streamingIds + runningGoals + queued.keys
+    val ids = confirming + streamingIds + runningGoals + queued.keys + manuallyPaused
     val rows = ids.mapNotNull { id ->
         val c = conversations.firstOrNull { it.id == id } ?: return@mapNotNull null
         val phase = when {
             id in confirming -> TaskPhase.CONFIRM
+            id in manuallyPaused -> TaskPhase.PAUSED
             id in streamingIds || id in runningGoals -> TaskPhase.RUNNING
             !queued[id].isNullOrEmpty() -> TaskPhase.QUEUED
             else -> return@mapNotNull null
         }
-        task(c, phase, goalRunning = id in runningGoals && id !in streamingIds)
+        val row = task(c, phase, goalRunning = id in runningGoals && id !in streamingIds)
+        if (phase == TaskPhase.PAUSED && id in manuallyPaused) row.copy(detail = "继续后从当前安全步骤往下做") else row
     }.sortedBy { it.phase }
-    return TaskOverview(rows, remote, downloads)
+    return TaskOverview(rows, remote, downloads, manuallyPaused)
 }
 
 /** 只在打开面板后查找。近期对话只给入口，不把中断、等待调度的任务推断为已完成。 */

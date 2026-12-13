@@ -95,6 +95,8 @@ data class ChatMessage(
      */
     val alts: List<List<ChatMessage>> = emptyList(),
     val altIndex: Int = 0,
+    /** 非空表示回答仍有待核对的执行边界。旧记录留空，不猜测以前的回答是否中断。 */
+    val replyStage: String = "",
 )
 
 /** 当前装的 App 的版本号（每次打包加一）。 */

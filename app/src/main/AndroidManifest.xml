@@ -295,6 +295,7 @@
             android:name=".WorkService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+        <receiver android:name=".WorkTaskReceiver" android:exported="false" />
         <!-- 操作其他 App：用户在系统的无障碍设置里打开才生效，只能操作设置里勾过的 App -->
         <service
             android:name=".a11y.KaviAccessibility"

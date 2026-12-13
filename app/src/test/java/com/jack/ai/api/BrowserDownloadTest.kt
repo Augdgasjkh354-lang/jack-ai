@@ -16,6 +16,7 @@ class BrowserDownloadTest {
     private var dropFirst = false
     /** 服务器支不支持断点续传（认不认 Range）。 */
     private var ranges = false
+    @Volatile private var fault = ""
     private var type = "application/octet-stream"
 
     init {
@@ -31,11 +32,23 @@ class BrowserDownloadTest {
                     synchronized(seen) { seen += headers }
                     val out = sock.getOutputStream()
                     val from = if (ranges) headers["range"]?.removePrefix("bytes=")?.substringBefore('-')?.toIntOrNull() ?: 0 else 0
+                    if (fault == "redirect" && from > 0 && headers["_line"]!!.startsWith("GET /file.zip ")) {
+                        out.write("HTTP/1.1 302 Found\r\nLocation: /other.zip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.flush()
+                        return@use
+                    }
                     val status = if (from > 0) "206 Partial Content" else "200 OK"
-                    val range = if (from > 0) "Content-Range: bytes $from-${body.size - 1}/${body.size}\r\n" else ""
-                    out.write("HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${body.size - from}\r\n${range}ETag: \"v1\"\r\nConnection: close\r\n\r\n".toByteArray())
+                    val start = if (fault == "offset") from + 1 else from
+                    val etag = when {
+                        fault == "missing" -> ""
+                        fault == "changed" && from > 0 -> "ETag: \"v2\"\r\n"
+                        else -> "ETag: \"v1\"\r\n"
+                    }
+                    val range = if (from > 0) "Content-Range: bytes $start-${body.size - 1}/${body.size}\r\n" else ""
+                    out.write("HTTP/1.1 $status\r\nContent-Type: $type\r\nContent-Length: ${body.size - from}\r\n${range}${etag}Connection: close\r\n\r\n".toByteArray())
                     if (dropFirst) { dropFirst = false; out.write(body, from, 1000); out.flush(); return@use }
-                    out.write(body, from, body.size - from); out.flush()
+                    val bytes = if (headers["_line"]!!.startsWith("GET /other.zip ")) ByteArray(body.size) { 42 } else body
+                    out.write(bytes, from, bytes.size - from); out.flush()
                 }
             }
         }
@@ -102,6 +115,115 @@ class BrowserDownloadTest {
         // 第二次只要后面的，带着 If-Range 确认文件没换
         assertEquals("bytes=1000-", seen.last()["range"]); assertEquals("\"v1\"", seen.last()["if-range"])
         assertEquals("file.zip", named)
+    }
+
+    @Test
+    fun refusesMismatchedRangeOrChangedVersionBeforeAppend() {
+        body = ByteArray(4096); ranges = true
+        for (mode in listOf("offset", "changed")) {
+            val m = Mem()
+            val before = seen.size
+            dropFirst = true; fault = mode
+            val failure = runCatching {
+                BrowserDownload.download(pending(), null, BrowserNet.AUTO, BrowserDownload.HARD_LIMIT, { _, _ -> m })
+            }.exceptionOrNull()
+            assertTrue("$mode: $failure", failure is BrowserDownload.DownloadException)
+            assertTrue(m.discarded)
+            assertEquals(0, m.appends)
+            assertEquals(1000, m.out.size())
+            assertEquals(before + 2, seen.size)
+        }
+    }
+
+    @Test
+    fun sameTagOnADifferentRedirectTargetCannotValidateTheOriginalPrefix() {
+        body = ByteArray(4096); ranges = true; dropFirst = true; fault = "redirect"
+        val m = Mem()
+        val failure = runCatching {
+            BrowserDownload.download(pending(), null, BrowserNet.AUTO, BrowserDownload.HARD_LIMIT, { _, _ -> m })
+        }.exceptionOrNull()
+        assertTrue("A tag need only be unique within one resource: $failure", failure is BrowserDownload.DownloadException)
+        assertTrue(m.discarded)
+        assertEquals(0, m.appends)
+        assertEquals(3, seen.size)
+        assertTrue(seen.last()["_line"]!!.startsWith("GET /other.zip "))
+    }
+
+    @Test
+    fun restartWithoutValidatorNeverStitchesDifferentObjects() {
+        ranges = true; dropFirst = true; fault = "missing"
+        val m = Mem()
+        val r = BrowserDownload.download(pending(), null, BrowserNet.AUTO, BrowserDownload.HARD_LIMIT, { _, _ -> m })
+        assertTrue(m.out.toByteArray().contentEquals(body))
+        assertEquals(body.size.toLong(), r.bytes)
+        assertEquals(0, m.appends)
+        assertEquals(2, seen.size)
+        assertTrue("range" !in seen.last())
+    }
+
+    @Test
+    fun storageFailureIsTerminalAndDoesNotCauseNetworkRetry() {
+        body = ByteArray(4096); ranges = true
+        for (stage in listOf("open", "write", "close")) {
+            val control = BrowserDownload.Control()
+            var discarded = 0
+            val before = seen.size
+            val target = object : BrowserDownload.Sink {
+                override fun open(append: Boolean): java.io.OutputStream {
+                    if (stage == "open") throw java.io.IOException("synthetic open")
+                    return object : java.io.OutputStream() {
+                        override fun write(b: Int) { if (stage == "write") throw java.io.IOException("synthetic full") }
+                        override fun close() { if (stage == "close") throw java.io.IOException("synthetic flush") }
+                    }
+                }
+                override fun discard() { discarded++ }
+            }
+            val failure = runCatching {
+                BrowserDownload.download(pending(), null, BrowserNet.AUTO, BrowserDownload.HARD_LIMIT, { _, _ -> target }, control = control)
+            }.exceptionOrNull()
+            assertTrue("$stage: $failure", failure is BrowserDownload.DownloadException && failure.cause is java.io.IOException)
+            assertEquals(before + 1, seen.size)
+            assertEquals(1, discarded)
+            assertEquals(0L, control.offset)
+            assertEquals(null, control.call)
+        }
+    }
+
+    @Test
+    fun pauseRetainsOnlyConfirmedPrefixAndBadResumeDiscardsThatSameDestination() {
+        body = ByteArray(4096) { (it % 251).toByte() }; ranges = true
+        for (mode in listOf("", "changed")) {
+            val control = BrowserDownload.Control()
+            val m = Mem()
+            val target = object : BrowserDownload.Sink {
+                override fun open(append: Boolean) = object : java.io.FilterOutputStream(m.open(append)) {
+                    override fun write(bytes: ByteArray, off: Int, len: Int) {
+                        out.write(bytes, off, len)
+                        if (!append) control.interrupt()
+                    }
+                }
+                override fun discard() = m.discard()
+            }
+            fun transfer() = BrowserDownload.download(pending(), null, BrowserNet.AUTO, BrowserDownload.HARD_LIMIT,
+                { _, _ -> target }, control = control)
+            dropFirst = true; fault = mode
+            assertTrue(runCatching { transfer() }.exceptionOrNull() is BrowserDownload.Interrupted)
+            assertTrue(!m.discarded)
+            assertTrue(control.offset in 1L..1000L)
+            assertEquals(m.out.size().toLong(), control.offset)
+            assertEquals(null, control.call)
+            control.interrupted = false
+            val result = runCatching { transfer() }
+            if (mode.isEmpty()) {
+                assertEquals(body.size.toLong(), result.getOrThrow().bytes)
+                assertTrue(m.out.toByteArray().contentEquals(body))
+                assertTrue(!m.discarded)
+            } else {
+                assertTrue(result.exceptionOrNull() is BrowserDownload.DownloadException)
+                assertTrue(m.discarded)
+                assertEquals(0L, control.offset)
+            }
+        }
     }
 
     @Test

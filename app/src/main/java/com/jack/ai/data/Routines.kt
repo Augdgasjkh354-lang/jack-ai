@@ -13,15 +13,20 @@ import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
-import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.jack.ai.MainActivity
 import com.jack.ai.KaviApp
+import com.jack.ai.data.background.BackgroundPolicy
+import com.jack.ai.data.background.ExitKind
+import com.jack.ai.data.background.RecoveryPolicy
+import com.jack.ai.tools.TaskCheckpoint
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import java.util.concurrent.TimeUnit
 import com.jack.ai.publicTask
 import com.jack.ai.R
 import com.jack.ai.api.DeepSeekClient
@@ -95,6 +100,10 @@ data class Routine(
     val sourceProjects: Set<String>? = null,
     /** 只在恢复备份时换代。旧版安排和已排队的旧版请求都没有代号。 */
     val restoreEpoch: String = "",
+    /** 用户编辑后旧票据失效，不把等网络的旧工作套在新指令上。 */
+    val scheduleRevision: String = "",
+    /** 用于区分新安排错过的第一轮，和编辑前已过时的时刻。 */
+    val scheduledAt: Long = 0,
 )
 
 internal fun Routine.acceptsQueued(epoch: String?) =
@@ -220,15 +229,16 @@ fun Routine.prevAt(now: Long = System.currentTimeMillis()): Long? {
 
 /**
  * 重复的提醒、任务错过了最近一次（那会儿关着机、App 被系统杀了闹钟没响）：补一次。
- * 只补跑过至少一次的（刚建的、刚改过时间的，lastRunAt 是 0，不会一建好就把今天已经过去的那次补出来），
+ * 从最后一次编辑或运行后算起。旧版没有编辑时间的，只补跑过至少一次的，
  * 只补最近一次、没过太久（任务 [Routines.CATCH_UP_REPEAT_MS]，提醒 [Routines.CATCH_UP_REMINDER_MS]，过时的提醒弹出来没意义）。
  * 思路来自 Mika 的时段账本（TriggerWindow 的 missedIntervals），Apache-2.0。
  */
 fun Routine.missedRepeat(now: Long = System.currentTimeMillis()): Boolean {
-    if (!enabled || lastRunAt <= 0) return false
+    val after = maxOf(scheduledAt, lastRunAt)
+    if (!enabled || after <= 0) return false
     val at = prevAt(now) ?: return false
     val window = if (kind == "reminder") Routines.CATCH_UP_REMINDER_MS else Routines.CATCH_UP_REPEAT_MS
-    return at > lastRunAt && now - at <= window
+    return at > after && now - at <= window
 }
 
 /** 一次性的、时间已经过了还没跑过（手机关着、App 被杀时错过的），并且没过太久：要补一次。 */
@@ -239,6 +249,34 @@ fun Routine.missed(now: Long = System.currentTimeMillis()): Boolean {
 }
 
 object Routines {
+    /** 界面和后台工具共用同一段原子读改写，编辑不覆盖同一时间到达的其他安排。 */
+    fun saveEdited(ctx: Context, value: Routine): List<Routine> {
+        val store = Store(ctx)
+        return store.locked {
+            val saved = store.loadRoutines()
+            val previous = saved.firstOrNull { it.id == value.id }
+            if (previous != null && previous.matched.isNotBlank()) {
+                // 旧指令的命中内容先交付，不把未完成的后续步骤套在新指令上。
+                store.addInbox(InboxItem(previous.id, previous.convId, previous.title, previous.prompt,
+                    "监控已查到：${previous.matched}\n\n安排已更改，请核对之前的后续步骤和用量。",
+                    answerId = "edited-${previous.id}-${previous.restoreEpoch}-${previous.scheduleRevision}"))
+            }
+            val list = edited(saved, value.copy(scheduleRevision = newId(), scheduledAt = System.currentTimeMillis(), matched = ""))
+            store.saveRoutines(list)
+            if (previous != null) WorkManager.getInstance(ctx).cancelAllWorkByTag("routine:${value.id}")
+            schedule(ctx, list.first { it.id == value.id })
+            list
+        }
+    }
+
+    fun delete(ctx: Context, id: String): List<Routine> {
+        val store = Store(ctx)
+        return store.locked {
+            cancel(ctx, id)
+            store.loadRoutines().filterNot { it.id == id }.also(store::saveRoutines)
+        }
+    }
+
     /** 编辑器可能重建对象，恢复代号以本机存档为准，不能因重新开启而退回旧代。 */
     internal fun edited(list: List<Routine>, r: Routine): List<Routine> {
         val old = list.firstOrNull { it.id == r.id } ?: return list + r
@@ -267,7 +305,9 @@ object Routines {
      * 以前算不出「下一次」就再也不排了，一直不跑；现在 24 小时以内的补跑一次。
      */
     fun scheduleAll(ctx: Context) = Store(ctx).loadRoutines().forEach { r ->
-        if (r.missed() || r.missedRepeat()) runCatching { fire(ctx, r.id, r.restoreEpoch) } else schedule(ctx, r)
+        runCatching {
+            if (r.missed() || r.missedRepeat()) fire(ctx, r.id, r.restoreEpoch) else schedule(ctx, r)
+        }.onFailure { runCatching { RunLog.once(ctx, r, "failed", error = "未能重新安排，请检查系统限制和存储空间后重新打开任务") } }
     }
 
     fun schedule(ctx: Context, r: Routine) {
@@ -279,24 +319,23 @@ object Routines {
             return
         }
         val t = r.nextAt() ?: return
-        if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) {
-            am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
-        } else {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
-        }
+        am.scheduleKavi(t, alarmIntent(ctx, r.id, r.restoreEpoch, t, r.scheduleRevision), r.kind == "reminder")
     }
 
     /** 监控用周期后台任务跑（安卓最短 15 分钟一次），到期或关掉就撤掉。 */
     private fun scheduleWatch(ctx: Context, r: Routine) {
         val wm = WorkManager.getInstance(ctx)
-        if (r.nextAt() == null) {
+        val pending = r.matched.isNotBlank() && runCatching {
+            ScheduleJournal(ctx.noBackupFilesDir, "routine", r.id, "${r.restoreEpoch}:${r.scheduleRevision}").read()?.done == false
+        }.getOrDefault(false)
+        if (r.nextAt() == null && !pending) {
             wm.cancelUniqueWork("watch:${r.id}")
             return
         }
         val req = androidx.work.PeriodicWorkRequestBuilder<RoutineWorker>(r.everyMin.coerceAtLeast(15).toLong(), java.util.concurrent.TimeUnit.MINUTES)
             .addTag("routine:${r.id}")
-            .setInputData(workDataOf("id" to r.id, "restoreEpoch" to r.restoreEpoch))
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setInputData(workDataOf("id" to r.id, "restoreEpoch" to r.restoreEpoch, "revision" to r.scheduleRevision))
+            .setConstraints(scheduledConstraints(ctx))
             .build()
         wm.enqueueUniquePeriodicWork("watch:${r.id}", androidx.work.ExistingPeriodicWorkPolicy.UPDATE, req)
     }
@@ -309,10 +348,11 @@ object Routines {
         WorkManager.getInstance(ctx).cancelAllWorkByTag("routine:$id")
     }
 
-    private fun alarmIntent(ctx: Context, id: String, restoreEpoch: String = "") = PendingIntent.getBroadcast(
+    private fun alarmIntent(ctx: Context, id: String, restoreEpoch: String = "", due: Long = 0L, revision: String = "") = PendingIntent.getBroadcast(
         ctx, id.hashCode(),
         Intent(ctx, AlarmReceiver::class.java).setAction("com.jack.ai.ROUTINE")
-            .setData(restoreAlarmIdentity("routine", id, restoreEpoch)).putExtra("id", id).putExtra("restoreEpoch", restoreEpoch),
+            .setData(restoreAlarmIdentity("routine", id, restoreEpoch) ?: android.net.Uri.Builder().scheme("kavi-task").authority("routine").appendPath(id).build())
+            .putExtra("id", id).putExtra("restoreEpoch", restoreEpoch).putExtra("due", due).putExtra("revision", revision),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
@@ -365,14 +405,17 @@ object Routines {
         }
         val open = PendingIntent.getActivity(
             ctx, id.hashCode(),
-            open ?: Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN_CHAT)
-                .putExtra("convId", openChat).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            (open ?: Intent(ctx, MainActivity::class.java).setAction(MainActivity.ACTION_OPEN_CHAT)
+                .putExtra("convId", openChat).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                .apply { if (data == null) data = android.net.Uri.Builder().scheme("kavi-task").authority("notice").appendPath(id).build() },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val channel = if (quiet) QUIET_CHANNEL else CHANNEL
         val detail = if (preview) text else "打开 Kavi 查看详情"
         val n = NotificationCompat.Builder(ctx, channel)
             .publicTask(ctx, channel, label)
+            // 解锁时发出的详细通知，之后锁屏也不展示内容。
+            .apply { if (preview) setVisibility(NotificationCompat.VISIBILITY_SECRET) }
             .setSmallIcon(R.drawable.ic_widget_chat)
             .setContentTitle(if (preview) title else label)
             .setContentText(detail)
@@ -384,9 +427,19 @@ object Routines {
             .apply { actions.forEach { addAction(it) } }
             .build()
         try {
-            NotificationManagerCompat.from(ctx).notify(id.hashCode(), n)
+            NotificationManagerCompat.from(ctx).notify(id, id.hashCode(), n)
         } catch (_: SecurityException) {
         }
+    }
+
+    // 用完整标识做 tag，避免同一 hash 的两个提醒互相覆盖，也不碰前台服务的无 tag 通知。
+    fun cancelNotice(ctx: Context, id: String) {
+        val manager = ctx.getSystemService(NotificationManager::class.java)
+        manager.cancel(id, id.hashCode())
+        // 升级前的确认/稍后提醒可能仍在通知栏。只撤旧渠道，不按散列号盲撤。
+        val old = id.hashCode()
+        if (manager.activeNotifications.any { it.tag == null && it.id == old &&
+                (it.notification.channelId == CHANNEL || it.notification.channelId == QUIET_CHANNEL) }) manager.cancel(old)
     }
 
     /** 再提醒的间隔。 */
@@ -395,63 +448,96 @@ object Routines {
     internal const val ACTION_SNOOZED = "com.jack.ai.ROUTINE_SNOOZED"
 
     /** 提醒的通知：带一个「10 分钟后再提醒」，手头忙的时候不用自己再去建一条。 */
-    fun notifyReminder(ctx: Context, id: String, title: String) {
+    fun notifyReminder(ctx: Context, r: Routine) {
+        val id = r.id
         val snooze = PendingIntent.getBroadcast(
             ctx, ("snooze:$id").hashCode(),
-            Intent(ctx, AlarmReceiver::class.java).setAction(ACTION_SNOOZE).putExtra("id", id).putExtra("title", title),
+            snoozeIntent(ctx, r, ACTION_SNOOZE),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        notify(ctx, id, "⏰ 提醒", title, important = true,
+        notify(ctx, id, "⏰ 提醒", r.title, important = true,
             actions = listOf(NotificationCompat.Action.Builder(0, "${SNOOZE_MIN} 分钟后再提醒", snooze).build()))
     }
 
+    private fun snoozeIntent(ctx: Context, r: Routine, action: String) =
+        Intent(ctx, AlarmReceiver::class.java).setAction(action)
+            .setData(android.net.Uri.Builder().scheme("kavi-task").authority("snooze")
+                .appendPath(r.id).appendPath(r.restoreEpoch).appendPath(r.scheduleRevision).build())
+            .putExtra("id", r.id).putExtra("restoreEpoch", r.restoreEpoch).putExtra("revision", r.scheduleRevision)
+
     /** 点了「稍后再提醒」：收起这条通知，[SNOOZE_MIN] 分钟后再弹一次（不改提醒本身的时间）。 */
-    fun snooze(ctx: Context, id: String, title: String) {
-        NotificationManagerCompat.from(ctx).cancel(id.hashCode())
+    fun snooze(ctx: Context, r: Routine) {
+        val id = r.id
+        cancelNotice(ctx, id)
         val am = ctx.getSystemService(AlarmManager::class.java)
         val pi = PendingIntent.getBroadcast(
             ctx, ("snoozed:$id").hashCode(),
-            Intent(ctx, AlarmReceiver::class.java).setAction(ACTION_SNOOZED).putExtra("id", id).putExtra("title", title),
+            snoozeIntent(ctx, r, ACTION_SNOOZED),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val at = System.currentTimeMillis() + SNOOZE_MIN * 60_000L
-        if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-        else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+        am.scheduleKavi(at, pi, reminder = true)
     }
 
-    /** 到点了：提醒直接弹通知，任务交给后台去跑。然后排下一次。 */
-    /** 同一个进程里闹钟到点和开机补跑可能同时来：排着队，第二个看到已经跑过（一次性的已关掉）就不再跑。 */
-    @Synchronized
-    fun fire(ctx: Context, id: String, restoreEpoch: String) {
+    /** 只有第一次登记这个时间点才准入。旧闹钟、重排补跑、开机广播可同时到达。 */
+    internal fun dueAt(r: Routine, now: Long, alarmAt: Long = 0L): Long? {
+        if (!r.enabled || r.kind == "watch") return null
+        val at = r.oneShotAt() ?: r.prevAt(now) ?: return null
+        if (at > now || at <= r.lastRunAt || alarmAt > 0 && alarmAt != at) return null
+        return at
+    }
+
+    // 不在持有锁时等待 WorkManager：一批同时到点的广播各有自己的完成时限。
+    fun fire(ctx: Context, id: String, restoreEpoch: String, alarmAt: Long = 0L, revision: String? = null) {
         val store = Store(ctx)
-        val list = store.loadRoutines()
-        val r = list.firstOrNull { it.id == id } ?: return
-        if (!r.enabled || r.restoreEpoch != restoreEpoch) return
+        val r = store.loadRoutines().firstOrNull { it.id == id } ?: return
+        if (r.restoreEpoch != restoreEpoch || revision != null && revision != r.scheduleRevision) return
+        val now = System.currentTimeMillis()
+        val due = dueAt(r, now, alarmAt) ?: return
+        fun rearm() = store.locked {
+            val current = store.loadRoutines().firstOrNull { it.id == r.id && it.restoreEpoch == r.restoreEpoch &&
+                it.scheduleRevision == r.scheduleRevision }
+            if (current != null) schedule(ctx, current)
+        }
         if (r.kind == "reminder") {
-            notifyReminder(ctx, r.id, r.title)
-            if (canNotify(ctx)) RunLog.once(ctx, r, "ok", "已弹出通知")
-            else RunLog.once(ctx, r, "failed", error = "App 没有通知权限，提醒没弹出来。下一步：打开左侧菜单「提醒和任务」授权通知")
+            // 提醒不需要联网，也不受后台模型策略限制。
+            try {
+                if (!markStarted(store, r, due, now)) return
+                notifyReminder(ctx, r)
+                if (canNotify(ctx)) RunLog.once(ctx, r, "ok", "已弹出通知")
+                else RunLog.once(ctx, r, "failed", error = "App 没有通知权限，提醒没弹出来。下一步：打开左侧菜单「提醒和任务」授权通知")
+            } finally {
+                rearm()
+            }
         } else {
-            val now = System.currentTimeMillis()
             val wait = if (r.offPeak) Pricing.nextOffPeak(now) - now else 0L
             val req = OneTimeWorkRequestBuilder<RoutineWorker>()
                 .addTag("routine:${r.id}")
-                .setInputData(workDataOf("id" to r.id, "restoreEpoch" to r.restoreEpoch))
-                .setInitialDelay(wait, java.util.concurrent.TimeUnit.MILLISECONDS)
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                .setInputData(workDataOf("id" to r.id, "restoreEpoch" to r.restoreEpoch, "revision" to r.scheduleRevision, "due" to due))
+                .setInitialDelay(wait, TimeUnit.MILLISECONDS)
+                .setConstraints(scheduledConstraints(ctx))
+                .setBackoffCriteria(androidx.work.BackoffPolicy.EXPONENTIAL, 5, TimeUnit.MINUTES)
                 .build()
-            // 同一个任务只排一份：断网几天时每天到点都会新排一个，联网后几份同时跑、重复发邮件，还共用一个断点互相覆盖。
-            // 已经有一份在等网络或正在跑，这次就不再排（联网后跑一次就够了）
-            WorkManager.getInstance(ctx).enqueueUniqueWork(queuedName("routine:${r.id}", r.restoreEpoch), androidx.work.ExistingWorkPolicy.KEEP, req)
+            // 先交给系统持久化；未获执行权时不关闭单次任务。若此时中断，重排仍可补回。
+            try {
+                WorkManager.getInstance(ctx).enqueueUniqueWork(queuedName("routine:${r.id}", r.restoreEpoch),
+                    androidx.work.ExistingWorkPolicy.KEEP, req).result.get(5, TimeUnit.SECONDS)
+            } finally {
+                rearm()
+            }
         }
-        val updated = r.copy(lastRunAt = System.currentTimeMillis(), enabled = r.repeat != "none")
-        // 下次执行一定要排上：保存或刷新小部件中途抛错也不能让重复任务静默停摆（原来是先副作用后持久化，中间一抛错 schedule 就跑不到了）
-        try {
-            store.saveRoutines(list.map { if (it.id == id) updated else it })
-            com.jack.ai.AskWidget.refresh(ctx)
-        } finally {
-            schedule(ctx, updated)
-        }
+        com.jack.ai.AskWidget.refresh(ctx)
+    }
+
+    internal fun markStarted(store: Store, r: Routine, due: Long, now: Long): Boolean = store.locked {
+        val list = store.loadRoutines()
+        val current = list.firstOrNull { it.id == r.id } ?: return@locked false
+        if (!current.enabled || current.restoreEpoch != r.restoreEpoch || current.scheduleRevision != r.scheduleRevision ||
+            due <= current.lastRunAt || due > now) return@locked false
+        store.saveRoutines(list.map {
+            if (it.id == r.id) it.copy(lastRunAt = now, enabled = it.repeat != "none") else it
+        })
+        true
     }
 
     /**
@@ -555,12 +641,18 @@ object Routines {
         var sources = 0
         var okCalls = 0
         var failedCalls = 0
+        fun checkPolicy() {
+            val policy = BackgroundPolicy.evaluate(ctx)
+            if (!policy.allowNetwork) throw TaskCheckpoint.Blocked(policy.reason ?: "当前不允许后台联网")
+        }
         val agent = Agent({ msgs, t -> client.stream(ep, msgs, ThinkLevel.OFF, 1.0f, t) })
         agent.run(
             messages = messages,
             tools = tools,
             maxRounds = { 6 },
+            beforeRequest = { _, _ -> checkPolicy() },
             execute = { name, args ->
+                checkPolicy()
                 val obj = runCatching { Json.parseToJsonElement(args).jsonObject }.getOrNull()
                 fun arg(k: String) = (obj?.get(k) as? JsonPrimitive)?.content.orEmpty()
                 var status = com.jack.ai.tools.ToolStatus.OK
@@ -600,7 +692,7 @@ object Routines {
      * 要用浏览器（或别的技能）的监控：交给 Work 跑一次检查，回答第一行同样写【满足】【不满足】【没查成】，
      * 再按工具成没成判定（一次都没查成就不能判「满足」）。
      */
-    suspend fun runWatchWork(ctx: Context, r: Routine, log: (RunStep) -> Unit = {}, onProgress: (String) -> Unit = {}): Outcome {
+    suspend fun runWatchWork(ctx: Context, r: Routine, log: (RunStep) -> Unit = {}, runId: String? = null, onProgress: (String) -> Unit = {}): Outcome {
         var ok = 0
         var failed = 0
         val now = SimpleDateFormat("yyyy-MM-dd EEEE HH:mm", Locale.ENGLISH).format(Date())
@@ -612,7 +704,7 @@ object Routines {
         val res = com.jack.ai.tools.runBackgroundWork(ctx, r.copy(work = true), log = { step ->
             if (step.ok) ok++ else failed++
             log(step)
-        }, brief = brief, onProgress = onProgress)
+        }, brief = brief, runId = runId, onProgress = onProgress)
         if (res.status == com.jack.ai.tools.TaskStatus.NEEDS_SETUP) return Outcome("needs_setup", res.text)
         if (res.status == com.jack.ai.tools.TaskStatus.FAILED) return Outcome("unknown", res.text)
         return judgeWatch(res.text, ok, failed, needEvidence = true)
@@ -630,64 +722,192 @@ object Routines {
 
 class AlarmReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
-        when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, "android.intent.action.MY_PACKAGE_REPLACED",
-            // 用户改系统时间、跨时区：原来只在开机和更新后重排，改时间后提醒会按旧时间跑偏
-            Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
-                Routines.scheduleAll(ctx)
-                runCatching { com.jack.ai.data.workflow.Workflows.scheduleAll(ctx) }
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                val id = intent.getStringExtra("id")
+                val epoch = intent.getStringExtra("restoreEpoch").orEmpty()
+                val due = intent.getLongExtra("due", 0L)
+                when (intent.action) {
+                    Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED,
+                    Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED -> {
+                        // 广播里只登记一次本地重排。不开 dataSync，也不等待整批闹钟或网络。
+                        WorkManager.getInstance(ctx).enqueueUniqueWork("kavi:reschedule",
+                            androidx.work.ExistingWorkPolicy.KEEP,
+                            OneTimeWorkRequestBuilder<ScheduleRefreshWorker>().build()).result.get(5, TimeUnit.SECONDS)
+                    }
+                    com.jack.ai.data.workflow.Workflows.ACTION -> if (id != null)
+                        com.jack.ai.data.workflow.Workflows.fire(ctx, id, epoch, due, intent.getLongExtra("version", 0L))
+                    Routines.ACTION_SNOOZE, Routines.ACTION_SNOOZED -> {
+                        val revision = intent.getStringExtra("revision").orEmpty()
+                        val r = Store(ctx).loadRoutines().firstOrNull {
+                            it.kind == "reminder" && it.id == id && it.restoreEpoch == epoch && it.scheduleRevision == revision
+                        }
+                        if (r != null) {
+                            if (intent.action == Routines.ACTION_SNOOZE) Routines.snooze(ctx, r)
+                            else Routines.notifyReminder(ctx, r)
+                        }
+                    }
+                    "com.jack.ai.ROUTINE" -> if (id != null) Routines.fire(ctx, id, epoch, due, intent.getStringExtra("revision").orEmpty())
+                }
+            } catch (_: Exception) {
+                // 闹钟记录不预先划掉；下次打开时仍会核对。禁止在广播异常时直接执行业务。
+                runCatching { Routines.notify(ctx, "schedule-error", "需要检查提醒和任务", "系统没能安排这次任务，请打开 Kavi 核对。") }
+            } finally {
+                pending.finish()
             }
-            com.jack.ai.data.workflow.Workflows.ACTION -> intent.getStringExtra("id")?.let { com.jack.ai.data.workflow.Workflows.fire(ctx, it, intent.getStringExtra("restoreEpoch").orEmpty()) }
-            Routines.ACTION_SNOOZE -> intent.getStringExtra("id")?.let { Routines.snooze(ctx, it, intent.getStringExtra("title").orEmpty()) }
-            Routines.ACTION_SNOOZED -> intent.getStringExtra("id")?.let { Routines.notifyReminder(ctx, it, intent.getStringExtra("title").orEmpty()) }
-            else -> intent.getStringExtra("id")?.let { Routines.fire(ctx, it, intent.getStringExtra("restoreEpoch").orEmpty()) }
         }
     }
 }
 
+class ScheduleRefreshWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    override suspend fun doWork(): Result = (applicationContext as KaviApp).replyEngine.withWorker {
+        Routines.scheduleAll(applicationContext)
+        com.jack.ai.data.workflow.Workflows.scheduleAll(applicationContext)
+        Result.success()
+    }
+}
+
 class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    private fun foregroundInfo(routine: Routine, title: String, text: String = "进行中…"): androidx.work.ForegroundInfo {
-        val nm = applicationContext.getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel("work") == null) {
-            nm.createNotificationChannel(NotificationChannel("work", "回答和任务进度", NotificationManager.IMPORTANCE_LOW))
+    private lateinit var ticket: ScheduledTicket
+    private var promoted = false
+    private var activeLog: String? = null
+    private var lastProgress = 0L
+    private var steps = 0
+
+    private suspend fun foreground(r: Routine, stage: String) {
+        if (promoted) return
+        try {
+            setForeground(scheduledForeground(applicationContext, id, r.id, ticket.started, stage))
+            promoted = true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            activeLog?.let { RunLog.step(applicationContext, it, RunStep("后台运行", false, "系统未允许长任务，只能在普通后台时限内执行")) }
         }
-        val state = (applicationContext as? KaviApp)?.loadedState
-        val preview = state != null && !state.settings.appLock && routine.sourceProjects.orEmpty().all { state.project(it)?.isolated == false } &&
-            applicationContext.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked != true
-        val n = NotificationCompat.Builder(applicationContext, "work")
-            .publicTask(applicationContext, "work", "Kavi 正在执行任务")
-            .setSmallIcon(com.jack.ai.R.drawable.ic_widget_chat)
-            .setContentTitle(if (preview) title else "Kavi 正在执行任务")
-            .setContentText(if (preview) text else "打开 Kavi 查看进度")
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setProgress(0, 0, true)
-            .build()
-        return if (Build.VERSION.SDK_INT >= 29) androidx.work.ForegroundInfo(7302, n, android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        else androidx.work.ForegroundInfo(7302, n)
+    }
+
+    private fun startLog(r: Routine) = RunLog.start(applicationContext, r).also {
+        activeLog = it
+        RunLog.active.add(it)
+    }
+
+    private fun step(r: Routine, run: String, step: RunStep) {
+        RunLog.step(applicationContext, run, step)
+        steps++
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!promoted || now - lastProgress < 1_000 || isStopped) return
+        lastProgress = now
+        runCatching { setForegroundAsync(scheduledForeground(applicationContext, id, r.id, ticket.started, "已处理 $steps 个步骤")) }
     }
 
     override suspend fun doWork(): Result =
-        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+        (applicationContext as KaviApp).replyEngine.withWorker {
+            try {
+                withContext(Dispatchers.IO) { runAdmitted() }
+            } catch (_: java.io.IOException) {
+                runCatching { Routines.notify(applicationContext, "schedule-error-$id", "定时任务存储失败", "请检查可用空间，再核对执行进度和用量。") }
+                Result.retry()
+            } finally {
+                activeLog?.let { RunLog.active.remove(it) }
+            }
+        }
 
     private suspend fun runAdmitted(): Result {
-        val id = inputData.getString("id") ?: return Result.failure()
-        val store = Store(applicationContext)
-        val r = store.loadRoutines().firstOrNull { it.id == id } ?: return Result.failure()
-        // 单次任务在 fire 后会自动关闭；监控也可能在做后续步骤。两者都只接受本次恢复后的请求。
-        if (!r.acceptsQueued(inputData.getString("restoreEpoch"))) return Result.success()
-        if (r.kind == "watch") return watch(store, r)
+        val key = inputData.getString("id") ?: return Result.failure()
+        val ctx = applicationContext
+        val store = Store(ctx)
+        val r = store.loadRoutines().firstOrNull { it.id == key } ?: return Result.success()
+        if (!r.acceptsQueued(inputData.getString("restoreEpoch")) ||
+            inputData.getString("revision").orEmpty() != r.scheduleRevision) return Result.success()
+        val periodic = r.kind == "watch"
+        val follow = periodic && r.matched.isNotEmpty() && r.then.isNotBlank()
+        val worker = id.toString()
+        val now = System.currentTimeMillis()
+        val journal = ScheduleJournal(ctx.noBackupFilesDir, "routine", key, "${r.restoreEpoch}:${r.scheduleRevision}")
+        val old = try { journal.read() } catch (_: Exception) {
+            return review(store, r, "执行记录损坏，无法核对上次进度")
+        }
+        val period = if (periodic) r.everyMin.coerceAtLeast(15) * 60_000L else 0L
+        val state = old?.state(worker, now, period) ?: ScheduledTicket.State.NEW
+        if (state == ScheduledTicket.State.FINISHED) return Result.success()
+        val due = inputData.getLong("due", 0L)
+        if (state == ScheduledTicket.State.NEW && due > 0) {
+            if (!r.enabled || r.lastRunAt >= due) return Result.success()
+            if (RecoveryPolicy.exitSince(ctx, due) == ExitKind.USER) return review(store, r, ExitKind.USER.label)
+        }
+        val decision = BackgroundPolicy.evaluate(ctx)
+        val interrupted = state == ScheduledTicket.State.RECHECK
+        val needsWork = follow || !periodic && r.work
+        val cached = interrupted && needsWork && old?.worker == worker &&
+            TaskCheckpoint.completed(TaskCheckpoint.file(ctx.filesDir, key), old.run)
+        if (interrupted && !cached) {
+            val exit = RecoveryPolicy.exitSince(ctx, old!!.started)
+            if (!needsWork || old.worker != worker || !RecoveryPolicy.canResume(exit, BackgroundPolicy.read(ctx).autoResume)) {
+                return review(store, r, exit.label)
+            }
+            // 无法证明断点属于本次任务且没有悬而未决的副作用时，宁可交给用户，也不从头请求。
+            val prompt = if (follow) followPrompt(r, r.matched) else r.prompt.ifBlank { r.title }
+            try {
+                if (TaskCheckpoint.resume(TaskCheckpoint.file(ctx.filesDir, key), TaskCheckpoint.keyOf(prompt),
+                        old.run, null, null) == null) return review(store, r, "没有可核实的断点")
+            } catch (e: TaskCheckpoint.Blocked) {
+                return review(store, r, e.message.orEmpty())
+            }
+        } else if (!interrupted && (follow || inputData.getString("revision") == null && runAttemptCount > 0)) {
+            return review(store, r, "旧任务缺少可核实的执行凭据")
+        }
+        // 只在尚未发请求或已有明确断点时退让；不靠重试去猜一次模型调用有没有计费。
+        if (!cached && !decision.allowNetwork && !(periodic && !follow && now >= r.until)) {
+            val reason = decision.reason ?: "等待后台条件满足"
+            if (RunLog.of(ctx, key).firstOrNull()?.note != reason) RunLog.once(ctx, r, "waiting", reason)
+            return if (periodic && !interrupted) Result.success() else Result.retry()
+        }
+        if (interrupted) ticket = old!!
+        else {
+            ticket = journal.begin(worker, now, old, periodic) ?: return Result.success()
+            if (due > 0 && !Routines.markStarted(store, r, due, now)) {
+                journal.finish(ticket)
+                return Result.success()
+            }
+        }
+        val result = if (periodic) watch(store, r) else runOnce(store, r)
+        journal.finish(ticket)
+        return result
+    }
+
+    private fun review(store: Store, r: Routine, why: String): Result {
+        val ctx = applicationContext
+        val note = "$why。已停止自动重试，请核对用量和已执行的步骤，再决定是否重新安排。"
+        val detail = if (r.matched.isBlank()) note else "已查到：${r.matched}\n\n$note"
+        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, detail, answerId = "review-$id"))
+        val changed = changeCurrent(store, r) { it.copy(enabled = false, matched = "") }
+        if (activeLog == null) RunLog.once(ctx, r, "review", error = note)
+        else RunLog.finish(ctx, activeLog!!, "review", error = note)
+        Routines.notify(ctx, r.id, "任务等待核对", "已停止自动重试，打开查看停在哪里", openChat = r.convId)
+        if (changed?.kind == "watch") WorkManager.getInstance(ctx).cancelUniqueWork("watch:${r.id}")
+        return Result.failure()
+    }
+
+    private fun changeCurrent(store: Store, r: Routine, change: (Routine) -> Routine): Routine? = store.locked {
+        val list = store.loadRoutines()
+        val current = list.firstOrNull { it.id == r.id && it.restoreEpoch == r.restoreEpoch &&
+            it.scheduleRevision == r.scheduleRevision } ?: return@locked null
+        val next = change(current)
+        store.saveRoutines(list.map { if (it.id == r.id) next else it })
+        next
+    }
+
+    private suspend fun runOnce(store: Store, r: Routine): Result {
         val ctx = applicationContext
         // 运行记录：跑到哪一步、成没成、为什么失败，在「提醒和任务」里能看到
-        val run = RunLog.start(ctx, r)
-        val log: (RunStep) -> Unit = { RunLog.step(ctx, run, it) }
+        val run = startLog(r)
+        val log: (RunStep) -> Unit = { step(r, run, it) }
         val result = try {
             if (r.work) {
                 // Work 可能跑很久，超过 WorkManager 的 10 分钟，要以前台方式运行
-                runCatching { setForeground(foregroundInfo(r, "正在执行：${r.title}")) }
-                com.jack.ai.tools.runBackgroundWork(ctx, r, log = log, runId = this.id.toString(), keepCheckpoint = true) { label ->
-                    runCatching { setForegroundAsync(foregroundInfo(r, "正在执行：${r.title}", label)) }
-                }
+                foreground(r, "正在处理任务")
+                com.jack.ai.tools.runBackgroundWork(ctx, r, log = log, runId = ticket.run, keepCheckpoint = true)
             } else Routines.runTask(ctx, r, log = log).let {
                 com.jack.ai.tools.TaskResult(it.text, status = when (it.status) {
                     "ok" -> com.jack.ai.tools.TaskStatus.OK
@@ -696,56 +916,54 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
                 })
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
-            RunLog.finish(ctx, run, "failed", error = "被系统中途停掉了（可能是省电或 App 被关掉）", retry = true)
+            RunLog.finish(ctx, run, "review", error = "执行被中断，待核对进度和用量")
             throw e
         } catch (e: Exception) {
             if (e is com.jack.ai.tools.TaskCheckpoint.Delivered) {
                 RunLog.finish(ctx, run, "ok")
                 return Result.success()
             }
-            return failed(store, r, run, com.jack.ai.tools.ToolSession.errorText(e), retry = e !is com.jack.ai.tools.TaskCheckpoint.Blocked)
+            if (e is TaskCheckpoint.Blocked) {
+                return review(store, r, e.message.orEmpty())
+            }
+            return failed(store, r, run, com.jack.ai.tools.ToolSession.errorText(e))
         }
-        // 收件箱、通知都写完了才删断点（见 runBackgroundWork 的 keepCheckpoint）
-        val cleanup = { if (r.work) com.jack.ai.tools.TaskCheckpoint.clear(com.jack.ai.tools.TaskCheckpoint.file(ctx.filesDir, r.id)) }
         return when (result.status) {
             com.jack.ai.tools.TaskStatus.OK -> {
-                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, result.text, files = result.files, work = r.work))
+                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, result.text, files = result.files, work = r.work, answerId = ticket.run))
                 Routines.notify(ctx, r.id, r.title, result.text.take(300), openChat = r.convId)
                 RunLog.finish(ctx, run, "ok")
-                if (r.work) com.jack.ai.tools.TaskCheckpoint.delivered(com.jack.ai.tools.TaskCheckpoint.file(ctx.filesDir, r.id), this.id.toString())
+                if (r.work) com.jack.ai.tools.TaskCheckpoint.delivered(com.jack.ai.tools.TaskCheckpoint.file(ctx.filesDir, r.id), ticket.run)
                 Result.success()
             }
             // 没配置好：再试也没用，说一次就行
             com.jack.ai.tools.TaskStatus.NEEDS_SETUP -> {
-                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, result.text))
+                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, result.text, answerId = ticket.run))
                 Routines.notify(ctx, r.id, "没跑成：${r.title}", "还没配置好模型（API Key），打开看详情", openChat = r.convId)
                 RunLog.finish(ctx, run, "needs_setup", error = "还没有填写 API Key")
-                cleanup()
                 Result.success()
             }
-            com.jack.ai.tools.TaskStatus.FAILED -> failed(store, r, run, result.text).also { if (runAttemptCount >= 2) cleanup() }
+            com.jack.ai.tools.TaskStatus.FAILED -> failed(store, r, run, result.text)
         }
     }
 
-    /** 失败：还能再试就安静地再试；最后一次也失败才写进收件箱、弹一次通知（只说原因类别，不带内容）。 */
-    private fun failed(store: Store, r: Routine, run: String, why: String, retry: Boolean = true): Result {
+    /** 模型调用已开始，网络错误也不代表没有计费；不能整次重跑。 */
+    private fun failed(store: Store, r: Routine, run: String, why: String): Result {
         val ctx = applicationContext
-        val again = retry && runAttemptCount < 2
-        RunLog.finish(ctx, run, "failed", error = why, retry = again)
-        if (again) return Result.retry()
+        RunLog.finish(ctx, run, "failed", error = why)
         // 重复的任务连着几次都没做成：先暂停，说清楚，修好了再打开（不然天天失败天天响）
         val streak = if (r.repeat != "none") Routines.failStreak(RunLog.of(ctx, r.id)) else 0
         if (streak >= Routines.PAUSE_AFTER_FAILS) {
-            store.saveRoutines(store.loadRoutines().map { if (it.id == r.id) it.copy(enabled = false) else it })
+            changeCurrent(store, r) { it.copy(enabled = false) }
             // 记一条「已暂停」：重新打开以后从零开始数，不会再失败一次就又停
             RunLog.once(ctx, r, "paused", "连着 $streak 次没做成，已暂停")
             // 已经排好的下一次闹钟不用撤：到点 fire() 看到关着就不跑（这里撤会把正在跑的这次也一起停掉）
             com.jack.ai.AskWidget.refresh(ctx)
-            store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "这个任务连着 $streak 次没做成，已经先暂停了。最近一次的原因：$why\n处理好以后在「提醒和任务」里把它重新打开。"))
+            store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "这个任务连着 $streak 次没做成，已经先暂停了。最近一次的原因：$why\n处理好以后在「提醒和任务」里把它重新打开。", answerId = ticket.run))
             Routines.notify(ctx, r.id, "已暂停：${r.title}", "连着 $streak 次没做成（${Routines.reasonKind(why)}），打开看详情", openChat = r.convId)
             return Result.failure()
         }
-        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "这次任务没完成：$why"))
+        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "这次任务没完成：$why", answerId = ticket.run))
         Routines.notify(ctx, r.id, "没做成：${r.title}", "${Routines.reasonKind(why)}，打开看详情", openChat = r.convId)
         return Result.failure()
     }
@@ -758,15 +976,14 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         val ctx = applicationContext
         val now = System.currentTimeMillis()
         fun update(cancel: Boolean = true, change: (Routine) -> Routine) {
-            val list = store.loadRoutines().map { if (it.id == r.id) change(it) else it }
-            store.saveRoutines(list)
+            val current = changeCurrent(store, r, change) ?: throw kotlinx.coroutines.CancellationException("安排已修改")
             // 停掉了就撤掉周期任务；还在盯的不动它。撤掉会连正在跑的这次一起停，所以有后续步骤时等做完再撤
-            if (cancel && list.firstOrNull { it.id == r.id }?.enabled != true) WorkManager.getInstance(ctx).cancelUniqueWork("watch:${r.id}")
+            if (cancel && !current.enabled) WorkManager.getInstance(ctx).cancelUniqueWork("watch:${r.id}")
             com.jack.ai.AskWidget.refresh(ctx)
         }
-        // 条件满足后接着做的事上次做到一半被杀了：接着做完（断点按这个周期任务认，隔多久都能接上）。接着盯的监控还开着，也要先补完
+        // 只有核实过同一执行号、恢复授权和断点后才能到达这里。
         if (r.matched.isNotEmpty() && r.then.isNotBlank() && (!r.enabled || r.keep)) {
-            val run = RunLog.start(ctx, r)
+            val run = startLog(r)
             followUp(store, r, r.matched, run) { RunLog.step(ctx, run, it) }
             return Result.success()
         }
@@ -788,19 +1005,20 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             update { it.copy(enabled = false) }
             return Result.success()
         }
-        val run = RunLog.start(ctx, r)
-        val log: (RunStep) -> Unit = { RunLog.step(ctx, run, it) }
+        val run = startLog(r)
+        val log: (RunStep) -> Unit = { step(r, run, it) }
         val outcome = try {
             // 要用浏览器等技能的监控走 Work（可能跑得久，以前台方式运行）；只是搜一搜的走轻量的
             if (r.work) {
-                runCatching { setForeground(foregroundInfo(r, "正在检查：${r.title}")) }
-                Routines.runWatchWork(ctx, r, log = log) { label -> runCatching { setForegroundAsync(foregroundInfo(r, "正在检查：${r.title}", label)) } }
+                foreground(r, "正在检查监控条件")
+                Routines.runWatchWork(ctx, r, log = log, runId = "check-${ticket.run}")
             } else Routines.runTask(ctx, r, watch = true, log = log)
         } catch (e: kotlinx.coroutines.CancellationException) {
-            RunLog.finish(ctx, run, "failed", error = "被系统中途停掉了", retry = true)
+            RunLog.finish(ctx, run, "review", error = "检查被中断，等待核对是否可以继续")
             throw e
         } catch (e: Exception) {
-            // 这次查不了（断网、服务出错），等下一次
+            // 不能确定是否已经计费或提交时，不进入下一轮检查。
+            if (e is TaskCheckpoint.Blocked) return review(store, r, e.message.orEmpty())
             RunLog.finish(ctx, run, "failed", error = com.jack.ai.tools.ToolSession.errorText(e), retry = true)
             update { it.copy(lastRunAt = now) }
             missed(store, r)
@@ -849,19 +1067,27 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
     private suspend fun followUp(store: Store, r: Routine, text: String, run: String, stop: Boolean = !r.keep, log: (RunStep) -> Unit) {
         val ctx = applicationContext
         val follow = if (r.then.isBlank()) null else try {
-            runCatching { setForeground(foregroundInfo(r, "条件满足，正在接着做：${r.title}")) }
-            com.jack.ai.tools.runBackgroundWork(ctx, r.copy(work = true, prompt = followPrompt(r, text)), log = log, runId = id.toString(), keepCheckpoint = true) { label ->
-                runCatching { setForegroundAsync(foregroundInfo(r, "正在接着做：${r.title}", label)) }
-            }
+            foreground(r, "正在执行后续步骤")
+            com.jack.ai.tools.runBackgroundWork(ctx, r.copy(work = true, prompt = followPrompt(r, text)), log = log, runId = ticket.run, keepCheckpoint = true)
         } catch (e: kotlinx.coroutines.CancellationException) {
-            RunLog.finish(ctx, run, "failed", error = "被系统中途停掉了，下次接着做", retry = true)
+            RunLog.finish(ctx, run, "review", error = "后续步骤被中断，待核对进度")
             throw e
         } catch (e: Exception) {
+            if (e is TaskCheckpoint.Delivered) {
+                changeCurrent(store, r) { it.copy(matched = "") }
+                RunLog.finish(ctx, run, "ok")
+                if (stop) WorkManager.getInstance(ctx).cancelUniqueWork("watch:${r.id}")
+                return
+            }
+            if (e is TaskCheckpoint.Blocked) {
+                review(store, r.copy(matched = text), e.message.orEmpty())
+                return
+            }
             com.jack.ai.tools.TaskResult("后续步骤没做完：" + com.jack.ai.tools.ToolSession.errorText(e), status = com.jack.ai.tools.TaskStatus.FAILED)
         }
         val partial = follow != null && follow.status != com.jack.ai.tools.TaskStatus.OK
         val body = "🔔 $text" + (follow?.let { (if (partial) "\n\n**后续步骤没做完**\n" else "\n\n**接着做的事**\n") + it.text } ?: "")
-        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, body, files = follow?.files.orEmpty(), work = follow != null))
+        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, body, files = follow?.files.orEmpty(), work = follow != null, answerId = ticket.run))
         if (partial) {
             Routines.notify(ctx, r.id, "🔔 ${r.title}（后续步骤没做完）", text.take(300), openChat = r.convId)
             RunLog.finish(ctx, run, "partial", error = follow!!.text)
@@ -869,9 +1095,9 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             Routines.notify(ctx, r.id, "🔔 ${r.title}", (follow?.text ?: text).take(300), openChat = r.convId)
             RunLog.finish(ctx, run, "ok")
         }
-        // 做完了（成没成都已经告诉用户）：不再接着做，撤掉周期任务；接着盯的留着周期任务
-        store.saveRoutines(store.loadRoutines().map { if (it.id == r.id) it.copy(matched = "") else it })
-        if (follow != null && !partial) com.jack.ai.tools.TaskCheckpoint.clear(com.jack.ai.tools.TaskCheckpoint.file(ctx.filesDir, r.id))
+        // 收件箱落盘后才提交交付回执，重复运行只核对、不重放。
+        if (follow != null && !partial) TaskCheckpoint.delivered(TaskCheckpoint.file(ctx.filesDir, r.id), ticket.run)
+        changeCurrent(store, r) { it.copy(matched = "") }
         if (stop) WorkManager.getInstance(ctx).cancelUniqueWork("watch:${r.id}")
     }
 

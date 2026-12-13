@@ -20,6 +20,7 @@ import com.jack.ai.tools.ToolUi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
@@ -70,23 +71,25 @@ internal suspend fun ChatViewModel.replyContextNote(
 /** 回答中途要用户确认。几个对话同时在答时，弹窗上写明是哪个对话在问。 */
 internal suspend fun ChatViewModel.confirmDuringReply(
     convId: String,
-    workTitle: String,
     title: String,
     body: String,
     action: String,
     always: com.jack.ai.data.AllowRule? = null,
 ): Boolean = kotlinx.coroutines.coroutineScope {
-    // 弹窗只在聊天页里看得到：用户切到别的 App（或 Kavi 浏览器）时推一条通知，不然任务就一直悄悄等着
+    // 只订阅一次离开前台的事件。等待人确认期间不占唤醒锁；通知不含对话、费用或操作内容。
+    val app = getApplication<Application>()
     val nid = "confirm-$convId"
+    WorkService.waiting(app, convId, true)
     val nag = launch {
-        while (MainActivity.visible) delay(1500)
-        com.jack.ai.data.Routines.notify(getApplication(), nid, "Kavi 等你确认：$title", "「${workTitle.take(20)}」停在这一步，点开回答后接着做。\n" + body.take(200), openChat = convId)
+        MainActivity.visibility.first { !it }
+        runCatching { com.jack.ai.data.Routines.notify(app, nid, "Kavi 等你确认", "打开任务查看详情并决定是否继续。", openChat = convId) }
     }
     try {
         core.confirm(title, body, action, always, convId)
     } finally {
         nag.cancel()
-        runCatching { androidx.core.app.NotificationManagerCompat.from(getApplication<Application>()).cancel(nid.hashCode()) }
+        WorkService.waiting(app, convId, false)
+        runCatching { com.jack.ai.data.Routines.cancelNotice(app, nid) }
     }
 }
 
@@ -220,7 +223,17 @@ internal fun ChatViewModel.replyFollowUps(
     toolsStopped: Boolean,
     underLimit: Boolean,
     failure: Exception?,
+    paused: Boolean = false,
 ) {
+    // 停止或结果不明时不得让排队消息、插话或重试暗中重新启动模型。
+    if (paused) {
+        val unsent = generateSequence { myInterjections.poll() }.toList()
+        if (unsent.isNotEmpty()) {
+            updateConv(convId) { c -> c.copy(messages = c.messages + unsent.map { com.jack.ai.data.ChatMessage(role = "user", content = it) }) }
+            persist()
+        }
+        return
+    }
     // 插的话没来得及用上（回答已经收尾了）：等这次结束后当成新消息发出去
     val leftover = generateSequence { myInterjections.poll() }.toList()
     // 后台下好的消息来晚了（回答已经收尾，没带给模型）：等这次结束后叫醒 Kavi 接着做
@@ -243,7 +256,8 @@ internal fun ChatViewModel.replyFollowUps(
     if (failure == null) autoResumes.remove(convId)
     val resumes = autoResumes[convId] ?: 0
     if (work && goalOf(convId) == null && leftover.isEmpty() && queuedNext == null && _state.value.queued[convId].isNullOrEmpty() && extraUser != ChatViewModel.REVIEW_PROMPT && !toolsStopped && underLimit &&
-        failure?.let(::transient) == true && resumes < ChatViewModel.AUTO_RESUME_MAX) {
+        failure?.let(::transient) == true && com.jack.ai.api.safeToResend(failure) &&
+        com.jack.ai.data.background.BackgroundPolicy.read(getApplication()).autoResume && resumes < ChatViewModel.AUTO_RESUME_MAX) {
         autoResumes[convId] = resumes + 1
         val wait = ChatViewModel.AUTO_RESUME_DELAY_S * (resumes + 1)
         patchMessage(convId, replyId) { it.copy(error = (it.error ?: "出错了") + "\n${wait} 秒后自动接着做（第 ${resumes + 1}/${ChatViewModel.AUTO_RESUME_MAX} 次）") }
@@ -252,7 +266,8 @@ internal fun ChatViewModel.replyFollowUps(
             delay(wait * 1000L)
             // 这期间用户自己发了消息、点了接着做，或者对话被删了，就不再接
             val cur = _state.value.conversations.firstOrNull { it.id == convId }
-            if (!busy(convId) && cur?.messages?.lastOrNull()?.id == replyId) continueWork(convId)
+            if (!busy(convId) && cur?.messages?.lastOrNull()?.id == replyId &&
+                com.jack.ai.data.background.BackgroundPolicy.evaluate(getApplication()).mayResume) continueWork(convId)
         }
     }
 }
