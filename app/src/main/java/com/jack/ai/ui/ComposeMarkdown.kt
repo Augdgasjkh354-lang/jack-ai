@@ -67,7 +67,7 @@ private val RULE = Regex("""^\s*([-*_])(\s*\1){2,}\s*$""")
 private val MATH = Regex("""\$\$|\\\(|\\\[|(?<![\$\\])\$(?!\$)[^\$\n]+?(?<![\$\\])\$(?![\$\d])""")
 
 /** 有公式的段落交给 Markwon（它能画 LaTeX）。 */
-internal fun hasMath(block: String) = MATH.containsMatchIn(block)
+internal fun hasMath(block: String) = ('$' in block || '\\' in block) && MATH.containsMatchIn(block)
 
 /** 把一段拆成小块：标题、列表项、引用、代码、分隔线、普通段落。没写完的代码块（输出中）也算代码块。 */
 internal fun parseParts(block: String): List<MdPart> {
@@ -160,17 +160,19 @@ internal fun itemTitle(text: String): Pair<String?, String> {
 
 /** 画一段 Markdown（不含表格、不含公式；那两种由 MarkdownBlocks 分给别处）。 */
 @Composable
-internal fun ComposeMarkdown(block: String, color: Color, codeBackground: Color, modifier: Modifier = Modifier, textSizeSp: Float = 16f) {
+internal fun ComposeMarkdown(block: String, color: Color, codeBackground: Color, modifier: Modifier = Modifier, textSizeSp: Float = 16f, isLast: Boolean = true) {
     val colors = MaterialTheme.colorScheme
     val parts = remember(block) { parseParts(block) }
     val body = TextStyle(color = color, fontSize = textSizeSp.sp, lineHeight = (textSizeSp * 1.6f).sp, letterSpacing = 0.02.em, fontFamily = AppFonts.LocalFamily.current)
     val accent = colors.primary
     // 正在写的那段：最后一部分的末尾几个字从淡到实（墨迹，见 StreamReveal）
-    val ink = LocalInkTail.current
+    val ink = if (isLast) LocalInkTail.current else 0f
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         parts.forEachIndexed { pi, p ->
             val tail = if (pi == parts.lastIndex) ink else 0f
-            fun md(text: String, c: Color = color) = inlineMarkdown(text, codeBackground, accent).inkTail(c, tail)
+            @Composable
+            fun md(text: String, c: Color = color) =
+                remember(text, codeBackground, accent) { inlineMarkdown(text, codeBackground, accent) }.inkTail(c, tail)
             when (p) {
                 is MdPart.Para -> Text(md(p.text), style = body)
                 is MdPart.Heading -> {
@@ -199,10 +201,10 @@ internal fun ComposeMarkdown(block: String, color: Color, codeBackground: Color,
                         style = body.copy(color = if (p.ordered) color else colors.outline, fontWeight = if (p.ordered) FontWeight.Medium else null),
                         modifier = Modifier.width(if (p.ordered) 26.dp else 18.dp),
                     )
-                    val (title, rest) = itemTitle(p.text)
+                    val (title, rest) = remember(p.text) { itemTitle(p.text) }
                     if (title != null) Column(Modifier.weight(1f)) {
                         // 「**小标题**：说明」：小标题单独一行加粗，说明换行用浅一点的字
-                        Text(inlineMarkdown(title, codeBackground, accent), style = body.copy(fontWeight = FontWeight.SemiBold))
+                        Text(remember(title, codeBackground, accent) { inlineMarkdown(title, codeBackground, accent) }, style = body.copy(fontWeight = FontWeight.SemiBold))
                         Text(md(rest, colors.onSurfaceVariant), style = body.copy(color = colors.onSurfaceVariant))
                     } else Text(md(p.text), style = body, modifier = Modifier.weight(1f))
                 }

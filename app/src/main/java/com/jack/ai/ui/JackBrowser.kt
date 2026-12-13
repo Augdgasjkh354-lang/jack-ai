@@ -599,19 +599,33 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         if (side < 0) w.goBack() else w.goForward()
     }
 
-    /** 拍当前标签页的缩略图（标签页列表用）：按三分之一大小画，没显示出来的不拍。 */
+    /** 网格卡片按 4:5 顶部居中裁切，只画露得出的高度，避免在大屏上留整张长图。 */
     fun snap(t: Tab = tab) {
         if (t.incognito) return
         val w = t.web ?: return
         if (w.width <= 0 || w.height <= 0 || !w.isAttachedToWindow || t.address.isEmpty()) return
-        val s = 0.25f
+        val s = minOf(0.25f, 384f / w.width)
+        val width = (w.width * s).toInt().coerceAtLeast(1)
+        val height = minOf((w.height * s).toInt(), (width * 5 + 3) / 4).coerceAtLeast(1)
         runCatching {
-            val bmp = android.graphics.Bitmap.createBitmap((w.width * s).toInt().coerceAtLeast(1), (w.height * s).toInt().coerceAtLeast(1), android.graphics.Bitmap.Config.RGB_565)
+            val bmp = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.RGB_565)
             val c = android.graphics.Canvas(bmp)
             c.scale(s, s)
             c.translate(-w.scrollX.toFloat(), -w.scrollY.toFloat())
             w.draw(c)
             t.thumb = bmp
+            trimThumbnails(t)
+        }
+    }
+
+    /** 最近看的优先保留。只放下引用，不回收合成器仍可能在画的位图。 */
+    internal fun trimThumbnails(latest: Tab, budget: Int = 8 * 1024 * 1024) {
+        var left = budget - (latest.thumb?.allocationByteCount ?: 0)
+        if (tabs.sumOf { it.thumb?.allocationByteCount ?: 0 } <= budget) return
+        for (t in tabs.sortedByDescending { it.usedAt }) {
+            if (t === latest) continue
+            val bytes = t.thumb?.allocationByteCount ?: continue
+            if (bytes <= left) left -= bytes else t.thumb = null
         }
     }
 

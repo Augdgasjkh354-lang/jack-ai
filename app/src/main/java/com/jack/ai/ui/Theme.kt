@@ -8,6 +8,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.Color
@@ -141,27 +142,35 @@ val ACCENTS = listOf(
     Accent("cocoa", "可可", Triple(0xFF8A6A4F, 0xFFF1E8DF, 0xFF3A2816), Triple(0xFFB8946F, 0xFF33261A, 0xFFF1E3D3)),
 )
 
+/** 低内存机保留玻璃的色层和描边，不额外录一整页来做模糊。 */
+internal val LocalLowRam = androidx.compose.runtime.staticCompositionLocalOf { false }
+
 @Composable
 fun JackTheme(mode: ThemeMode, accent: String = "mono", fontScale: Float = 1f, appIcon: String = "k", font: String = "",
               richFx: Boolean = true, content: @Composable () -> Unit) {
     val dark = isDark(mode)
-    val a = ACCENTS.firstOrNull { it.id == accent } ?: ACCENTS.first()
-    val (p, c, on) = if (dark) a.dark else a.light
-    val base = if (dark) DarkColors else LightColors
-    val colors = base.copy(
-        primary = Color(p),
-        // 强调色亮就配黑字，暗就配白字（「黑白」在深色模式下是白底黑字的按钮）
-        onPrimary = if (Color(p).luminance() > 0.5f) Color.Black else Color.White,
-        primaryContainer = Color(c),
-        onPrimaryContainer = Color(on),
-    )
+    val colors = remember(dark, accent) {
+        val a = ACCENTS.firstOrNull { it.id == accent } ?: ACCENTS.first()
+        val (p, c, on) = if (dark) a.dark else a.light
+        val base = if (dark) DarkColors else LightColors
+        val primary = Color(p)
+        val l = primary.luminance() + 0.05f
+        base.copy(
+            primary = primary,
+            // 保留原色，在黑白字之间选实际对比度高的一种，亮绿、浅紫按钮上的小字也能看清。
+            onPrimary = if (l / 0.05f >= 1.05f / l) Color.Black else Color.White,
+            primaryContainer = Color(c),
+            onPrimaryContainer = Color(on),
+        )
+    }
     val density = LocalDensity.current
     val ctx = androidx.compose.ui.platform.LocalContext.current
-    val links = androidx.compose.runtime.remember(ctx) { JackUriHandler(ctx) }
+    val lowRam = remember(ctx) { ctx.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true }
+    val links = remember(ctx) { JackUriHandler(ctx) }
     // 换了字体：整套字号、字重都不变，只换字形；读不到字体文件就退回系统字体
-    val family = androidx.compose.runtime.remember(font) { if (font.isEmpty()) null else AppFonts.family(ctx, font) }
-    val typeface = androidx.compose.runtime.remember(font) { if (font.isEmpty()) null else AppFonts.typeface(ctx, font) }
-    val typography = androidx.compose.runtime.remember(family) { if (family == null) AppTypography else AppTypography.withFamily(family) }
+    val family = remember(font) { if (font.isEmpty()) null else AppFonts.family(ctx, font) }
+    val typeface = remember(font) { if (font.isEmpty()) null else AppFonts.typeface(ctx, font) }
+    val typography = remember(family) { if (family == null) AppTypography else AppTypography.withFamily(family) }
     CompositionLocalProvider(
         LocalDensity provides Density(density.density, density.fontScale * fontScale),
         androidx.compose.ui.platform.LocalUriHandler provides links,
@@ -169,6 +178,7 @@ fun JackTheme(mode: ThemeMode, accent: String = "mono", fontScale: Float = 1f, a
         AppFonts.LocalFamily provides family,
         AppFonts.LocalTypeface provides typeface,
         LocalRichFx provides richFx,
+        LocalLowRam provides lowRam,
     ) {
         MaterialTheme(
             colorScheme = colors,

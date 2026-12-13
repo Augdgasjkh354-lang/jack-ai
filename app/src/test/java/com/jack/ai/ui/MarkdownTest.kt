@@ -29,4 +29,19 @@ class MarkdownTest {
         // 输出中只写出了小标题：先不拆
         assertEquals(null to "**标题**：", itemTitle("**标题**："))
     }
+
+    @Test
+    fun growingAnswerKeepsTablesFencesAndRewritesIntact() {
+        val cache = MarkdownBlocksCache()
+        val text = "开头\r\n \r\n接着\n|a|b|\n|---|---|\n|1|2|\n总结\n\n~~~kt\nx\n\ny\n~~~\n\n$$\nx\n\ny\n$$\n\n结尾"
+        for (n in 0..text.length) {
+            val prefix = text.take(n)
+            assertEquals("第 $n 字", splitBlocks(prefix).flatMap { splitTables(it) }, cache.update(prefix))
+        }
+        val old = cache.update(text)
+        assertEquals(listOf("新开头", "新回答"), cache.update("新开头\n\n新回答"))
+        assertEquals(listOf("新"), cache.update("新"))
+        assertEquals("开头\r", old.first())
+        assertEquals("结尾", old.last())
+    }
 }

@@ -120,6 +120,51 @@ class LiquidScrubTest {
     }
 
     @Test
+    fun cancelledScrubDoesNotNavigateOrSwallowNextTap() {
+        val clicks = mutableListOf<Int>()
+        bar(clicks)
+        rule.onNodeWithContentDescription("聊天").performTouchInput {
+            down(center); advanceEventTime(800)
+            moveBy(Offset(width * 1.1f, 0f))
+            cancel()
+        }
+        rule.waitForIdle()
+        assertEquals(emptyList<Int>(), clicks)
+        rule.onNodeWithContentDescription("资料").performTouchInput { down(center); advanceEventTime(60); up() }
+        rule.waitForIdle()
+        assertEquals(listOf(1), clicks)
+    }
+
+    @Test
+    fun wobbleAtBoundaryDoesNotFlipTheSelectedTab() {
+        var slot = 0
+        val path = listOf(1.01f, 0.99f, 1.1f, 1.01f, 0.99f, 0.90f, 8f, -2f)
+        assertEquals(listOf(0, 0, 1, 1, 1, 0, 4, 0), path.map { dragSlot(it, slot, 4).also { next -> slot = next } })
+    }
+
+    @Test
+    fun rtlScrubWithMotionOffFollowsTheVisibleOrder() {
+        val clicks = mutableListOf<Int>()
+        rule.setContent {
+            JackTheme(com.jack.ai.data.ThemeMode.LIGHT) {
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalLayoutDirection provides androidx.compose.ui.unit.LayoutDirection.Rtl,
+                    LocalReducedMotion provides true,
+                ) {
+                    LiquidTabBar(KaviTab.bar(null).mapIndexed { i, t -> TabItem(t.icon, t.label) { clicks += i } }, 0)
+                }
+            }
+        }
+        rule.onNodeWithContentDescription("聊天").performTouchInput {
+            down(center); advanceEventTime(800)
+            repeat(12) { moveBy(Offset(-width / 6f, 0f)); advanceEventTime(16) }
+            up()
+        }
+        rule.waitForIdle()
+        assertEquals(listOf(2), clicks)
+    }
+
+    @Test
     fun longPressWithoutMovingOpensOnce() {
         val clicks = mutableListOf<Int>()
         bar(clicks)

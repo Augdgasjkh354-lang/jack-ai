@@ -500,7 +500,7 @@ object Routines {
         val tools = if (toolList.isEmpty()) null else JsonArray(toolList)
         val today = SimpleDateFormat("yyyy-MM-dd EEEE HH:mm", Locale.ENGLISH).format(Date())
         // 隐私项目里设的任务不带全局记忆
-        val isolated = store.loadConversations().firstOrNull { it.id == r.convId }?.isolatedIn(store.loadProjects()) == true
+        val isolated = store.loadConversation(r.convId)?.isolatedIn(store.loadProjects()) == true
         val memories = if (s.memoryEnabled && !isolated) store.loadMemories() else emptyList()
         val system = buildString {
             // 后台任务也是 Kavi：同一份开发者指令（「你是谁」+ 做事原则 + 说话方式 + 保密）

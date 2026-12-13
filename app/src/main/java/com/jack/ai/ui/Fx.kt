@@ -30,6 +30,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.BlurEffect
 import androidx.compose.ui.graphics.Brush
@@ -47,14 +48,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.roundToInt
 
 /*
  * 特效：比 MotionKit 里那些「过渡」更花一点的东西——会流动的光、扫过的亮带、迸出来的光点、跟着手指倾斜的卡片。
@@ -242,49 +242,42 @@ fun Modifier.wipeIn(key: Any?, delayMs: Long = 120): Modifier = composed {
     }
 }
 
-/**
- * 自己的消息「射」出来：从右下角（输入框那边）弹着长出来，带一点回弹。只在第一次组合时播。
- */
-fun Modifier.launchIn(): Modifier = composed {
+/** 新消息入场结束后移除临时图层，关掉系统动画时立即显示，不因切换设置重播。 */
+private fun Modifier.messageEntry(mine: Boolean, rise: Int): Modifier = composed {
     val rich = richFx()
     val off = reduceMotion()
-    val p = remember { Animatable(if (off) 1f else 0f) }
-    val risePx = with(LocalDensity.current) { (if (rich) 32 else 28).dp.toPx() }
-    LaunchedEffect(Unit) {
-        if (p.value < 1f) p.animateTo(1f, if (rich) spring(dampingRatio = 0.74f, stiffness = 400f) else spring(dampingRatio = 0.85f, stiffness = 420f))
-    }
-    graphicsLayer {
-        val v = p.value
-        alpha = (v * 2.2f).coerceIn(0f, 1f)
-        translationY = (1f - v) * risePx
-        if (rich) {
-            transformOrigin = TransformOrigin(1f, 1f)
-            val s = 0.86f + 0.14f * v
-            scaleX = s; scaleY = s
+    var finished by remember { mutableStateOf(off) }
+    if (finished) return@composed this
+    val p = remember { Animatable(0f) }
+    LaunchedEffect(off) {
+        if (!off) {
+            if (mine && rich) p.animateTo(1f, spring(dampingRatio = 0.87f, stiffness = 650f))
+            else p.animateTo(1f, tween(if (rich) 245 else 175, easing = FastOutSlowInEasing))
         }
+        finished = true
     }
-}
-
-/**
- * Kavi 的回答「对焦」出来：先是虚的，一边浮上来一边变清楚（Android 12 起真的模糊；更老的系统只淡入）。
- */
-fun Modifier.focusIn(rise: Int = 10): Modifier = composed {
-    val rich = richFx()
-    val off = reduceMotion()
-    val p = remember { Animatable(if (off) 1f else 0f) }
-    val risePx = with(LocalDensity.current) { rise.dp.toPx() }
-    val blurPx = with(LocalDensity.current) { 6.dp.toPx() }
-    LaunchedEffect(Unit) { if (p.value < 1f) p.animateTo(1f, tween(if (rich) 320 else 240, easing = FastOutSlowInEasing)) }
+    if (off) return@composed this
     graphicsLayer {
         val v = p.value
-        alpha = v.coerceIn(0f, 1f)
-        translationY = (1f - v) * risePx
-        renderEffect = if (rich && v < 0.999f && Build.VERSION.SDK_INT >= 31) {
-            val r = (1f - v) * (1f - v) * blurPx
+        alpha = (v * if (mine) 2f else 1.3f).coerceIn(0f, 1f)
+        translationY = (1f - v) * (if (rich) rise else 6).dp.toPx()
+        if (mine && rich) {
+            // 长气泡从右下角放大时限制上沿位移，避免整段文字跟着弹跳。
+            transformOrigin = TransformOrigin(1f, 1f)
+            scaleX = 1f - (1f - v) * minOf(0.065f, 12.dp.toPx() / size.height.coerceAtLeast(1f))
+            scaleY = scaleX
+        }
+        // 大段内容和低功耗状态只做轻浮入，不对整页文字施加模糊。
+        renderEffect = if (!mine && rich && Build.VERSION.SDK_INT >= 31 && size.height <= 160.dp.toPx() && v < 0.65f) {
+            val r = (1f - v) * (1f - v) * 3.dp.toPx()
             if (r > 0.5f) BlurEffect(r, r, TileMode.Decal) else null
         } else null
     }
 }
+
+fun Modifier.launchIn(): Modifier = messageEntry(mine = true, rise = 18)
+
+fun Modifier.focusIn(rise: Int = 8): Modifier = messageEntry(mine = false, rise = rise)
 
 /**
  * [trigger] 变了：从中间迸出一圈光环和一圈小光点（发出去的那一下）。trigger 为 0 不播。
@@ -321,48 +314,46 @@ fun Modifier.burst(trigger: Int, color: Color? = null): Modifier = composed {
  * 按下去：往手指按的那一边微微压下去（3D 倾斜几度）、缩一点，按的地方亮起一团淡淡的光；松手弹回来。
  * 和 clickable 用同一个 interactionSource。特效关了就只缩一下（和 [pressScale] 一样）。
  */
-fun Modifier.pressTilt(source: InteractionSource, shape: Shape, to: Float = 0.98f, maxDeg: Float = 4f): Modifier = composed {
-    val rich = richFx()
-    var press by remember { mutableStateOf<Offset?>(null) }
-    var last by remember { mutableStateOf(Offset.Zero) }
+fun Modifier.pressTilt(source: InteractionSource, shape: Shape, to: Float = 0.98f, maxDeg: Float = 2.5f): Modifier = composed {
+    if (!richFx()) return@composed pressScale(source, to)
+    var press by remember(source) { mutableStateOf<PressInteraction.Press?>(null) }
+    var last by remember(source) { mutableStateOf(Offset.Unspecified) }
     LaunchedEffect(source) {
         source.interactions.collect { i ->
             when (i) {
-                is PressInteraction.Press -> { press = i.pressPosition; last = i.pressPosition }
-                is PressInteraction.Release, is PressInteraction.Cancel -> press = null
+                is PressInteraction.Press -> { press = i; last = i.pressPosition }
+                is PressInteraction.Release -> if (i.press == press) press = null
+                is PressInteraction.Cancel -> if (i.press == press) press = null
             }
         }
     }
-    var box by remember { mutableStateOf(IntSize.Zero) }
-    val at = press
-    val nx = if (at != null && box.width > 0) ((at.x / box.width) - 0.5f) * 2f else 0f
-    val ny = if (at != null && box.height > 0) ((at.y / box.height) - 0.5f) * 2f else 0f
-    val tiltSpring = spring<Float>(dampingRatio = 0.55f, stiffness = 420f)
-    // 按哪边哪边往下沉：按上半边上沿离人远，按右半边右沿离人远（宽卡片左右倾得少一点，免得看着歪）。
-    // 安卓的方向（实测 RenderNode）：rotationX 为正时上沿往后退，rotationY 为正时右沿往后退
-    val rx by animateFloatAsState(if (rich) -ny.coerceIn(-1f, 1f) * maxDeg else 0f, tiltSpring, label = "tiltX")
-    val ry by animateFloatAsState(if (rich) nx.coerceIn(-1f, 1f) * maxDeg * 0.6f else 0f, tiltSpring, label = "tiltY")
-    val s by animateFloatAsState(if (at != null) to else 1f, spring(dampingRatio = 0.6f, stiffness = 600f), label = "tiltScale")
-    val shine by animateFloatAsState(if (at != null && rich) 1f else 0f, tween(if (at != null) 120 else 420), label = "shine")
+    // 倾角、缩放、亮光共用一条弹簧。尺寸从绘制层取，不为每张卡片监听布局变化。
+    val amount by animateFloatAsState(if (press != null) 1f else 0f,
+        spring(dampingRatio = 0.82f, stiffness = 850f), label = "pressTilt")
     val dark = isDarkSurface
-    onSizeChanged { box = it }
-        .graphicsLayer {
-            rotationX = rx; rotationY = ry
-            scaleX = s; scaleY = s
-            cameraDistance = 14f * density
+    graphicsLayer {
+        val v = amount.coerceIn(0f, 1f)
+        val at = last
+        if (at.isSpecified && size.minDimension > 0f) {
+            rotationX = (1f - 2f * at.y / size.height).coerceIn(-1f, 1f) * maxDeg * v
+            rotationY = (2f * at.x / size.width - 1f).coerceIn(-1f, 1f) * maxDeg * 0.6f * v
         }
-        .drawWithContent {
+        scaleX = 1f - (1f - to) * v; scaleY = scaleX
+        cameraDistance = 14f * density
+    }.drawWithCache {
+        val at = last
+        val shine = if (at.isSpecified && size.minDimension > 0f) Brush.radialGradient(
+            listOf(Color.White.copy(alpha = if (dark) 0.09f else 0.25f), Color.Transparent), at, size.maxDimension * 0.6f,
+        ) else null
+        val outline = if (shine != null) shape.createOutline(size, layoutDirection, this) else null
+        onDrawWithContent {
             drawContent()
-            if (shine > 0.01f) {
-                // 光只亮在卡片里面（按卡片的圆角画），不溢到外面
-                val r = size.maxDimension * 0.6f
-                drawOutline(
-                    shape.createOutline(size, layoutDirection, this),
-                    Brush.radialGradient(listOf(Color.White.copy(alpha = (if (dark) 0.10f else 0.32f) * shine), Color.Transparent), last, r),
-                    blendMode = if (dark) BlendMode.Plus else BlendMode.SrcOver,
-                )
+            if (amount > 0.01f && shine != null && outline != null) {
+                drawOutline(outline, shine, alpha = amount.coerceAtMost(1f),
+                    blendMode = if (dark) BlendMode.Plus else BlendMode.SrcOver)
             }
         }
+    }
 }
 
 /** 四角的星芒：中间收腰的四角星（Kavi 的那颗星）。 */
@@ -385,8 +376,17 @@ fun rememberFxClock(running: Boolean = true): androidx.compose.runtime.State<Flo
     val t = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(running) {
         if (!running) return@LaunchedEffect
-        val start = withInfiniteAnimationFrameNanos { it } - (t.floatValue * 1e9f).toLong()
-        while (true) withInfiniteAnimationFrameNanos { now -> t.floatValue = (now - start) / 1e9f }
+        // 只有天空和星光读这个钟。按实际时间走，但每秒最多更新 30 次，手势和文字仍跟着屏幕刷新。
+        val step = 1_000_000_000L / 30
+        var previous = withInfiniteAnimationFrameNanos { it }
+        var elapsed = (t.floatValue * 1e9).toLong()
+        while (true) withInfiniteAnimationFrameNanos { now ->
+            val before = elapsed / step
+            // 长时间离开应用后，接着原来的位置飘，别让流星跳过整片天。
+            elapsed += (now - previous).coerceIn(0L, 80_000_000L)
+            previous = now
+            if (elapsed / step != before) t.floatValue = (elapsed / 1e9).toFloat()
+        }
     }
     return t
 }
@@ -405,23 +405,25 @@ internal fun DrawScope.drawSparkle(c: Offset, r: Float, color: Color, glow: Colo
  */
 fun Modifier.drawerDepth(state: androidx.compose.material3.DrawerState): Modifier = composed {
     if (!richFx()) return@composed this
-    // 关着时的偏移（负数，等于侧边栏的宽）：取见过的最小值
-    val closed = remember { floatArrayOf(0f) }
     val d = LocalDensity.current
-    val blurMax = with(d) { 16.dp.toPx() }
-    val shift = with(d) { 24.dp.toPx() }
-    val corner = with(d) { 28.dp.toPx() }
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val shift = with(d) { 18.dp.toPx() } * if (rtl) -1f else 1f
+    val corner = with(d) { 24.dp.toPx() }
+    val maxWidth = with(d) { androidx.compose.material3.DrawerDefaults.MaximumDrawerWidth.roundToPx().toFloat() }
+    // 只有真的拉开才创建模糊，最多缓存 8 档。关闭时不保留缩放和偏移。
+    val effects = remember(d) { arrayOfNulls<BlurEffect>(8) }
     graphicsLayer {
         val off = state.currentOffset
-        if (off.isNaN()) return@graphicsLayer
-        if (off < closed[0]) closed[0] = off
-        val p = if (closed[0] < 0f) (1f - off / closed[0]).coerceIn(0f, 1f) else 0f
-        if (p < 0.005f) { renderEffect = null; clip = false; return@graphicsLayer }
-        val s = 1f - 0.06f * p
-        scaleX = s; scaleY = s
+        val width = minOf(size.width, maxWidth)
+        val p = if (off.isFinite() && width > 0f) (1f + off / width).coerceIn(0f, 1f) else 0f
+        scaleX = 1f - 0.04f * p; scaleY = scaleX
         translationX = shift * p
-        shape = androidx.compose.foundation.shape.RoundedCornerShape(corner * p)
-        clip = true
-        renderEffect = if (Build.VERSION.SDK_INT >= 31) BlurEffect(blurMax * p, blurMax * p, TileMode.Clamp) else null
+        clip = p > 0.005f
+        if (clip) shape = androidx.compose.foundation.shape.RoundedCornerShape(corner * p)
+        val step = (8 * p).roundToInt()
+        renderEffect = if (Build.VERSION.SDK_INT >= 31 && step > 0) {
+            val r = step.dp.toPx()
+            effects[step - 1] ?: BlurEffect(r, r, TileMode.Clamp).also { effects[step - 1] = it }
+        } else null
     }
 }

@@ -61,10 +61,16 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
 
     fun patchMessage(convId: String, msgId: String, transform: (ChatMessage) -> ChatMessage) {
         state.update { s ->
-            s.copy(conversations = s.conversations.map { c ->
-                if (c.id != convId) c
-                else c.copy(messages = c.messages.map { if (it.id == msgId) transform(it) else it })
-            })
+            // 流式回复大多改最近对话的最后一条。每次都在当前快照里按编号查，不能跨切分支复用下标。
+            val ci = s.conversations.indexOfFirst { it.id == convId }
+            if (ci < 0) return@update s
+            val conv = s.conversations[ci]
+            val mi = conv.messages.indexOfLast { it.id == msgId }
+            if (mi < 0) return@update s
+            val next = transform(conv.messages[mi])
+            if (next == conv.messages[mi]) return@update s
+            val messages = conv.messages.toMutableList().apply { this[mi] = next }
+            s.copy(conversations = s.conversations.toMutableList().apply { this[ci] = conv.copy(messages = messages) })
         }
     }
 
@@ -95,7 +101,7 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
     }
 
     fun refreshWidget() {
-        scope.launch(Dispatchers.IO) { AskWidget.refresh(app) }
+        AskWidget.refresh(app)
     }
 
     /** 记一笔用量：写进每日统计（当场算钱），再累加到对话上。 */

@@ -49,6 +49,18 @@ class MiniAppsTest {
         assertTrue(copy in MiniApps.list(ctx))
     }
 
+    @Test fun windFindsTheMostRecentInstalledCopyWithoutUsingChatGames() {
+        val wind = MiniApps.wind(ctx)
+        val second = MiniApps.start(ctx, "另一份")
+        File(second.parentFile!!.parentFile, "wind-v1").createNewFile()
+        val chat = File(Workspace.dir(ctx, "other").apply { mkdirs() }, "index.html").apply { writeText("game") }
+        listOf(wind, second, chat).forEachIndexed { i, file ->
+            MiniApps.recent(file).apply { parentFile!!.mkdirs(); createNewFile(); setLastModified((i + 1) * 10000L) }
+        }
+        assertEquals(listOf(chat, second, wind), MiniApps.list(ctx).filter { it in listOf(chat, second, wind) })
+        assertEquals(second, MiniApps.wind(ctx))
+    }
+
     @Test fun recordsArePagedAndPersistAfterClose() {
         val ledger = MiniApps.ledger(ctx)
         val dir = ledger.parentFile!!.parentFile!!

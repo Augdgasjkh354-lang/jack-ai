@@ -140,6 +140,8 @@ import com.jack.ai.switchBranch
 import com.jack.ai.regenerate
 import com.jack.ai.continueWriting
 
+private val chatColumnWidth = 800.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatScreen(
@@ -345,11 +347,17 @@ internal fun ChatScreen(
             bottomBar = {
                 // Kavi 结束了这个对话：输入框换成一句说明和「新对话」
                 if (conv != null && conv.closedReason.isNotEmpty()) Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.navigationBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Kavi 结束了这个对话：${conv.closedReason}", style = MaterialTheme.typography.bodyMedium)
-                        OutlinedButton(onClick = { vm.newChat(state.currentProjectId); focusInput++ }) { Text("开一个新对话") }
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        Column(Modifier.widthIn(max = chatColumnWidth).fillMaxWidth().navigationBarsPadding().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Kavi 结束了这个对话：${conv.closedReason}", style = MaterialTheme.typography.bodyMedium)
+                            OutlinedButton(onClick = { vm.newChat(state.currentProjectId); focusInput++ }) { Text("开一个新对话") }
+                        }
                     }
-                } else Box(if (conv == null || conv.messages.isEmpty()) Modifier else Modifier.glassBar(top = false)) { InputBar(
+                } else Box(Modifier.fillMaxWidth().then(
+                    if (conv == null || conv.messages.isEmpty()) Modifier else Modifier.glassBar(top = false)
+                ), contentAlignment = Alignment.TopCenter) {
+                    Box(Modifier.widthIn(max = chatColumnWidth).fillMaxWidth()) { InputBar(
                     vm = vm,
                     state = state,
                     text = text,
@@ -391,6 +399,7 @@ internal fun ChatScreen(
                         }, selected = 0, tourKey = "tabs")
                     },
                 ) }
+                }
             },
         ) { padding ->
             // 消息铺满整屏，从上下两个半透明的框后面滚过去
@@ -399,24 +408,27 @@ internal fun ChatScreen(
                 BrowserHiddenHost(Modifier.align(Alignment.TopStart).padding(top = padding.calculateTopPadding() / 2), working = state.streaming, convId = conv?.id.orEmpty())
                 SkyBackdrop(Modifier.fillMaxWidth().height(320.dp), conv?.id,
                     empty = conv?.messages.isNullOrEmpty(), streaming = state.streamingHere)
-                if (conv == null || conv.messages.isEmpty()) {
-                    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.padding(padding)) {
-                        val density = androidx.compose.ui.platform.LocalDensity.current
-                        // 键盘打开、横屏或大字号挤不下时，仍可从侧栏打开。
-                        val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
-                        EmptyState(vm, state, conv, onOpenMemory,
-                            onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
-                            onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                // 横屏、折叠屏展开时控制阅读行长，极光和上下玻璃仍铺满。
+                Box(Modifier.align(Alignment.TopCenter).widthIn(max = chatColumnWidth).fillMaxSize()) {
+                    if (conv == null || conv.messages.isEmpty()) {
+                        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.padding(padding)) {
+                            val density = androidx.compose.ui.platform.LocalDensity.current
+                            // 键盘打开、横屏或大字号挤不下时，仍可从侧栏打开。
+                            val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
+                            EmptyState(vm, state, conv, onOpenMemory,
+                                onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
+                                onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                        }
+                    } else {
+                        MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
+                            onOpenSettingsPage = onOpenSettingsPage, settings = state.settings,
+                            onQuote = { q -> quote = q; focusInput++ }, onEdit = { m ->
+                            if (editing == null) editBackup = text
+                            editing = m
+                            text = m.content
+                            focusInput++
+                        })
                     }
-                } else {
-                    MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
-                        onOpenSettingsPage = onOpenSettingsPage, settings = state.settings,
-                        onQuote = { q -> quote = q; focusInput++ }, onEdit = { m ->
-                        if (editing == null) editBackup = text
-                        editing = m
-                        text = m.content
-                        focusInput++
-                    })
                 }
             }
         }
@@ -614,6 +626,25 @@ private fun ModelPicker(title: String, settings: Settings, projectName: String?,
     }
 }
 
+/** 两个分隔行之间的消息共用一个懒列表区间，流式更新时不用给每条旧消息重建一套闭包。 */
+internal fun forEachMessageRun(conv: Conversation, emit: (first: Int, count: Int, showTime: Boolean, showSummary: Boolean) -> Unit) {
+    var first = 0
+    var showTime = false
+    conv.messages.forEachIndexed { i, msg ->
+        if (timeBreak(conv.messages.getOrNull(i - 1), msg)) {
+            if (i > first) emit(first, i - first, showTime, false)
+            first = i
+            showTime = true
+        }
+        if (msg.id == conv.summaryUntilId) {
+            emit(first, i + 1 - first, showTime, true)
+            first = i + 1
+            showTime = false
+        }
+    }
+    if (first < conv.messages.size) emit(first, conv.messages.size - first, showTime, false)
+}
+
 @Composable
 private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolean, bars: PaddingValues, reading: ChatPositions,
                         editingId: String?, onDeleted: (Int) -> Unit, onEdit: (com.jack.ai.data.ChatMessage) -> Unit,
@@ -636,7 +667,10 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
         val r = restyleLater ?: return@LaunchedEffect
         if (!streaming && vm.send(r)) restyleLater = null
     }
-    val models = settings?.modelChoices().orEmpty()
+    val otherModels = remember(settings) {
+        val choices = settings?.modelChoices().orEmpty()
+        if (choices.size > 1) choices.filter { it.key != settings?.model }.map { it.key to it.label } else emptyList()
+    }
     val seen = remember(conv.id) { conv.messages.mapTo(HashSet()) { it.id } }
     // 从搜索或今日文件点进来：等回到底部那一下过去，再滚到命中的那条，停在那里不跟着往下走
     val jump = ChatJump.target?.takeIf { it.first == conv.id }
@@ -675,10 +709,13 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
             ),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            conv.messages.forEachIndexed { mi, msg ->
-                // 隔了一阵的消息前面：居中一行灰色小字的时间（第一条也有，知道是哪天聊的）
-                if (timeBreak(conv.messages.getOrNull(mi - 1), msg)) item(key = "t" + msg.id) { TimeStamp(msg.createdAt) }
-                item(key = msg.id) {
+            forEachMessageRun(conv) { first, count, showTime, showSummary ->
+                if (showTime) {
+                    val start = conv.messages[first]
+                    item(key = "t" + start.id, contentType = "time") { TimeStamp(start.createdAt) }
+                }
+                items(count, key = { conv.messages[first + it].id }, contentType = { conv.messages[first + it].role }) { offset ->
+                    val msg = conv.messages[first + offset]
                     // 刚发出去、刚开始回的消息：自己的从输入框那边弹着「射」上来，Kavi 的从虚到实「对焦」出来；
                     // 打开对话时已有的、滑出去再滑回来的都不播
                     val fresh = remember { msg.id !in seen }.also { seen += msg.id }
@@ -697,7 +734,7 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                                 isLast = isLast,
                                 onRegenerate = vm::regenerate,
                                 // 换个模型重答：选好就换上并重新回答，不用先去顶上换模型再回来点重答
-                                models = if (isLast && models.size > 1) models.filter { it.key != settings?.model }.map { it.key to it.label } else emptyList(),
+                                models = if (isLast) otherModels else emptyList(),
                                 onRegenerateWith = { key -> vm.updateSettings { it.copy(model = key) }; vm.regenerate() },
                                 onQuote = onQuote,
                                 onOpenConv = vm::select,
@@ -723,8 +760,8 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                     }
                 }
                 // 已压缩的分界线放在被压缩的最后一条下面
-                if (msg.id == conv.summaryUntilId) {
-                    item(key = "summary-divider") { SummaryDivider(conv.summary) }
+                if (showSummary) {
+                    item(key = "summary-divider", contentType = "summary") { SummaryDivider(conv.summary) }
                 }
             }
         }

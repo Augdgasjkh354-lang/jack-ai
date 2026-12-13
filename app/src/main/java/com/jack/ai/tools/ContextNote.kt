@@ -19,7 +19,7 @@ object ContextNote {
     /** chat：Chat 对话不附文件清单和网站备忘（文件用 search_my_data 找）。 */
     fun build(ctx: Context, store: Store, conv: Conversation, skillIds: Set<String>, chat: Boolean = false): String = buildString {
         // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。动态目标放本轮消息，固定提示词缓存不变。
-        store.loadConversations().firstOrNull { it.id == conv.id }?.goal?.let { g ->
+        store.loadConversation(conv.id)?.goal?.let { g ->
             append("【Persistent goal】").append(com.jack.ai.data.Goals.prompt(g) + "\n状态：${g.status}；最新进展：${g.progress.lastOrNull().orEmpty()}").append("\n")
         }
         if (!chat) append(files(Workspace.dir(ctx, Workspace.key(conv))))

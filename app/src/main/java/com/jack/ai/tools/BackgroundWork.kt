@@ -115,7 +115,7 @@ suspend fun runBackgroundWork(
     val ep = s.endpoint(model ?: s.backgroundModel.ifBlank { null } ?: s.model.takeIf { !it.startsWith("c:") } ?: com.jack.ai.data.MODEL_FLASH)?.takeIf { it.apiKey.isNotBlank() } ?: s.backgroundEndpoint()
         ?: return TaskResult(NO_KEY, status = TaskStatus.NEEDS_SETUP)
     com.jack.ai.data.Quota.blocked(ctx, s)?.let { return TaskResult(com.jack.ai.data.Quota.message(it) + "，这次没跑。", status = TaskStatus.FAILED) }
-    val stored = store.loadConversations().firstOrNull { it.id == r.convId }
+    val stored = store.loadConversation(r.convId)
     val conv = (stored ?: Conversation(id = r.convId, title = "⏰ " + r.title)).copy(work = true, ownLife = true)
     val skills = s.activeSkills()
     // 项目里设的任务：工具也要知道在哪个项目（隐私项目的隔离、项目资料的检索都靠它）

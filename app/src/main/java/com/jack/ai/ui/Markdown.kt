@@ -149,46 +149,84 @@ fun MarkdownBlocks(
     modifier: Modifier = Modifier,
     textSizeSp: Float = 16f,
 ) {
-    val blocks = remember(markdown) { splitBlocks(markdown).flatMap { splitTables(it) } }
+    val cache = remember { MarkdownBlocksCache() }
+    val blocks = remember(markdown) { cache.update(markdown) }
     // 能长按选字复制：整段回答一个选择区
     androidx.compose.foundation.text.selection.SelectionContainer {
         androidx.compose.foundation.layout.Column(modifier, verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp)) {
             blocks.forEachIndexed { i, b ->
-                androidx.compose.runtime.key(i) {
-                    val table = remember(b) { parseTable(b) }
-                    // 墨迹只在最后一段（正在写的那段）
-                    val ink = LocalInkTail.current
-                    androidx.compose.runtime.CompositionLocalProvider(LocalInkTail provides if (i == blocks.lastIndex) ink else 0f) {
-                    when {
-                        table != null -> MarkdownTable(table, Modifier.fillMaxWidth())
-                        // 公式只有 Markwon 画得了；其余都用 Compose 画，输出时字和框不会错位
-                        hasMath(b) -> MarkdownText(b, color, codeBackground, Modifier.fillMaxWidth(), textSizeSp)
-                        else -> ComposeMarkdown(b, color, codeBackground, Modifier.fillMaxWidth(), textSizeSp)
-                    }
-                    }
-                }
+                // 只有末段订阅墨迹变化，历史段落不用每帧重新判断表格和公式。
+                MarkdownBlock(b, i == blocks.lastIndex, color, codeBackground, textSizeSp)
             }
         }
     }
 }
 
-/** 按空行切段；代码块（```）和公式块（$$）里的空行不切，列表、表格本身不含空行，不受影响。 */
-internal fun splitBlocks(md: String): List<String> {
-    val out = mutableListOf<String>()
-    val cur = StringBuilder()
+@Composable
+private fun MarkdownBlock(block: String, isLast: Boolean, color: Color, codeBackground: Color, textSizeSp: Float) {
+    val table = remember(block) { parseTable(block) }
+    when {
+        table != null -> MarkdownTable(table, Modifier.fillMaxWidth())
+        // 公式只有 Markwon 画得了；其余都用 Compose 画，输出时字和框不会错位
+        remember(block) { hasMath(block) } -> MarkdownText(block, color, codeBackground, Modifier.fillMaxWidth(), textSizeSp)
+        else -> ComposeMarkdown(block, color, codeBackground, Modifier.fillMaxWidth(), textSizeSp, isLast)
+    }
+}
+
+/**
+ * 每个可见回答只留上一帧的分段。只有段外空行末尾的换行符已经到达，前面的段落才算写完；
+ * 单独一个换行后面还可能跟表格分隔行。接着写时只切最后一段，重答、回退时校验旧前缀。
+ */
+internal class MarkdownBlocksCache {
+    private var source = ""
+    private var completedEnd = 0
+    private var completedCount = 0
+    private var blocks: List<String> = emptyList()
+
+    fun update(markdown: String): List<String> {
+        if (!markdown.regionMatches(0, source, 0, completedEnd)) {
+            completedEnd = 0
+            completedCount = 0
+        }
+        val next = ArrayList<String>(completedCount + 1)
+        repeat(completedCount) { next += blocks[it] }
+        scanBlocks(markdown, completedEnd) { block, end ->
+            next.addAll(splitTables(block))
+            if (end != null) {
+                completedEnd = end
+                completedCount = next.size
+            }
+        }
+        source = markdown
+        blocks = next
+        return next
+    }
+}
+
+/** 按空行切段；代码块（```）和公式块（$$）里的空行不切。end 是下段起点，末段未封口时为 null。 */
+private inline fun scanBlocks(md: String, from: Int, emit: (block: String, end: Int?) -> Unit) {
+    var start = from
+    var i = from
     var fence = false
     var math = false
-    for (line in md.split('\n')) {
-        val t = line.trim()
+    while (i < md.length) {
+        val newline = md.indexOf('\n', i)
+        val t = md.substring(i, if (newline < 0) md.length else newline).trim()
         if (t.startsWith("```") || t.startsWith("~~~")) fence = !fence
         else if (!fence && t == "$$") math = !math
         if (t.isEmpty() && !fence && !math) {
-            if (cur.isNotBlank()) out += cur.toString().trimEnd('\n')
-            cur.clear()
-        } else cur.append(line).append('\n')
+            if (i > start) emit(md.substring(start, i - 1), if (newline < 0) null else newline + 1)
+            if (newline < 0) return
+            start = newline + 1
+        }
+        if (newline < 0) break
+        i = newline + 1
     }
-    if (cur.isNotBlank()) out += cur.toString().trimEnd('\n')
-    return out
+    if (start < md.length) emit(md.substring(start).trimEnd('\n'), null)
+}
+
+internal fun splitBlocks(md: String): List<String> = buildList {
+    scanBlocks(md, 0) { block, _ -> add(block) }
 }
 
 /**

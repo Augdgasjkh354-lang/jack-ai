@@ -14,6 +14,10 @@ import com.jack.ai.data.Table
 import com.jack.ai.data.Tables
 import com.jack.ai.data.costYuan
 import com.jack.ai.data.nextAt
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -21,10 +25,16 @@ import java.util.Locale
 
 /** 所有桌面小组件的刷新入口：数据变了调一下，没放到桌面上的不会去算。 */
 object Widgets {
+    // 切出、回到前台和数据变更可能挤在一起。串行刷新，正在画时只保留最后一次重读请求。
+    private val refreshes = Channel<Context>(Channel.CONFLATED)
+    init {
+        CoroutineScope(Dispatchers.IO).launch {
+            for (app in refreshes) renderAll(app)
+        }
+    }
+
     fun refreshAll(ctx: Context) {
-        // 要读文件，放到后台线程
-        val app = ctx.applicationContext
-        Thread { renderAll(app) }.start()
+        refreshes.trySend(ctx.applicationContext)
     }
 
     private fun renderAll(ctx: Context) {
@@ -152,7 +162,7 @@ class RecentWidget : AppWidgetProvider() {
         fun render(ctx: Context, manager: AppWidgetManager, ids: IntArray) {
             val now = System.currentTimeMillis()
             val convs = runCatching { Store(ctx).loadConversations() }.getOrDefault(emptyList())
-                .filter { it.messages.isNotEmpty() }.sortedByDescending { it.updatedAt }.take(4)
+                .asSequence().filter { it.messages.isNotEmpty() }.take(4).toList()
             val lines = convs.mapIndexed { i, c ->
                 c.title + "  ·  " + Widgets.whenText(c.updatedAt, now) to
                     Widgets.open(ctx, MainActivity.ACTION_OPEN_CHAT, 31 + i) { it.putExtra("convId", c.id) }

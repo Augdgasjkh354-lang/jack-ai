@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.unit.dp
 import java.util.Calendar
 import kotlin.math.PI
@@ -186,15 +187,40 @@ private class AuroraShader {
     val shader = android.graphics.RuntimeShader(AURORA_SRC)
     val brush = ShaderBrush(shader)
 
-    fun set(w: Float, h: Float, time: Float, hues: List<Color>, strength: Float, glow: Boolean) {
-        shader.setFloatUniform("iSize", w, h)
-        shader.setFloatUniform("iTime", time)
-        listOf("c1", "c2", "c3").forEachIndexed { i, name ->
-            val c = hues[i]
-            shader.setFloatUniform(name, c.red, c.green, c.blue, 1f)
-        }
-        shader.setFloatUniform("strength", strength)
-        shader.setFloatUniform("glowMode", if (glow) 1f else 0f)
+    // 共用的着色器需要比较真实参数；不同窗口、主题和横竖屏切换都要重设。稳定后只更新时间。
+    private var lastWidth = 0f
+    private var lastHeight = 0f
+    private var lastHues: List<Color>? = null
+    private var lastStrength = -1f
+    private var lastGlow: Boolean? = null
+    private var failed = false
+
+    private fun setHue(name: String, c: Color) = shader.setFloatUniform(name, c.red, c.green, c.blue, 1f)
+
+    fun set(w: Float, h: Float, time: Float, hues: List<Color>, strength: Float, glow: Boolean): Boolean {
+        if (failed) return false
+        return runCatching {
+            if (w != lastWidth || h != lastHeight) {
+                shader.setFloatUniform("iSize", w, h)
+                lastWidth = w
+                lastHeight = h
+            }
+            if (hues != lastHues) {
+                setHue("c1", hues[0])
+                setHue("c2", hues[1])
+                setHue("c3", hues[2])
+                lastHues = hues
+            }
+            if (strength != lastStrength) {
+                shader.setFloatUniform("strength", strength)
+                lastStrength = strength
+            }
+            if (glow != lastGlow) {
+                shader.setFloatUniform("glowMode", if (glow) 1f else 0f)
+                lastGlow = glow
+            }
+            shader.setFloatUniform("iTime", time)
+        }.onFailure { failed = true }.isSuccess
     }
 }
 
@@ -220,26 +246,32 @@ private fun DrawScope.drawAuroraBlobs(time: Float, hues: List<Color>, alpha: Flo
         val cx = w * (0.25f + 0.3f * i + 0.12f * sin(time * sp + i * 2.1f))
         val cy = h * (0.22f + 0.06f * i + 0.07f * cos(time * sp * 1.3f + i))
         val r = w * (0.55f + 0.08f * sin(time * 0.2f + i))
-        drawCircle(Brush.radialGradient(listOf(c.copy(alpha = alpha), Color.Transparent), Offset(cx, cy), r), r, Offset(cx, cy))
+        // 在平板和横屏上压低光晕，边界自然褪尽，不把整页染上底色。
+        val center = Offset(cx, cy)
+        val light = Brush.radialGradient(listOf(c.copy(alpha = alpha), c.copy(alpha = 0f)), center, r)
+        scale(1f, minOf(1f, h * 0.58f / r), center) { drawCircle(light, r, center) }
     }
 }
 
 /**
  * 空白页顶上的那一角天：跟着钟点换颜色的一轮光；深色模式下有星星。
- * 开着特效时：一层极光在飘、光圈微微呼吸、星星闪、夜里偶尔一颗流星；关了就是进来时慢慢亮起来，之后静止。
+ * 开着特效时：一层极光在飘、光圈微微呼吸、星星闪、夜里偶尔一颗流星；关了就直接显示静止的星光。
  */
 @Composable
 internal fun SkyBackdrop(modifier: Modifier, key: Any?, empty: Boolean, streaming: Boolean) {
     // 首次发送沿用同一片极光，收至顶栏。回答结束后移出画布，让绘制时钟停下来。
     val rich = richFx()
     val target = if (empty) 1f else if (streaming && rich) 0.42f else 0f
-    val appear = remember { Animatable(0f) }
-    LaunchedEffect(target) {
+    val appear = remember { Animatable(if (rich) 0f else target) }
+    LaunchedEffect(target, rich) {
+        if (!rich) {
+            appear.snapTo(target)
+            return@LaunchedEffect
+        }
         val duration = when {
             target == 0f -> 720
             !empty -> 480
-            rich -> 1400
-            else -> 900
+            else -> 1400
         }
         appear.animateTo(target, tween(duration))
     }
@@ -252,9 +284,17 @@ internal fun SkyBackdrop(modifier: Modifier, key: Any?, empty: Boolean, streamin
     val ink = MaterialTheme.colorScheme.onSurface
     val hour = remember(key) { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
     val glow = remember(hour) { Color(skyGlow(hour)) }
-    val hues = remember(hour) { auroraHues(hour).map { Color(it) } }
+    val accent = MaterialTheme.colorScheme.primary
+    val hues = remember(hour, accent) {
+        // 只让最上方的一缕光呼应主题，保留早晚天色，黑白主题不染色。
+        val tinted = accent.red != accent.green || accent.green != accent.blue
+        auroraHues(hour).mapIndexed { i, value ->
+            if (tinted && i == 2) androidx.compose.ui.graphics.lerp(Color(value), accent, 0.18f) else Color(value)
+        }
+    }
     val clock = rememberFxClock(rich)
-    val aurora = remember(rich) { if (rich) AuroraCache.get() else null }
+    val useShader = rich && !LocalLowRam.current
+    val aurora = remember(useShader) { if (useShader) AuroraCache.get() else null }
     // 自己一层：每帧只重画这片天，不连带整页
     Canvas(modifier.graphicsLayer {
         transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
@@ -262,15 +302,14 @@ internal fun SkyBackdrop(modifier: Modifier, key: Any?, empty: Boolean, streamin
     }) {
         val a = appear.value
         val t = if (rich) clock.value else null
-        if (t != null) {
+        if (t != null && size.minDimension > 0f) {
             // 极光：先画，星星和那轮光在它上面
             // 着色器只能画在硬件加速的画布上：截图、长图这类画到 Bitmap 上的（软件画布）会直接抛错，那时退回画光团
             val hw = drawContext.canvas.nativeCanvas.isHardwareAccelerated
-            val ok = hw && Build.VERSION.SDK_INT >= 33 && aurora is AuroraShader && runCatching {
-                aurora.set(size.width, size.height, t, hues, (if (dark) 0.62f else 0.36f) * a, glow = dark)
-            }.isSuccess
-            if (ok && Build.VERSION.SDK_INT >= 33) drawRect((aurora as AuroraShader).brush)
-            else drawAuroraBlobs(t, hues, (if (dark) 0.16f else 0.2f) * a)
+            if (hw && Build.VERSION.SDK_INT >= 33 && aurora is AuroraShader &&
+                aurora.set(size.width, size.height, t, hues, (if (dark) 0.62f else 0.36f) * a, glow = dark)) {
+                drawRect(aurora.brush)
+            } else drawAuroraBlobs(t, hues, (if (dark) 0.16f else 0.2f) * a)
         }
         val breath = if (t == null) 0f else 0.5f + 0.5f * sin(t * 0.7f)
         if (dark) drawStars(ink, strength = 0.7f * a, time = t)

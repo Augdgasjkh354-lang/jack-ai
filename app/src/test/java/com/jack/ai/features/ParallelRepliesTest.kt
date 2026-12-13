@@ -4,6 +4,7 @@ import android.app.Application
 import com.jack.ai.WorkService
 import com.jack.ai.KaviApp
 import com.jack.ai.UiState
+import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Project
 import com.jack.ai.data.Routines
@@ -30,6 +31,22 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ParallelRepliesTest {
+    @Test fun streamingPatchOnlyChangesTheLiveMessageInItsConversation() {
+        val app = RuntimeEnvironment.getApplication() as Application
+        val core = AppCore(app, Store(app), CoroutineScope(Dispatchers.Unconfined))
+        val reply = ChatMessage(role = "assistant", content = "原文")
+        val first = Conversation(id = "a", messages = listOf(reply))
+        val second = Conversation(id = "b", messages = listOf(reply, ChatMessage(role = "user", content = "追问")))
+        core.state.value = UiState(conversations = listOf(first, second))
+        core.patchMessage("b", reply.id) { it.copy(content = "续写") }
+        val after = core.state.value
+        assertEquals("原文", second.messages.first().content)
+        assertEquals(listOf(first, second.copy(messages = listOf(reply.copy(content = "续写"), second.messages.last()))), after.conversations)
+        core.patchMessage("b", "已切走的分支") { error("不能补写已离开的消息") }
+        core.patchMessage("已删除", reply.id) { error("不能补写已删除的对话") }
+        assertTrue(after === core.state.value)
+    }
+
     @Test
     fun confirmsQueueUpOneAtATime() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Application
