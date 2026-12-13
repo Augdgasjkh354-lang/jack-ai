@@ -309,7 +309,8 @@ private fun DanmakuLane(
     held: () -> Boolean,
     onPick: (com.jack.ai.data.BizStarts.Start) -> Unit,
 ) {
-    if (still) {
+    // 单条不铺两遍：短标题会在同一屏重复露出，长标题仍能手动滑动。
+    if (still || items.size == 1) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             items.forEach { DanmakuChip(it, 12.dp, onPick) }
         }
