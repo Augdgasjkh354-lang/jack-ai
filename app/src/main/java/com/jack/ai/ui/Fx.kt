@@ -385,8 +385,17 @@ fun rememberFxClock(running: Boolean = true): androidx.compose.runtime.State<Flo
     val t = remember { mutableFloatStateOf(0f) }
     LaunchedEffect(running) {
         if (!running) return@LaunchedEffect
-        val start = withInfiniteAnimationFrameNanos { it } - (t.floatValue * 1e9f).toLong()
-        while (true) withInfiniteAnimationFrameNanos { now -> t.floatValue = (now - start) / 1e9f }
+        // 只有天空和星光读这个钟。按实际时间走，但每秒最多更新 30 次，手势和文字仍跟着屏幕刷新。
+        val step = 1_000_000_000L / 30
+        var previous = withInfiniteAnimationFrameNanos { it }
+        var elapsed = (t.floatValue * 1e9).toLong()
+        while (true) withInfiniteAnimationFrameNanos { now ->
+            val before = elapsed / step
+            // 长时间离开应用后，接着原来的位置飘，别让流星跳过整片天。
+            elapsed += (now - previous).coerceIn(0L, 80_000_000L)
+            previous = now
+            if (elapsed / step != before) t.floatValue = (elapsed / 1e9).toFloat()
+        }
     }
     return t
 }

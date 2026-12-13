@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
@@ -36,6 +37,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.Text
@@ -351,31 +354,44 @@ val LocalGlass = androidx.compose.runtime.staticCompositionLocalOf<dev.chrisbane
 /** 关掉就全部退成半透明，不做模糊（本地截图测试用：Robolectric 编不了模糊用的着色器）。 */
 object GlassConfig { @Volatile var blur = true }
 
-/** 玻璃片的颜色：浅色是带一点灰的白，深色是比纯黑亮几档的灰；再撒一点颗粒，像磨砂而不是糊开。 */
+/** 采样和显示要同时停下，否则省电时仍会为没用到的模糊录制整页。 */
+@Composable
+@ReadOnlyComposable
+private fun blurGlass() = GlassConfig.blur && android.os.Build.VERSION.SDK_INT >= 31 &&
+    !LocalLowRam.current && !LocalPowerSave.current
+
+private fun glassTint(dark: Boolean) = if (dark) Color(0xFF2A2A2D) else Color(0xFFF2F2F4)
+
+/** 玻璃片的颜色：浅色是带一点灰的白，深色是比纯黑亮几档的灰；颗粒只留薄薄一层。 */
 @Composable
 fun glassStyle(): dev.chrisbanes.haze.HazeStyle {
     val dark = isDarkSurface
-    val tint = if (dark) Color(0xFF2A2A2D) else Color(0xFFF2F2F4)
-    return dev.chrisbanes.haze.HazeStyle(
-        backgroundColor = MaterialTheme.colorScheme.background,
-        tint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = if (dark) 0.55f else 0.68f)),
-        blurRadius = 20.dp,
-        noiseFactor = 0.05f,
-        fallbackTint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = 0.92f)),
-    )
+    val bg = MaterialTheme.colorScheme.background
+    return remember(dark, bg) {
+        val tint = glassTint(dark)
+        dev.chrisbanes.haze.HazeStyle(
+            backgroundColor = bg,
+            tint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = if (dark) 0.6f else 0.7f)),
+            blurRadius = 20.dp,
+            noiseFactor = 0.028f,
+            fallbackTint = dev.chrisbanes.haze.HazeTint(tint.copy(alpha = 0.92f)),
+        )
+    }
 }
 
 /** 顶栏、输入框后面那一整条：颜色和底色一样，只是半透明加模糊，消息滚进去是渐渐糊掉，不是一刀切掉。 */
 @Composable
 fun barStyle(): dev.chrisbanes.haze.HazeStyle {
     val bg = MaterialTheme.colorScheme.background
-    return dev.chrisbanes.haze.HazeStyle(
-        backgroundColor = bg,
-        tint = dev.chrisbanes.haze.HazeTint(bg.copy(alpha = 0.72f)),
-        blurRadius = 24.dp,
-        noiseFactor = 0f,
-        fallbackTint = dev.chrisbanes.haze.HazeTint(bg.copy(alpha = 0.94f)),
-    )
+    return remember(bg) {
+        dev.chrisbanes.haze.HazeStyle(
+            backgroundColor = bg,
+            tint = dev.chrisbanes.haze.HazeTint(bg.copy(alpha = 0.72f)),
+            blurRadius = 24.dp,
+            noiseFactor = 0f,
+            fallbackTint = dev.chrisbanes.haze.HazeTint(bg.copy(alpha = 0.94f)),
+        )
+    }
 }
 
 /** 没有可模糊的底时，玻璃退成这层淡淡的半透明。 */
@@ -391,30 +407,41 @@ fun glassEdge(): Brush = if (isDarkSurface) Brush.verticalGradient(listOf(Color.
 /** 会被模糊的那层内容。里面的东西自己不再取模糊（自己模糊自己会套娃），退成半透明。 */
 @Composable
 fun GlassSource(state: dev.chrisbanes.haze.HazeState, modifier: Modifier = Modifier, content: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit) {
-    Box(modifier.hazeSource(state)) {
+    Box(if (blurGlass()) modifier.hazeSource(state) else modifier) {
         androidx.compose.runtime.CompositionLocalProvider(LocalGlass provides null) { content() }
     }
 }
 
 /** 一片玻璃：裁成 [shape]、模糊后面的内容、描一道上亮下淡的边。 */
 fun Modifier.glass(shape: Shape): Modifier = composed {
-    val haze = LocalGlass.current?.takeIf { GlassConfig.blur }
+    val haze = LocalGlass.current
     val clipped = clip(shape)
-    val base = if (haze != null) clipped.hazeEffect(haze, glassStyle()) else clipped.background(glassFill)
-    if (!richFx()) return@composed base.border(0.8.dp, glassEdge(), shape)
-    // 高光在文字下方，只铺一层渐变，不额外采样背后的内容。
     val dark = isDarkSurface
-    val sheen = Brush.verticalGradient(
-        0f to Color.White.copy(alpha = if (dark) 0.085f else 0.38f),
-        0.44f to Color.Transparent,
-        1f to MaterialTheme.colorScheme.primary.copy(alpha = if (dark) 0.035f else 0.045f),
-    )
-    val rim = Brush.linearGradient(listOf(
-        Color.White.copy(alpha = if (dark) 0.34f else 0.90f),
-        Color.White.copy(alpha = if (dark) 0.08f else 0.42f),
-        Color.Black.copy(alpha = if (dark) 0.12f else 0.10f),
-        Color.White.copy(alpha = if (dark) 0.19f else 0.62f),
-    ))
+    val base = when {
+        haze == null -> clipped.background(glassFill)
+        blurGlass() -> clipped.hazeEffect(haze, glassStyle())
+        // 浮在消息上的控件不能像普通卡片一样透亮，否则底下的字会重叠。
+        else -> clipped.background(glassTint(dark).copy(alpha = 0.92f))
+    }
+    if (!richFx()) return@composed base.border(0.8.dp, glassEdge(), shape)
+    // 上缘窄反光、下沿一点主题色。文字区域不叠高光，也不再采样背景。
+    val accent = MaterialTheme.colorScheme.primary
+    val sheen = remember(dark, accent) {
+        Brush.verticalGradient(
+            0f to Color.White.copy(alpha = if (dark) 0.105f else 0.46f),
+            0.32f to Color.White.copy(alpha = 0f),
+            0.64f to accent.copy(alpha = 0f),
+            1f to accent.copy(alpha = if (dark) 0.035f else 0.04f),
+        )
+    }
+    val rim = remember(dark) {
+        Brush.linearGradient(
+            0f to Color.White.copy(alpha = if (dark) 0.36f else 0.94f),
+            0.38f to Color.White.copy(alpha = if (dark) 0.1f else 0.45f),
+            0.72f to Color.Black.copy(alpha = if (dark) 0.1f else 0.085f),
+            1f to Color.White.copy(alpha = if (dark) 0.17f else 0.58f),
+        )
+    }
     base.background(sheen).border(0.8.dp, rim, shape)
 }
 
@@ -424,12 +451,12 @@ fun Modifier.glass(shape: Shape): Modifier = composed {
  */
 fun Modifier.glassBar(top: Boolean): Modifier = composed {
     val bg = MaterialTheme.colorScheme.background
-    val haze = LocalGlass.current?.takeIf { GlassConfig.blur }
+    val haze = (if (blurGlass()) LocalGlass.current else null)
         // 没有模糊时退成一条从底色渐渐变透明的渐变，标题和消息照样不叠在一起
-        ?: return@composed background(
+        ?: return@composed background(remember(top, bg) {
             if (top) Brush.verticalGradient(0f to bg, 0.78f to bg, 1f to bg.copy(alpha = 0f))
             else Brush.verticalGradient(0f to bg.copy(alpha = 0f), 0.22f to bg, 1f to bg)
-        )
+        })
     hazeEffect(haze, barStyle()) {
         progressive = dev.chrisbanes.haze.HazeProgressive.verticalGradient(
             startIntensity = if (top) 1f else 0f, endIntensity = if (top) 0f else 1f,
@@ -553,11 +580,13 @@ internal fun Modifier.lensFill(): Modifier = composed {
         background(if (dark) Color.White.copy(alpha = 0.16f) else Color.White)
     } else {
         val tint = auroraColors().first()
-        background(Brush.verticalGradient(if (dark) listOf(
-            Color.White.copy(alpha = 0.26f), Color.White.copy(alpha = 0.15f), tint.copy(alpha = 0.18f),
-        ) else listOf(Color.White, Color.White, tint.copy(alpha = 0.12f))))
+        background(remember(dark, tint) {
+            Brush.verticalGradient(if (dark) listOf(
+                Color.White.copy(alpha = 0.24f), Color.White.copy(alpha = 0.14f), tint.copy(alpha = 0.16f),
+            ) else listOf(Color.White, Color.White, androidx.compose.ui.graphics.lerp(Color.White, tint, 0.08f)))
+        })
     }
-    fill.hairline(CircleShape)
+    if (dark) fill.hairline(CircleShape) else fill.border(0.6.dp, Color.Black.copy(alpha = 0.065f), CircleShape)
 }
 
 /**
@@ -573,28 +602,34 @@ fun GlassTabs(labels: List<String>, selected: Int, modifier: Modifier = Modifier
         val rich = richFx()
         val position by animateFloatAsState(selected.toFloat(),
             spring(dampingRatio = 0.75f, stiffness = 500f), label = "tab")
-        Box(Modifier.offset { androidx.compose.ui.unit.IntOffset((cell * position).roundToPx(), 0) }
-            .width(cell).heightIn(min = 36.dp)
-            .graphicsLayer {
-                // 经过两格交界时拉长，落到格子中央时恢复原形。
-                val fraction = position - kotlin.math.floor(position)
-                val stretch = if (rich) 4f * fraction * (1f - fraction) else 0f
-                scaleX = 1f + 0.22f * stretch
-                scaleY = 1f - 0.08f * stretch
-            }
-            .clip(CircleShape).lensFill())
-        Row {
+        // 高度由文字决定，放大字号或换行时滑块跟着整行，不再固定在左上方的 36dp。
+        Box(Modifier.matchParentSize()) {
+            Box(Modifier.offset { androidx.compose.ui.unit.IntOffset((cell * position).roundToPx(), 0) }
+                .width(cell).fillMaxHeight()
+                .graphicsLayer {
+                    // 经过两格交界时拉长，落到格子中央时恢复原形。
+                    val fraction = position - kotlin.math.floor(position)
+                    val stretch = if (rich) 4f * fraction * (1f - fraction) else 0f
+                    scaleX = 1f + 0.22f * stretch
+                    scaleY = 1f - 0.08f * stretch
+                }
+                .clip(CircleShape).lensFill())
+        }
+        Row(Modifier.selectableGroup(), verticalAlignment = Alignment.CenterVertically) {
             labels.forEachIndexed { i, label ->
                 val on = i == selected
                 Box(
                     Modifier.width(cell).heightIn(min = 36.dp).clip(CircleShape)
-                        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { if (!on) { haptics.select(); onSelect(i) } },
+                        .selectable(selected = on, role = androidx.compose.ui.semantics.Role.Tab,
+                            interactionSource = remember { MutableInteractionSource() }, indication = null) {
+                            if (!on) { haptics.select(); onSelect(i) }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     // 字的颜色跟着那块底一起过渡，不是一下跳过去
                     val ink by androidx.compose.animation.animateColorAsState(if (on) colors.onSurface else colors.onSurfaceVariant,
                         Springs.defaultEffects(), label = "tabInk")
-                    Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, color = ink)
+                    Text(label, textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.labelLarge, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal, color = ink)
                 }
             }
         }
