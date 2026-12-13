@@ -140,6 +140,8 @@ import com.jack.ai.switchBranch
 import com.jack.ai.regenerate
 import com.jack.ai.continueWriting
 
+private val chatColumnWidth = 800.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ChatScreen(
@@ -345,11 +347,17 @@ internal fun ChatScreen(
             bottomBar = {
                 // Kavi 结束了这个对话：输入框换成一句说明和「新对话」
                 if (conv != null && conv.closedReason.isNotEmpty()) Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-                    Column(Modifier.navigationBarsPadding().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Kavi 结束了这个对话：${conv.closedReason}", style = MaterialTheme.typography.bodyMedium)
-                        OutlinedButton(onClick = { vm.newChat(state.currentProjectId); focusInput++ }) { Text("开一个新对话") }
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        Column(Modifier.widthIn(max = chatColumnWidth).fillMaxWidth().navigationBarsPadding().padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Kavi 结束了这个对话：${conv.closedReason}", style = MaterialTheme.typography.bodyMedium)
+                            OutlinedButton(onClick = { vm.newChat(state.currentProjectId); focusInput++ }) { Text("开一个新对话") }
+                        }
                     }
-                } else Box(if (conv == null || conv.messages.isEmpty()) Modifier else Modifier.glassBar(top = false)) { InputBar(
+                } else Box(Modifier.fillMaxWidth().then(
+                    if (conv == null || conv.messages.isEmpty()) Modifier else Modifier.glassBar(top = false)
+                ), contentAlignment = Alignment.TopCenter) {
+                    Box(Modifier.widthIn(max = chatColumnWidth).fillMaxWidth()) { InputBar(
                     vm = vm,
                     state = state,
                     text = text,
@@ -391,6 +399,7 @@ internal fun ChatScreen(
                         }, selected = 0, tourKey = "tabs")
                     },
                 ) }
+                }
             },
         ) { padding ->
             // 消息铺满整屏，从上下两个半透明的框后面滚过去
@@ -399,24 +408,27 @@ internal fun ChatScreen(
                 BrowserHiddenHost(Modifier.align(Alignment.TopStart).padding(top = padding.calculateTopPadding() / 2), working = state.streaming, convId = conv?.id.orEmpty())
                 SkyBackdrop(Modifier.fillMaxWidth().height(320.dp), conv?.id,
                     empty = conv?.messages.isNullOrEmpty(), streaming = state.streamingHere)
-                if (conv == null || conv.messages.isEmpty()) {
-                    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.padding(padding)) {
-                        val density = androidx.compose.ui.platform.LocalDensity.current
-                        // 键盘打开、横屏或大字号挤不下时，仍可从侧栏打开。
-                        val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
-                        EmptyState(vm, state, conv, onOpenMemory,
-                            onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
-                            onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                // 横屏、折叠屏展开时控制阅读行长，极光和上下玻璃仍铺满。
+                Box(Modifier.align(Alignment.TopCenter).widthIn(max = chatColumnWidth).fillMaxSize()) {
+                    if (conv == null || conv.messages.isEmpty()) {
+                        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.padding(padding)) {
+                            val density = androidx.compose.ui.platform.LocalDensity.current
+                            // 键盘打开、横屏或大字号挤不下时，仍可从侧栏打开。
+                            val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
+                            EmptyState(vm, state, conv, onOpenMemory,
+                                onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
+                                onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                        }
+                    } else {
+                        MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
+                            onOpenSettingsPage = onOpenSettingsPage, settings = state.settings,
+                            onQuote = { q -> quote = q; focusInput++ }, onEdit = { m ->
+                            if (editing == null) editBackup = text
+                            editing = m
+                            text = m.content
+                            focusInput++
+                        })
                     }
-                } else {
-                    MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
-                        onOpenSettingsPage = onOpenSettingsPage, settings = state.settings,
-                        onQuote = { q -> quote = q; focusInput++ }, onEdit = { m ->
-                        if (editing == null) editBackup = text
-                        editing = m
-                        text = m.content
-                        focusInput++
-                    })
                 }
             }
         }
