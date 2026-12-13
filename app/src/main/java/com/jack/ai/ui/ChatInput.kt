@@ -466,13 +466,20 @@ internal fun InputBar(
                 onUndo = { i -> vm.unqueue(here, i)?.let { t -> onTextChange(if (text.isBlank()) t else text.trimEnd() + "\n" + t) } })
         }
         Surface(
-            shape = Radii.xl,
+            shape = Radii.composer,
             // 浮在消息上面的一个毛玻璃大胶囊：左边加号，中间打字，右边一个圆按钮（话筒 / 发送 / 停止）
             color = Color.Transparent,
             // Kavi 在干活：胶囊的边变成一圈缓缓流动的极光，外面晕着柔光（挂在 glass 前面，光才晕得出去）
             modifier = Modifier.fillMaxWidth()
-                .inputLight(focused && !state.streamingHere, launched, Radii.xl)
-                .auroraEdge(state.streamingHere, Radii.xl).glass(Radii.xl).tourTarget("input"),
+                .inputLight(focused && !state.streamingHere, launched, Radii.composer)
+                .auroraEdge(state.streamingHere, Radii.composer)
+                // 关特效仍看得出聚焦和生成；描边不占布局空间，打字不会挪动按钮。
+                .then(when {
+                    focused -> Modifier.border(1.5.dp, colors.primary.copy(alpha = 0.80f), Radii.composer)
+                    state.streamingHere && !richFx() -> Modifier.border(1.dp, colors.primary, Radii.composer)
+                    else -> Modifier
+                })
+                .glass(Radii.composer, solid = true).tourTarget("input"),
         ) {
             // 加了附件、打字换行时胶囊平滑地长高，不是一下子跳上去
             Column(Modifier.animateContentSize(androidx.compose.animation.core.spring(stiffness = 700f)).padding(6.dp)) {
@@ -528,13 +535,16 @@ internal fun InputBar(
                         }
                     }
                 }
+                // 字数单独成行，窄屏大字时不给「插话＋停止」挤掉输入区。
+                if (text.length > 500) Text("%,d 字".format(text.length), style = MaterialTheme.typography.labelSmall.tabular,
+                    color = colors.onSurfaceVariant, modifier = Modifier.align(Alignment.End).padding(end = 16.dp, top = 4.dp))
                 Row(verticalAlignment = Alignment.Bottom) {
-                    Box(Modifier.padding(bottom = 2.dp)) {
+                    Box {
                         val plusPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                         // 开着思考或联网时，加号用强调色，不点开也看得出来
                         val modeOn = settings.thinking != ThinkLevel.OFF && settings.endpoint()?.reasoning != false
                         Box(
-                            Modifier.tourTarget("plus").pressScale(plusPress, 0.88f).size(42.dp).clip(CircleShape)
+                            Modifier.tourTarget("plus").pressScale(plusPress, 0.88f).size(48.dp).clip(CircleShape)
                                 .clickable(interactionSource = plusPress, indication = androidx.compose.foundation.LocalIndication.current) { haptics.tick(); attachMenu = true },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -593,23 +603,22 @@ internal fun InputBar(
                             else { field = it; if (it.text != text) onTextChange(it.text) }
                         },
                         maxLines = 6,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(color = colors.onSurface, lineHeight = 26.sp),
                         cursorBrush = androidx.compose.ui.graphics.SolidColor(colors.primary),
-                        modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp, top = 10.dp, bottom = 10.dp).focusRequester(focus)
+                        modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp, top = 11.dp, bottom = 11.dp).focusRequester(focus)
                             .onFocusChanged { focused = it.isFocused; if (it.isFocused) checkClip() },
                         decorationBox = { inner ->
                             Box {
-                                if (field.text.isEmpty()) Text("问 Kavi…", color = colors.outline, style = MaterialTheme.typography.bodyLarge)
+                                if (field.text.isEmpty()) Text(
+                                    if (state.streamingHere) "插一句…" else "问 Kavi…",
+                                    color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 26.sp),
+                                )
                                 inner()
                             }
                         },
                     )
-                    Row(Modifier.padding(bottom = 2.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // 打了很多字（粘贴了一大段）：发送键旁边显示字数
-                    androidx.compose.animation.AnimatedVisibility(text.length > 500,
-                        enter = androidx.compose.animation.fadeIn(), exit = androidx.compose.animation.fadeOut()) {
-                        Text("%,d 字".format(text.length), style = MaterialTheme.typography.labelSmall.tabular, color = colors.outline)
-                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val sendPress = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                     // 回答进行中也能发：作为插话，下一步就会看到。打了字才从停止键旁边弹出来
                     androidx.compose.animation.AnimatedVisibility(
@@ -622,7 +631,7 @@ internal fun InputBar(
                         var sendMenu by remember { mutableStateOf(false) }
                         Box {
                             Surface(shape = CircleShape, color = colors.primary,
-                                modifier = Modifier.size(42.dp).pressScale(press, 0.88f).clip(CircleShape)
+                                modifier = Modifier.size(48.dp).pressScale(press, 0.88f).clip(CircleShape)
                                     .combinedClickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current,
                                         onClickLabel = "插话", onLongClickLabel = "选发送方式",
                                         onLongClick = { haptics.tick(); sendMenu = true },
@@ -664,21 +673,21 @@ internal fun InputBar(
                     ) { a ->
                         when (a) {
                             // 录音中：对勾是「说完了」；转文字时转个圈
-                            SendAction.VOICE -> Surface(onClick = { haptics.tick(); VoiceInput.finish() }, enabled = VoiceInput.phase == VoiceInput.Phase.LISTENING,
-                                shape = CircleShape, color = colors.primary, modifier = Modifier.size(42.dp), interactionSource = sendPress) {
+                            SendAction.VOICE -> Surface(onClick = { haptics.tick(); VoiceInput.finish() }, enabled = action == a && VoiceInput.phase == VoiceInput.Phase.LISTENING,
+                                shape = CircleShape, color = colors.primary, modifier = Modifier.size(48.dp), interactionSource = sendPress) {
                                 Box(contentAlignment = Alignment.Center) {
                                     if (VoiceInput.phase == VoiceInput.Phase.TRANSCRIBING) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp, color = colors.onPrimary)
                                     else Icon(Icons.Default.Check, "说完了", Modifier.size(20.dp), tint = colors.onPrimary)
                                 }
                             }
-                            SendAction.STOP -> Surface(onClick = { haptics.tick(); vm.stop() }, shape = CircleShape, color = colors.onSurface, modifier = Modifier.size(42.dp), interactionSource = sendPress) {
+                            SendAction.STOP -> Surface(onClick = { haptics.tick(); vm.stop() }, enabled = action == a, shape = CircleShape, color = colors.primary, modifier = Modifier.size(48.dp), interactionSource = sendPress) {
                                 Box(contentAlignment = Alignment.Center) {
-                                    Icon(AppIcons.Stop, "停止", Modifier.size(16.dp), tint = colors.surface)
+                                    Icon(AppIcons.Stop, "停止", Modifier.size(18.dp), tint = colors.onPrimary)
                                 }
                             }
                             // 点一下语音输入；长按开语音对话（说完自动发、读回答、接着听）
-                            SendAction.MIC -> Surface(shape = CircleShape, color = colors.primary, modifier = Modifier.size(42.dp)) {
-                                Box(Modifier.fillMaxSize().combinedClickable(interactionSource = sendPress, indication = androidx.compose.foundation.LocalIndication.current,
+                            SendAction.MIC -> Surface(shape = CircleShape, color = colors.primary, modifier = Modifier.size(48.dp)) {
+                                Box(Modifier.fillMaxSize().combinedClickable(enabled = action == a, interactionSource = sendPress, indication = androidx.compose.foundation.LocalIndication.current,
                                     onClickLabel = "语音输入", onLongClickLabel = "语音对话",
                                     onClick = { haptics.tick(); startVoice() }, onLongClick = { haptics.tick(); startVoiceChat() }), contentAlignment = Alignment.Center) {
                                     Icon(AppIcons.Mic, "语音输入", Modifier.size(20.dp), tint = colors.onPrimary)
@@ -695,13 +704,16 @@ internal fun InputBar(
                                     if (canSend) colors.onPrimary else colors.outline, Springs.defaultEffects(), label = "sendInk")
                                 Surface(
                                     onClick = {
-                                        haptics.tick()
-                                        if (edit) onSubmitEdit() else if (state.importing) sendWhenReady = true else sendNow()
+                                        when {
+                                            edit -> { haptics.tick(); onSubmitEdit() }
+                                            state.importing -> { haptics.tick(); sendWhenReady = true }
+                                            sendNow() -> haptics.tick()
+                                        }
                                     },
-                                    enabled = canSend,
+                                    enabled = canSend && action == a,
                                     shape = CircleShape,
                                     color = fill,
-                                    modifier = Modifier.size(42.dp),
+                                    modifier = Modifier.size(48.dp),
                                     interactionSource = sendPress,
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {

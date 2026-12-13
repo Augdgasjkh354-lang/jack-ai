@@ -68,6 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -158,10 +159,10 @@ fun UserBubble(msg: ChatMessage, onDelete: () -> Unit, onEdit: (() -> Unit)? = n
         var overflow by remember(msg.id) { mutableStateOf(false) }
         if (msg.content.isNotEmpty()) {
             val tinted = LocalBubbleAccent.current
-            // 自己的气泡默认是主题色（设置 → 外观可以关成灰色）；正在输入框里改这条时换成浅色，看得出改的是哪条
+            // 自己的气泡默认是主题色（设置 → 外观可以关成灰色）；正在输入框里改这条时换成实色，看得出改的是哪条
             val bubble = when {
-                editing -> MaterialTheme.colorScheme.primaryContainer
-                tinted -> MaterialTheme.colorScheme.primary
+                editing -> MaterialTheme.colorScheme.primary
+                tinted -> MaterialTheme.colorScheme.primaryContainer
                 else -> MaterialTheme.colorScheme.surfaceContainerHigh
             }
             // 菜单打开时托起选中的气泡，不改变列表里的占位。
@@ -171,6 +172,11 @@ fun UserBubble(msg: ChatMessage, onDelete: () -> Unit, onEdit: (() -> Unit)? = n
             )
             Surface(
                 color = bubble,
+                contentColor = when {
+                    editing -> MaterialTheme.colorScheme.onPrimary
+                    tinted -> MaterialTheme.colorScheme.onPrimaryContainer
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
                 shape = Radii.bubbleMine,
                 modifier = Modifier
                     .widthIn(max = 320.dp)
@@ -192,14 +198,14 @@ fun UserBubble(msg: ChatMessage, onDelete: () -> Unit, onEdit: (() -> Unit)? = n
                 // 开头引用了 Kavi 的话：引用单独一块、淡一点显示在上面，下面才是自己写的
                 val (quoted, body) = remember(msg.content) { splitQuote(msg.content) }
                 val highlight = if (rich && tinted && !editing) Modifier.background(
-                    Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.09f), Color.Transparent))
+                    Brush.linearGradient(listOf(Color.White.copy(alpha = 0.045f), Color.Transparent))
                 ) else Modifier
                 Box(highlight) {
-                    Column(Modifier.padding(horizontal = 18.dp, vertical = 12.dp)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
                     if (quoted != null) QuoteText(quoted, LocalContentColor.current.copy(alpha = 0.75f), Modifier.padding(bottom = if (body.isEmpty()) 0.dp else 8.dp), maxLines = 3)
                     if (body.isNotEmpty() || quoted == null) Text(
                         if (quoted != null) body else msg.content,
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.bodyLarge.copy(lineHeight = 26.sp),
                         maxLines = if (expanded) Int.MAX_VALUE else LONG_LINES,
                         onTextLayout = { if (!expanded) overflow = it.hasVisualOverflow },
                     )
@@ -356,6 +362,15 @@ fun AssistantMessage(
     val wasLive = remember(msg.id) { booleanArrayOf(false) }
     if (streaming) wasLive[0] = true
     Column(Modifier.fillMaxWidth()) {
+        // 固定署名，不在每条历史消息上挂动画。进度只在当前回复的末尾显示。
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(bottom = 8.dp)) {
+            Spacer(Modifier.size(16.dp).drawWithCache {
+                val star = sparklePath(androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f), size.minDimension / 2f)
+                onDrawBehind { drawPath(star, colors.primary) }
+            })
+            Text("Kavi", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = colors.onSurface)
+        }
         // 回答正文出来之前都算「还在忙」：思考框、工具框在这段时间里保持同一个样子，
         // 不随每次工具调用开始/结束来回切换（以前切一次高度就变一次，屏幕跟着一闪一闪）
         val busy = streaming && msg.content.isEmpty()
@@ -399,7 +414,7 @@ fun AssistantMessage(
                 )
                 }
             }
-        } else if (streaming && msg.reasoning.isEmpty() && msg.searches.isEmpty()) {
+        } else if (streaming && msg.error == null && msg.reasoning.isEmpty() && msg.searches.isEmpty()) {
             // 只在什么都还没有的最开始亮这颗星；有了工具框，转圈挪到工具框的标题上，不再一会儿出一会儿没
             BreathingStar(size = 22.dp)
         }
@@ -471,7 +486,7 @@ fun AssistantMessage(
             Spacer(Modifier.height(6.dp))
             var nudge by remember(msg.id) { androidx.compose.runtime.mutableIntStateOf(0) }
             LaunchedEffect(err) { if (wasLive[0]) { nudge++; haptics.reject() } }
-            Surface(color = colors.errorContainer.copy(alpha = 0.6f), shape = Radii.m, modifier = Modifier.appear().shake(nudge)) {
+            Surface(color = colors.errorContainer, shape = Radii.m, modifier = Modifier.appear().shake(nudge)) {
                 Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                     Icon(Icons.Default.Warning, null, Modifier.padding(top = 2.dp).size(16.dp), tint = colors.error)
                     Spacer(Modifier.size(8.dp))
@@ -490,8 +505,12 @@ fun AssistantMessage(
             }
         }
         // 正在写：正文下面那颗星一明一暗，写完原地换成下面那排按钮（一样高，不跳）
-        if (streaming && shown.isNotEmpty()) {
-            Box(Modifier.padding(top = 10.dp).height(34.dp), contentAlignment = Alignment.CenterStart) { BreathingStar() }
+        if (streaming && shown.isNotEmpty() && msg.error == null) {
+            Row(Modifier.padding(top = 10.dp).height(34.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                BreathingStar(color = colors.primary)
+                Text("正在生成", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
         }
         if (!streaming) {
             // 刚写完（眼看着写出来的）：那排按钮从星星的位置轻轻浮上来，不是一下冒出来
