@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -42,8 +43,11 @@ class ReplyFeedbackTest {
         rule.mainClock.advanceTimeBy(750)
         rule.onNodeWithText("正在生成").assertIsDisplayed()
         rule.onNodeWithContentDescription("重新回答").assertDoesNotExist()
-        message = message.copy(error = "连接中断")
-        streaming = false
+        // 手动时钟下先发布这次失败，不能依赖额外的动画帧触发重组。
+        Snapshot.withMutableSnapshot {
+            message = message.copy(error = "连接中断")
+            streaming = false
+        }
         rule.mainClock.advanceTimeBy(750)
         rule.onNodeWithText("正在生成").assertDoesNotExist()
         rule.onNodeWithText("连接中断").assertIsDisplayed()
