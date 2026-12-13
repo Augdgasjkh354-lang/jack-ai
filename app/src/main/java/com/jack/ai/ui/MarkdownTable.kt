@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.ui.Modifier
@@ -39,16 +40,20 @@ internal data class Table(val header: List<String>, val align: List<TextAlign>, 
 
 private val SEPARATOR = Regex("""^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$""")
 
+private val CELL_BREAK = Regex("""(?<!\\)\|""")
+private val CELL_FORMAT = Regex("""\*\*|`|<br\s*/?>""")
+
 /** 一行表格切成格子：去掉两头的竖线，转义的 \| 不算分隔。 */
 private fun cells(line: String): List<String> {
     var t = line.trim()
     if (t.startsWith("|")) t = t.drop(1)
     if (t.endsWith("|") && !t.endsWith("\\|")) t = t.dropLast(1)
-    return t.split(Regex("""(?<!\\)\|""")).map { it.trim().replace("\\|", "|") }
+    return t.split(CELL_BREAK).map { it.trim().replace("\\|", "|") }
 }
 
 /** 是不是一张完整的表格（第二行是 |---|---| 分隔行）。 */
 internal fun parseTable(block: String): Table? {
+    if ('|' !in block) return null
     val lines = block.lines().filter { it.isNotBlank() }
     if (lines.size < 2 || '|' !in lines[0] || !SEPARATOR.matches(lines[1])) return null
     val header = cells(lines[0])
@@ -69,6 +74,7 @@ internal fun parseTable(block: String): Table? {
  * 表格从「含竖线的一行 + 分隔行」开始，到第一行不含竖线的为止。
  */
 internal fun splitTables(block: String): List<String> {
+    if ('|' !in block || '\n' !in block) return listOf(block)
     val lines = block.split('\n')
     if (lines.none { SEPARATOR.matches(it) }) return listOf(block)
     val out = mutableListOf<String>()
@@ -115,7 +121,7 @@ internal fun inline(text: String, codeBg: androidx.compose.ui.graphics.Color): A
 /** 估一列要多宽：中文按一个字 14dp、其他 7.5dp 算最长的一格，夹在 52～220dp 之间。 */
 internal fun columnWidth(cells: List<String>): Float {
     val longest = cells.maxOfOrNull { c ->
-        c.replace(Regex("""\*\*|`|<br\s*/?>"""), "").sumOf { ch -> if (ch.code > 0x2E80) 14.0 else 7.5 }
+        c.replace(CELL_FORMAT, "").sumOf { ch -> if (ch.code > 0x2E80) 14.0 else 7.5 }
     } ?: 0.0
     return (longest + 26).toFloat().coerceIn(52f, 220f)
 }
@@ -141,9 +147,12 @@ internal fun fitColumns(widths: List<Float>, room: Float): List<Float> {
 internal fun MarkdownTable(t: Table, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
     val shape = Radii.s
-    val widths = t.header.indices.map { c -> columnWidth(listOf(t.header[c]) + t.rows.map { it.getOrElse(c) { "" } }) }
+    val widths = remember(t) {
+        t.header.indices.map { c -> columnWidth(listOf(t.header[c]) + t.rows.map { it.getOrElse(c) { "" } }) }
+    }
     BoxWithConstraints(modifier) {
         val w: List<Dp> = fitColumns(widths, maxWidth.value - 2).map { it.dp }
+        val lineWidth = w.fold(0.dp) { a, b -> a + b }
         run { // 选字由外面整段回答的选择区负责
             Column(
                 Modifier
@@ -153,7 +162,7 @@ internal fun MarkdownTable(t: Table, modifier: Modifier = Modifier) {
             ) {
                 TableRow(t.header, w, t.align, header = true, shade = colors.surfaceContainerHigh)
                 t.rows.forEachIndexed { i, r ->
-                    androidx.compose.foundation.layout.Box(Modifier.width(w.fold(0.dp) { a, b -> a + b }).height(1.dp).background(colors.outlineVariant.copy(alpha = 0.6f)))
+                    androidx.compose.foundation.layout.Box(Modifier.width(lineWidth).height(1.dp).background(colors.outlineVariant.copy(alpha = 0.6f)))
                     TableRow(r, w, t.align, header = false, shade = if (i % 2 == 1) colors.surfaceContainerLow else colors.surface)
                 }
             }
@@ -183,7 +192,7 @@ private fun TableRow(cells: List<String>, widths: List<Dp>, align: List<TextAlig
     Row(Modifier.height(IntrinsicSize.Min).background(shade)) {
         cells.forEachIndexed { c, text ->
             Text(
-                inline(text, colors.surfaceVariant),
+                remember(text, colors.surfaceVariant) { inline(text, colors.surfaceVariant) },
                 modifier = Modifier.width(widths[c]).fillMaxHeight().padding(horizontal = 12.dp, vertical = if (header) 9.dp else 8.dp),
                 style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 20.sp),
                 fontWeight = if (header) FontWeight.SemiBold else null,

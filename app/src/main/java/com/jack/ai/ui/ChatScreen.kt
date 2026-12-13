@@ -626,6 +626,25 @@ private fun ModelPicker(title: String, settings: Settings, projectName: String?,
     }
 }
 
+/** 两个分隔行之间的消息共用一个懒列表区间，流式更新时不用给每条旧消息重建一套闭包。 */
+internal fun forEachMessageRun(conv: Conversation, emit: (first: Int, count: Int, showTime: Boolean, showSummary: Boolean) -> Unit) {
+    var first = 0
+    var showTime = false
+    conv.messages.forEachIndexed { i, msg ->
+        if (timeBreak(conv.messages.getOrNull(i - 1), msg)) {
+            if (i > first) emit(first, i - first, showTime, false)
+            first = i
+            showTime = true
+        }
+        if (msg.id == conv.summaryUntilId) {
+            emit(first, i + 1 - first, showTime, true)
+            first = i + 1
+            showTime = false
+        }
+    }
+    if (first < conv.messages.size) emit(first, conv.messages.size - first, showTime, false)
+}
+
 @Composable
 private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolean, bars: PaddingValues, reading: ChatPositions,
                         editingId: String?, onDeleted: (Int) -> Unit, onEdit: (com.jack.ai.data.ChatMessage) -> Unit,
@@ -648,7 +667,10 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
         val r = restyleLater ?: return@LaunchedEffect
         if (!streaming && vm.send(r)) restyleLater = null
     }
-    val models = settings?.modelChoices().orEmpty()
+    val otherModels = remember(settings) {
+        val choices = settings?.modelChoices().orEmpty()
+        if (choices.size > 1) choices.filter { it.key != settings?.model }.map { it.key to it.label } else emptyList()
+    }
     val seen = remember(conv.id) { conv.messages.mapTo(HashSet()) { it.id } }
     // 从搜索或今日文件点进来：等回到底部那一下过去，再滚到命中的那条，停在那里不跟着往下走
     val jump = ChatJump.target?.takeIf { it.first == conv.id }
@@ -687,10 +709,13 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
             ),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            conv.messages.forEachIndexed { mi, msg ->
-                // 隔了一阵的消息前面：居中一行灰色小字的时间（第一条也有，知道是哪天聊的）
-                if (timeBreak(conv.messages.getOrNull(mi - 1), msg)) item(key = "t" + msg.id) { TimeStamp(msg.createdAt) }
-                item(key = msg.id) {
+            forEachMessageRun(conv) { first, count, showTime, showSummary ->
+                if (showTime) {
+                    val start = conv.messages[first]
+                    item(key = "t" + start.id, contentType = "time") { TimeStamp(start.createdAt) }
+                }
+                items(count, key = { conv.messages[first + it].id }, contentType = { conv.messages[first + it].role }) { offset ->
+                    val msg = conv.messages[first + offset]
                     // 刚发出去、刚开始回的消息：自己的从输入框那边弹着「射」上来，Kavi 的从虚到实「对焦」出来；
                     // 打开对话时已有的、滑出去再滑回来的都不播
                     val fresh = remember { msg.id !in seen }.also { seen += msg.id }
@@ -709,7 +734,7 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                                 isLast = isLast,
                                 onRegenerate = vm::regenerate,
                                 // 换个模型重答：选好就换上并重新回答，不用先去顶上换模型再回来点重答
-                                models = if (isLast && models.size > 1) models.filter { it.key != settings?.model }.map { it.key to it.label } else emptyList(),
+                                models = if (isLast) otherModels else emptyList(),
                                 onRegenerateWith = { key -> vm.updateSettings { it.copy(model = key) }; vm.regenerate() },
                                 onQuote = onQuote,
                                 onOpenConv = vm::select,
@@ -735,8 +760,8 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
                     }
                 }
                 // 已压缩的分界线放在被压缩的最后一条下面
-                if (msg.id == conv.summaryUntilId) {
-                    item(key = "summary-divider") { SummaryDivider(conv.summary) }
+                if (showSummary) {
+                    item(key = "summary-divider", contentType = "summary") { SummaryDivider(conv.summary) }
                 }
             }
         }
