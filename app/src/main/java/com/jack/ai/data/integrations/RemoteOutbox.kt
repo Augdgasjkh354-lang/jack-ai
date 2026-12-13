@@ -17,8 +17,11 @@ internal class RemoteOutbox(
         .digest((url.trim().trimEnd('/') + "\n" + key).toByteArray())
         .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') } + "-"
     // 正文只在补发前短暂留在应用私有、不参与备份的目录。磁盘已满时仍可在本次连接内补发。
-    private data class Pending(val at: Long, val fallback: JsonObject? = null)
+    private data class Pending(val at: Long, val fallback: JsonObject? = null, val conflict: Boolean = false)
     private val waiting = linkedMapOf<File, Pending>()
+    // 只在本机登记/清理时互斥；一条回包的网络请求不能阻止另一条结果先落盘。
+    private val posting = mutableSetOf<File>()
+    private val journal = Any()
     val count: Int get() = synchronized(waiting) { waiting.size }
 
     init {
@@ -41,30 +44,79 @@ internal class RemoteOutbox(
         }
     }
 
+    /** 主机先留下最终回包再尝试发送。发出后进程被杀也只补同一份结果，不重新执行任务。 */
+    internal fun finishHost(id: Long, payload: JsonObject, post: (JsonObject) -> Unit) {
+        val file = File(dir, "$prefix$id.json")
+        val pending = stage(file, payload) ?: return
+        deliver(file, pending, post, payload)
+    }
+
     internal fun defer(id: Long, payload: JsonObject) {
-        if (!connected()) return
-        val f = File(dir, "$prefix$id.json")
-        val saved = runCatching { SafeFile.writeText(f, payload.toString()) }.isSuccess
-        synchronized(waiting) { waiting[f] = Pending(System.currentTimeMillis(), if (saved) null else payload) }
+        stage(File(dir, "$prefix$id.json"), payload)
+    }
+
+    private fun stage(file: File, payload: JsonObject): Pending? {
+        if (!connected()) return null
+        val pending = synchronized(journal) {
+            val saved = runCatching { SafeFile.writeText(file, payload.toString()) }.isSuccess
+            Pending(System.currentTimeMillis(), if (saved) null else payload).also {
+                synchronized(waiting) { waiting[file] = it }
+            }
+        }
         changed()
+        return pending
     }
 
     /** 用原消息编号更新同一条回答。只有同一连接取件成功后才补发，断网就等下一次。 */
     fun flush(post: (JsonObject) -> Unit) {
-        for ((f, pending) in synchronized(waiting) { waiting.toList() }) {
-            if (!connected()) return
-            val payload = if (expired(pending.at)) null else pending.fallback ?: runCatching { Json.parseToJsonElement(f.readText()).jsonObject }.getOrNull()
-            try {
-                if (payload != null) post(payload)
-            } catch (e: IOException) {
-                if (e !is Rejected) return
+        for ((file, pending) in synchronized(waiting) { waiting.toList() }) {
+            if (!deliver(file, pending, post)) return
+        }
+    }
+
+    private fun deliver(file: File, pending: Pending, post: (JsonObject) -> Unit, fresh: JsonObject? = null): Boolean {
+        if (!connected()) return false
+        synchronized(waiting) {
+            if (waiting[file] !== pending || !posting.add(file)) return true
+        }
+        try {
+            if (!expired(pending.at)) {
+                if (pending.conflict) return true
+                // 暂时无法读取不等于送达或过期，不能因此删除唯一的回包。
+                val payload = fresh ?: pending.fallback ?: synchronized(journal) {
+                    if (synchronized(waiting) { waiting[file] !== pending }) return true
+                    runCatching { Json.parseToJsonElement(file.readText()).jsonObject }.getOrNull()
+                } ?: return true
+                if (!connected()) return false
+                try {
+                    post(payload)
+                } catch (_: Conflict) {
+                    synchronized(waiting) {
+                        if (waiting[file] === pending) waiting[file] = pending.copy(conflict = true)
+                    }
+                    return true
+                } catch (e: IOException) {
+                    if (e !is Rejected) return false
+                }
             }
-            f.delete()
-            synchronized(waiting) { waiting.remove(f) }
+            synchronized(journal) {
+                synchronized(waiting) {
+                    // 同编号的新终稿即使在上一份回执返回前入队，也不能被旧回执清除。
+                    if (waiting[file] !== pending) return true
+                    waiting.remove(file)
+                }
+                file.delete()
+            }
             changed()
+            return true
+        } finally {
+            synchronized(waiting) { posting.remove(file) }
         }
     }
 
     /** 目标消息已删或站点明确拒绝了内容时，不再重复提交。 */
     class Rejected(code: Int) : IOException("站点返回 $code，未接收这条回答")
+
+    /** 仅保留至既有隐私期限；同一连接内不拿冲突终稿反复覆盖站点。 */
+    class Conflict : IOException("站点已有不同结果，请核对终稿")
 }

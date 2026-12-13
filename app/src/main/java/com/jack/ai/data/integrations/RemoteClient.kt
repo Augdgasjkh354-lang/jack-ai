@@ -1,5 +1,6 @@
 package com.jack.ai.data.integrations
 
+import com.jack.ai.HOST_RESERVED_BYTES
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -26,7 +27,8 @@ import java.util.concurrent.TimeUnit
 data class RemoteFile(val key: String, val name: String, val size: Long = 0, val type: String = "")
 
 /** 用户在别的设备上发来的一条消息。 */
-data class RemoteMessage(val id: Long, val conv: String, val text: String, val files: List<RemoteFile>, val modelRef: String? = null, val mode: String? = null)
+data class RemoteMessage(val id: Long, val conv: String, val text: String, val files: List<RemoteFile>, val modelRef: String? = null, val mode: String? = null,
+                         val receipt: String? = null, val filesComplete: Boolean = true)
 
 /** 配过对的一台设备（iPhone、电脑上的浏览器）。时间是毫秒。 */
 data class RemoteDevice(val id: String, val name: String, val created: Long, val lastSeen: Long)
@@ -51,7 +53,8 @@ data class RemoteMember(val id: String, val name: String, val admin: Boolean, va
 
 /** 来取一次的结果：新消息、用户回了的确认（id → 同不同意）、要停的回答（用户消息的 id）。 */
 data class RemotePoll(val messages: List<RemoteMessage>, val answers: Map<String, Boolean>, val stops: List<Long>,
-                      val presenceSeq: Long? = null, val presenceAccepted: Boolean? = null)
+                      val presenceSeq: Long? = null, val presenceAccepted: Boolean? = null,
+                      val hostV1: Boolean = false, val probe: String? = null, val peerActive: Boolean = false)
 
 internal enum class RemoteSignal(val wire: String) { PAUSED("paused"), RESTRICTED("restricted"), STOPPED("stopped") }
 
@@ -61,6 +64,10 @@ internal enum class RemoteSignal(val wire: String) { PAUSED("paused"), RESTRICTE
  */
 class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     internal var outbox: RemoteOutbox? = null
+    internal var hostTurn = false
+    internal var permitted: () -> Boolean = { true }
+    internal var terminalReceived: ((Long) -> Unit)? = null
+    private var receipts = false
     private val base = base.trim().trimEnd('/')
     private val client = http.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
     // 老站点取件即标已领。沿用 60 秒总预算，不为刷新绿点提前打断，也不让网络库自动重发取件。
@@ -76,9 +83,11 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     private fun call(path: String, body: RequestBody? = null, vararg query: Pair<String, String>): String {
         val req = Request.Builder().url(url(path, *query)).header("Authorization", "Bearer $key")
             .apply { if (body != null) post(body) }.build()
-        val transport = if (path == "/api/device/poll" || path == "/api/device/presence") singleAttempt else client
+        val handshake = path == "/api/device/receipt" || path == "/api/device/probe"
+        val transport = if (hostTurn || path == "/api/device/poll" || path == "/api/device/presence" || handshake) singleAttempt else client
         val request = transport.newCall(req)
-        if (path == "/api/device/presence") request.timeout().timeout(3, TimeUnit.SECONDS)
+        if (path == "/api/device/presence" || path == "/api/device/probe") request.timeout().timeout(3, TimeUnit.SECONDS)
+        if (path == "/api/device/receipt") request.timeout().timeout(10, TimeUnit.SECONDS)
         request.execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (r.code == 401) throw IOException(if ("尚未认领" in text) "站点还没被认领：点「连接站点」" else "站点不认这把密钥：可能站点重新部署过、被站长移出了，或者还没加入")
@@ -106,7 +115,7 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
             if (r.code == 429) throw IOException("试错太多次，十分钟后再试")
             if (r.code == 404) throw IOException("站点代码太旧，不支持自动认领：按下面的说明重新部署一下")
             if (!r.isSuccessful) throw IOException("站点返回 ${r.code}：" + text.take(200))
-            val claimed = runCatching { json.parseToJsonElement(text).jsonObject.str("claimed") }.getOrNull() == "true"
+            val claimed = claimProof(text)["claimed"] == JsonPrimitive(true)
             return if (claimed) ClaimResult.CLAIMED else ClaimResult.ALREADY_MINE
         }
     }
@@ -149,8 +158,18 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     /** 站长把一个成员移出：他的对话、文件、配过的设备一起删。 */
     fun removeMember(id: String) { post("/api/device/members/remove", buildJsonObject { put("id", id) }) }
 
+    /** 代理登录页、空对象或业务错误都不能证明已有连接可被替换。 */
+    private fun claimProof(text: String): JsonObject =
+        runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull()
+            ?.takeIf { "error" !in it && it["ok"] == JsonPrimitive(true) }
+            ?: throw IOException("站点未确认连接，请核对站点地址")
+
     /** 测试连接：密钥对不对、站点代码是第几版（不取消息）。 */
-    fun ping(): Int = json.parseToJsonElement(call("/api/device/ping")).jsonObject.str("version").toIntOrNull() ?: 0
+    fun ping(): Int {
+        val version = claimProof(call("/api/device/ping"))["version"] as? JsonPrimitive
+        return version?.takeUnless { it.isString }?.content?.toIntOrNull()?.takeIf { it > 0 }
+            ?: throw IOException("站点未返回有效版本")
+    }
 
     internal fun capabilities(body: JsonObject): Boolean {
         val result = json.parseToJsonElement(post("/api/device/capabilities", body)).jsonObject
@@ -162,10 +181,25 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
         post("/api/device/presence", buildJsonObject { put("seq", seq); put("state", state.wire) })
     }
 
-    fun poll(modes: Boolean = false, presenceSeq: Long? = null): RemotePoll {
+    /** 站点确认且首次受理才能执行。断网、重复签收和旧协议都不能凭猜测开始第二次。 */
+    internal fun receive(id: Long, receipt: String): Boolean {
+        val result = json.parseToJsonElement(post("/api/device/receipt", buildJsonObject {
+            put("id", id); put("receipt", receipt)
+        })).jsonObject
+        return "error" !in result && result["accepted"] == JsonPrimitive(true) && result["first"] == JsonPrimitive(true)
+    }
+
+    internal fun echo(probe: String): Boolean {
+        val result = json.parseToJsonElement(post("/api/device/probe", buildJsonObject { put("probe", probe) })).jsonObject
+        return "error" !in result && result["accepted"] == JsonPrimitive(true)
+    }
+
+    fun poll(modes: Boolean = false, presenceSeq: Long? = null, host: Boolean = false): RemotePoll {
+        receipts = false
         val query = buildList {
             add("protocol" to if (modes) "5" else "4")
             if (presenceSeq != null) add("presenceSeq" to presenceSeq.toString())
+            if (host && presenceSeq != null) add("hostV1" to "1")
         }
         val o = json.parseToJsonElement(call("/api/device/poll", null, *query.toTypedArray())).jsonObject
         if ("error" in o || o["messages"] !is JsonArray) throw IOException("未收到有效的取件回执")
@@ -176,17 +210,33 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
             if (o["presenceAccepted"] == JsonPrimitive(false)) return RemotePoll(emptyList(), emptyMap(), emptyList(), high, false)
             if (high != presenceSeq || o["presenceAccepted"] != JsonPrimitive(true)) throw IOException("站点未确认本次心跳")
         }
+        val signed = host && v1 && o["hostV1"] == JsonPrimitive(true)
+        if ("hostV1" in o && o["hostV1"] != JsonPrimitive(false) && !signed)
+            throw IOException("主机未确认本次签收协议")
         val msgs = (o["messages"] as? JsonArray).orEmpty().map { it.jsonObject }.map { m ->
+            if (signed != ("receipt" in m)) throw IOException("消息签收协议不匹配")
+            val list = m["files"] as? JsonArray
+            val files = list.orEmpty().mapNotNull {
+                runCatching { json.decodeFromJsonElement(RemoteFile.serializer(), it) }.getOrNull()
+            }
+            val id = m.str("id").toLong()
+            if (signed && (id !in 1..RemoteSequence.MAX || m.str("conv").isBlank()))
+                throw IOException("主机消息缺少编号或会话")
             RemoteMessage(
-                id = m.str("id").toLong(), conv = m.str("conv"), text = m.str("text"),
+                id = id, conv = m.str("conv"), text = m.str("text"),
+                receipt = if (signed) m.token("receipt") ?: throw IOException("消息缺少签收凭据") else null,
                 mode = m["mode"]?.takeUnless { it is JsonNull }?.let { if (modes) m.str("mode") else "" },
                 modelRef = m["modelRef"]?.takeUnless { it is JsonNull }?.let { m.str("modelRef") },
-                files = (m["files"] as? JsonArray).orEmpty().mapNotNull { runCatching { json.decodeFromJsonElement(RemoteFile.serializer(), it) }.getOrNull() },
+                files = files,
+                filesComplete = !host || ("files" !in m || list?.size == files.size) &&
+                    files.all { it.key.isNotBlank() && it.name.isNotBlank() && it.size >= 0 },
             )
         }
         val answers = (o["answers"] as? JsonArray).orEmpty().map { it.jsonObject }.associate { a -> a.str("id") to (a.str("ok") == "true") }
         val stops = (o["stops"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.content?.toLongOrNull() }
-        return RemotePoll(msgs, answers, stops, high, if (v1) true else null)
+        receipts = signed
+        return RemotePoll(msgs, answers, stops, high, if (v1) true else null, signed,
+            if (signed) o.token("probe") else null, signed && o["peerActive"] == JsonPrimitive(true))
     }
 
     /** 写回答（同一条消息反复写，网页上实时更新）。state：running / done / error。 */
@@ -194,6 +244,8 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
               actualModel: Pair<String, String>? = null, deferDelivery: Boolean = false) {
         val payload = buildJsonObject {
             put("reply_to", replyTo); put("text", text); put("state", state)
+            // 本机补发标记必须与回包同存。站点回滚或用户退出主机模式后，不能把空响应当作签收。
+            if (receipts && (state == "done" || state == "error")) put(VERIFY_TERMINAL, true)
             actualModel?.let { (ref, label) -> put("actualModelRef", ref); put("actualModelLabel", label) }
             put("steps", buildJsonArray { steps.forEach { add(JsonPrimitive(it)) } })
             put("files", buildJsonArray { files.forEach { add(json.encodeToJsonElement(RemoteFile.serializer(), it)) } })
@@ -203,17 +255,27 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
             if (state == "done" || state == "error") queue?.defer(replyTo, payload)
             return
         }
-        if (queue != null && (state == "done" || state == "error")) queue.finish(replyTo, payload, ::postReply)
+        if (queue != null && (state == "done" || state == "error")) {
+            if (hostTurn) queue.finishHost(replyTo, payload, ::postReply)
+            else queue.finish(replyTo, payload, ::postReply)
+        }
         else postReply(payload)
     }
 
     private fun postReply(payload: JsonObject) {
-        val response = post("/api/device/reply", payload)
+        val verify = payload[VERIFY_TERMINAL] == JsonPrimitive(true)
+        val response = post("/api/device/reply", if (verify) JsonObject(payload - VERIFY_TERMINAL) else payload)
         // 旧站点用 HTTP 成功和空对象确认。网关错误页不能算送达。
-        if (response.isBlank()) return
+        if (!verify && response.isBlank()) return
         val result = runCatching { json.parseToJsonElement(response).jsonObject }.getOrNull()
         if (result == null || "error" in result || ("ok" in result && result["ok"] != JsonPrimitive(true)))
             throw IOException("站点没有确认收到回答")
+        if (verify) {
+            if (result["terminalReceived"] == JsonPrimitive(false)) throw RemoteOutbox.Conflict()
+            if (result["ok"] != JsonPrimitive(true) || result["terminalReceived"] != JsonPrimitive(true))
+                throw IOException("站点没有确认收到主机终稿")
+            payload.str("reply_to").toLongOrNull()?.let { id -> runCatching { terminalReceived?.invoke(id) } }
+        }
     }
 
     internal fun resendReplies() = outbox?.flush(::postReply)
@@ -231,17 +293,45 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
 
     fun download(f: RemoteFile, to: File): File {
         val req = Request.Builder().url(url("/api/device/file", "key" to f.key)).header("Authorization", "Bearer $key").build()
-        client.newCall(req).execute().use { r ->
+        (if (hostTurn) singleAttempt else client).newCall(req).execute().use { r ->
             if (!r.isSuccessful) throw IOException("取文件「${f.name}」失败：${r.code}")
             to.parentFile?.mkdirs()
-            r.body!!.byteStream().use { input -> to.outputStream().use { input.copyTo(it) } }
+            val body = r.body ?: throw IOException("站点未返回文件内容")
+            if (!hostTurn) {
+                body.byteStream().use { input -> to.outputStream().use { input.copyTo(it) } }
+            } else {
+                // 还要留出一份导入后原件的空间；分块响应不能绕过剩余空间/声明大小校验。
+                val budget = ((to.parentFile?.usableSpace ?: 0L) - HOST_RESERVED_BYTES) / 2
+                if (budget <= 0 || f.size > budget || body.contentLength() > budget)
+                    throw IOException("剩余存储不足以安全接收附件")
+                val max = if (f.size > 0) f.size else budget
+                var count = 0L
+                body.byteStream().use { input ->
+                    to.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            count += n
+                            if (count > max) throw IOException("文件超出声明大小或剩余安全空间")
+                            output.write(buffer, 0, n)
+                        }
+                    }
+                }
+                if (f.size > 0 && count != f.size) throw IOException("文件接收不完整")
+            }
         }
         return to
     }
 
+    private fun JsonObject.token(k: String) = (this[k] as? JsonPrimitive)
+        ?.takeIf { it.isString && TOKEN.matches(it.content) }?.content
+
     private fun JsonObject.str(k: String) = (this[k] as? JsonPrimitive)?.content.orEmpty()
 
     companion object {
+        private const val VERIFY_TERMINAL = "_kavi_local_verify_terminal"
+        private val TOKEN = Regex("[A-Za-z0-9_-]{16,128}")
         /** 生成一个密钥：32 个随机字节，URL 安全的 base64。 */
         fun newKey(): String {
             val b = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }

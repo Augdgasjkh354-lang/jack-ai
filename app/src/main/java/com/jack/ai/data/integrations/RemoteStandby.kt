@@ -7,11 +7,15 @@ import java.io.IOException
 import java.security.MessageDigest
 
 /** 本机的待命授权，不随设置导出。未升级的普通连接仍能在打开 App 时连接，但不能由系统重建。 */
-internal enum class RemotePermit { OFF, NORMAL, STANDBY }
+internal enum class RemotePermit {
+    OFF, NORMAL, STANDBY, HOST, HOST_PAUSED;
+    val allowed get() = this != OFF && this != HOST_PAUSED
+    val sticky get() = this == STANDBY || this == HOST
+}
 internal data class RemoteGrant(val permit: RemotePermit, val since: Long = 0L)
 
 internal fun remoteMayRestart(permit: RemotePermit, configured: Boolean, exit: ExitKind): Boolean =
-    configured && permit == RemotePermit.STANDBY && exit == ExitKind.SYSTEM
+    configured && permit.sticky && exit == ExitKind.SYSTEM
 
 internal class RemoteStandby(root: File) {
     private val file = File(root, "remote-permit")

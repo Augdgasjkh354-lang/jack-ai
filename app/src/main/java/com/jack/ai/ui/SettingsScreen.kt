@@ -135,7 +135,15 @@ fun SettingsScreen(
     var settingsQuery by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
     // 从搜索点进「连接」时要直接展开的那一行（比如搜「邮箱」）
     var connectOpen by remember { mutableStateOf<String?>(null) }
-    val leave: () -> Unit = { if (page == null || (startPage != null && page?.name == startPage)) onBack() else page = null }
+    var from by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<SettingsPage?>(null) }
+    fun jump(to: SettingsPage) {
+        from = if (to == from) null else page
+        page = to
+    }
+    val leave: () -> Unit = {
+        if (from != null) { page = from; from = null }
+        else if (page == null || (startPage != null && page?.name == startPage)) onBack() else page = null
+    }
     androidx.activity.compose.BackHandler(enabled = page != null) { leave() }
     val homeScroll = rememberScrollState()
     val pageScroll = remember(page) { androidx.compose.foundation.ScrollState(0) }
@@ -290,8 +298,11 @@ fun SettingsScreen(
             }
 
             if (page == SettingsPage.REMOTE) Section(hint = "在 iPhone、电脑上通过你自己的 ChatGPT 站点用这台手机上的 Kavi：记忆、文件、邮件、浏览器都在手机上。") {
-                RemoteSection(vm, settings)
+                RemoteSection(vm, settings, openDevices = from == SettingsPage.HOST) { jump(SettingsPage.HOST) }
             }
+
+            if (page == SettingsPage.HOST) HostCenter(vm, settings,
+                onRemote = { jump(SettingsPage.REMOTE) }, onBackground = { jump(SettingsPage.BACKGROUND) })
 
             if (page == SettingsPage.CONNECT) Section(hint = "点开一项设置；连好之后只显示一行状态。") {
                 ConnectionsSection(vm, settings, startOpen = connectOpen)
@@ -720,7 +731,7 @@ private fun FullAuthRow(vm: ChatViewModel, settings: Settings) {
 /** 设置里的一页：首页上的一行，点进去是原来那一块设置。 */
 private enum class SettingsPage(val title: String) {
     PROFILE("个性化"), KEY("DeepSeek API Key"), PROVIDERS("其他模型服务"), MODEL("模型和思考"), LOCAL("本地模型"),
-    COMPRESS("长对话自动压缩"), CONNECT("连接"), REMOTE("远程连接"), PHONE("操作其他 App"), ASK("问这一屏"),
+    COMPRESS("长对话自动压缩"), CONNECT("连接"), REMOTE("远程连接"), HOST("Kavi Host"), PHONE("操作其他 App"), ASK("问这一屏"),
     PHONEDATA("手机数据"), FOLDERS("手机文件夹"), LOOK("外观"), BACKGROUND("后台运行与续航"), PRIVACY("隐私和数据"), UPDATE("版本更新"), ADVANCED("高级"),
     LINUX("Linux 沙箱"), LEGAL("用户协议和隐私政策"),
 }
@@ -769,6 +780,7 @@ private fun SettingsHome(
         SettingsEntry(Icons.Default.Build, "技能", onClick = onOpenSkills),
         if (com.jack.ai.Edition.linux) go(SettingsPage.LINUX, AppIcons.Terminal, if (settings.linuxSandbox) "已装" else "未装") else null,
         go(SettingsPage.REMOTE, AppIcons.Share),
+        go(SettingsPage.HOST, AppIcons.Computer, "私人主机"),
     ))
     SettingsGroup(order = 4, title = "手机", listOfNotNull(
         if (com.jack.ai.Edition.phoneControl) go(SettingsPage.PHONE, AppIcons.Phone, if (settings.phoneApps.isEmpty()) "未开启" else "${settings.phoneApps.size} 个 App") else null,

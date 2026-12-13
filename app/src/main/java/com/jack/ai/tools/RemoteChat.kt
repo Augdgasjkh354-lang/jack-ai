@@ -47,17 +47,25 @@ import java.io.File
  * 「操作其他 App」要用户在设置里单独允许远程用。
  */
 object RemoteChat {
+    internal enum class Outcome { DONE, FAILED, UNCERTAIN }
+
     internal suspend fun reply(ctx: Context, client: RemoteClient, m: RemoteMessage, approvals: RemoteApprovals,
                                waiting: (Boolean) -> Unit, progress: () -> Unit = {}) = coroutineScope {
-        fun networkAllowed() = BackgroundPolicy.evaluate(ctx).allowNetwork
+        fun networkAllowed() = client.permitted() && BackgroundPolicy.evaluate(ctx).allowNetwork
         fun checkNextStep() {
             if (!networkAllowed()) throw java.io.IOException("设备后台条件不允许开始下一步。已做的操作请先核对，不会自动重做。")
         }
         if (!networkAllowed()) {
             client.reply(m.id, "设备后台条件不允许开始任务。本轮没有执行，请在条件恢复后重新发起。", emptyList(), emptyList(),
                 "error", deferDelivery = true)
-            return@coroutineScope
+            return@coroutineScope Outcome.FAILED
         }
+        fun missingFiles(): Outcome {
+            client.reply(m.id, "附件未收齐，未调用模型或工具。请检查附件和可用存储后再发。",
+                emptyList(), emptyList(), "error", deferDelivery = !networkAllowed())
+            return Outcome.FAILED
+        }
+        if (client.hostTurn && !m.filesComplete) return@coroutineScope missingFiles()
         val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
@@ -65,7 +73,7 @@ object RemoteChat {
         val s = catalog.forTurn(m.modelRef)
         if (s == null) {
             client.reply(m.id, "所选模型在手机上已不可用，请重新选择。", emptyList(), emptyList(), "error")
-            return@coroutineScope
+            return@coroutineScope Outcome.FAILED
         }
         val steps = java.util.concurrent.CopyOnWriteArrayList<String>()
         val notices = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -75,18 +83,18 @@ object RemoteChat {
         val ep = s.endpoint(model)?.takeIf { it.apiKey.isNotBlank() }
         if (ep == null) {
             client.reply(m.id, "手机上的 Kavi 还没配好模型的 Key，到手机的 设置 里填好再来。", emptyList(), emptyList(), "error")
-            return@coroutineScope
+            return@coroutineScope Outcome.FAILED
         }
         if (m.modelRef != null && !ep.vision && m.files.any { it.isImage() }) {
             client.reply(m.id, "所选模型不能看图，请选择支持图片的模型。", emptyList(), emptyList(), "error")
-            return@coroutineScope
+            return@coroutineScope Outcome.FAILED
         }
         val convId = "remote-" + m.conv
         val stored = store.loadRemoteConvs().firstOrNull { it.id == convId }
         val resolved = RemoteModes.conversation(stored, m)
         if (resolved == null) {
             client.reply(m.id, "对话模式不匹配，请新建对话。", emptyList(), emptyList(), "error")
-            return@coroutineScope
+            return@coroutineScope Outcome.FAILED
         }
         var conv: Conversation = resolved
         // 站点消息编号在同一对话内固定。已落盘的轮次即使重连后再收到，也不能再次调用工具。
@@ -97,7 +105,7 @@ object RemoteChat {
             if (conv.messages.none { it.id == answerId }) {
                 client.reply(m.id, "上次执行中断，请核对已有结果后再决定是否重新发送。", emptyList(), emptyList(), "error")
             }
-            return@coroutineScope
+            return@coroutineScope Outcome.UNCERTAIN
         }
         val chat = conv.isChat()
         val wsDir = com.jack.ai.data.Workspace.dir(ctx, com.jack.ai.data.Workspace.key(conv))
@@ -107,15 +115,34 @@ object RemoteChat {
             checkNextStep()
             runCatching {
                 // 文件名是网页端传来的：先清洗，免得 ../ 把文件写到 remote_in 之外（比如 shared_prefs）
-                val local = client.download(f, File(ctx.cacheDir, "remote_in/${System.nanoTime()}/${com.jack.ai.data.Workspace.safeName(f.name)}"))
-                if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
-            }.onFailure { notices += "文件「${f.name}」没取到：${it.message}" }.getOrNull()
+                val local = File(ctx.cacheDir, "remote_in/${System.nanoTime()}/${com.jack.ai.data.Workspace.safeName(f.name)}")
+                try {
+                    client.download(f, local)
+                    if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
+                } finally {
+                    local.delete()
+                    local.parentFile?.delete()
+                }
+            }.onFailure {
+                if (it is CancellationException) throw it
+                notices += "文件「${f.name}」没取到：${it.message}"
+            }.getOrNull()
+        }
+        if (client.hostTurn && atts.size != m.files.size) {
+            // 仅清理本轮刚创建且尚未进入对话的临时副本，站点原件不动。
+            atts.filter { it.path.isNotBlank() }.forEach {
+                val f = File(it.path)
+                f.delete()
+                if (f.parentFile?.name == it.id) f.parentFile?.delete()
+            }
+            return@coroutineScope missingFiles()
         }
         val user = ChatMessage(id = userId, role = "user", content = m.text, attachments = atts)
         conv = conv.copy(messages = conv.messages + user, updatedAt = System.currentTimeMillis())
         saveConv(store, conv)
 
         val skills = s.activeSkills().filter { !chat || it.id == SkillIds.WEB }
+        if (client.hostTurn) checkNextStep()
         val project: com.jack.ai.data.Project? = null
         fun tools(unlocked: Set<String>) = RemoteModes.tools(conv.remoteMode, s.remotePhone,
             PromptBuilder.toolSet(s, skills, conv, project, unlocked))
@@ -255,6 +282,11 @@ object RemoteChat {
             withContext(Dispatchers.Main) {
                 if (com.jack.ai.MainActivity.visible) (ctx.applicationContext as KaviApp).chatViewModel.mergeInbox()
             }
+        }
+        when {
+            stopped -> Outcome.UNCERTAIN
+            error != null -> Outcome.FAILED
+            else -> Outcome.DONE
         }
     }
 

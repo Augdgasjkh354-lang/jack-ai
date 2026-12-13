@@ -28,6 +28,7 @@ internal val SETTINGS_TOPICS = listOf(
     SettingsTopic("SKILLS", "技能", listOf("技能", "插件")),
     SettingsTopic("LINUX", "Linux 沙箱", listOf("Linux", "终端", "沙箱", "Python", "pip", "Node", "git", "命令行")),
     SettingsTopic("REMOTE", "远程连接", listOf("远程", "iPhone", "电脑", "配对", "邀请", "站点")),
+    SettingsTopic("HOST", "Kavi Host", listOf("私人主机", "主机模式", "待命", "远程主机", "压力测试", "观察测试", "荣耀", "MagicOS", "心跳", "熄屏测试")),
     SettingsTopic("PHONE", "操作其他 App", listOf("操作其他 App", "无障碍", "悬浮球", "自动点", "操作节奏", "后台")),
     SettingsTopic("ASK", "问这一屏", listOf("问这一屏", "屏幕", "截屏", "当前屏幕")),
     SettingsTopic("PHONEDATA", "手机数据", listOf("手机数据", "通知", "联系人", "位置", "定位", "使用时长")),

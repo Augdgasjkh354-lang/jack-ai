@@ -4,6 +4,15 @@ package com.jack.ai.ui
 import androidx.compose.ui.unit.dp
 
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.Modifier
+import com.jack.ai.HostRuntime
+import com.jack.ai.data.integrations.RemoteActivity
+import com.jack.ai.data.integrations.RemoteLink
+import com.jack.ai.data.integrations.HostTrialSummary
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.background
 import android.app.Application
@@ -108,6 +117,50 @@ class ShotsTest {
     }
 
     private fun dark() = if (!System.getenv("SHOTS_DARK").isNullOrEmpty()) ThemeMode.DARK else ThemeMode.LIGHT
+
+    @Test
+    fun hostDefault() {
+        Assume.assumeTrue(System.getenv("SHOTS_DIR") != null)
+        val vm = vm(emptyList())
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            val state by vm.state.collectAsState()
+            JackTheme(ThemeMode.LIGHT, "ocean") { SettingsScreen(vm, state.settings, {}, {}, {}, { true }, startPage = "HOST") }
+        }
+        save("host-default-light")
+    }
+
+    /** 直接渲染产品组件；固定信号仅供检查排版，不代表真机测量。 */
+    private fun hostFixture(mode: ThemeMode, test: Boolean, scale: Float, name: String) {
+        Assume.assumeTrue(System.getenv("SHOTS_DIR") != null)
+        val now = 1_797_134_400_000L
+        val r = HostReadings(now, 30_000_000L, 26_700_000L, "Wi-Fi", true, 86, true, true,
+            "28.3 °C", "未触发", "8.6 GiB", "90.4 GiB", false, "智能", true, null,
+            false, false, true, 2, 0, 3, 0)
+        val host = HostRuntime(enabled = true, lastSuccessAt = now, lastLatencyMs = 194, connectedSinceElapsed = 6_300_000L)
+        val remote = RemoteActivity(link = RemoteLink.ONLINE)
+        val trial = HostTrialSummary(true, 28_800_000L, 23_700_000L, 23_620_000L, 1530, 1528, 500L,
+            42_000L, 0, true, "", emptyList())
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            JackTheme(mode, "ocean", fontScale = scale) {
+                Column(Modifier.fillMaxSize().background(plainListBg).verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                    androidx.compose.material3.Text("Kavi Host  ·  合成样例", color = androidx.compose.material3.MaterialTheme.colorScheme.onSurface)
+                    if (test) TrialCard(trial, true, true) {}
+                    else HostHero("书房主机", host, remote, r, true, true, {}, {}, {}, {})
+                    HostDevice(r)
+                    HostQueue(host, remote, r) {}
+                }
+            }
+        }
+        save(name)
+    }
+
+    @Test fun hostActive() = hostFixture(ThemeMode.DARK, false, 1f, "host-active-dark-fixture")
+    @Test fun hostTrial() = hostFixture(ThemeMode.LIGHT, true, 1f, "host-trial-light-fixture")
+    @Test @Config(qualifiers = "w320dp-h760dp-xxhdpi")
+    fun hostNarrow() = hostFixture(ThemeMode.LIGHT, false, 1.3f, "host-active-320-130-fixture")
 
     @Test
     fun work() {
