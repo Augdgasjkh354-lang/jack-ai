@@ -17,6 +17,8 @@ private val LOCK = Any()
 /** 设置的「读 → 改 → 写」都在这把锁里（见 [Store.updateSettings]）。 */
 private val SETTINGS_LOCK = Any()
 private class CachedConv(val modified: Long, val length: Long, val conv: Conversation)
+/** 修复写不回时，下一次保存不能拿坏文件盖掉唯一可读的副本。只在 LOCK 内使用。 */
+private val pendingRepairs = HashSet<File>()
 private const val PREV_INTERVAL = 60 * 60 * 1000L
 
 /** 聊天记录和项目存成手机里的 JSON 文件，设置存在 SharedPreferences。 */
@@ -59,24 +61,46 @@ class Store(context: Context) {
      * 读一个 JSON 列表。文件坏了不闪退、也不悄悄清空：把坏文件改名留着（.corrupt-时间），
      * 换用最近一份副本（.prev）；连副本都没有才返回空列表。恢复过的文件记进 [recovered]，界面会提示。
      */
-    private fun <T> loadUnlocked(name: String, ser: KSerializer<T>): List<T> {
-        val f = File(dir, name)
-        val decoder = ListSerializer(ser)
+    private fun <T> loadUnlocked(name: String, ser: KSerializer<T>): List<T> =
+        readList(name, ser).orEmpty()
+
+    private fun <T> readList(name: String, ser: KSerializer<T>): List<T>? {
         val text = try {
-            // AtomicFile 读的时候会顺带处理上次没写完的情况
-            String(AtomicFile(f).readFully(), Charsets.UTF_8)
+            String(AtomicFile(File(dir, name)).readFully(), Charsets.UTF_8)
         } catch (e: java.io.FileNotFoundException) {
-            return emptyList()
+            return null
         }
-        return try {
-            json.decodeFromString(decoder, text)
-        } catch (e: Exception) {
-            f.renameTo(File(dir, "$name.corrupt-${System.currentTimeMillis()}"))
+        return decodeOrRecover(name, text, ListSerializer(ser))
+    }
+
+    /** 先确认副本可用，再原子换回。不能先挪走主文件：中途被杀，下次启动就找不到它了。 */
+    private fun <T> decodeOrRecover(name: String, text: String, ser: KSerializer<T>): T? {
+        try {
+            val value = json.decodeFromString(ser, text)
+            if (pendingRepairs.isNotEmpty()) pendingRepairs.remove(File(dir, name))
+            return value
+        } catch (_: Exception) {
+            val f = File(dir, name)
+            val bad = File(dir, "$name.corrupt-${System.currentTimeMillis()}-${System.nanoTime()}")
             val prev = File(dir, "$name.prev")
-            val restored = runCatching { json.decodeFromString(decoder, prev.readText()) }.getOrNull()
-            if (restored != null) prev.copyTo(f, overwrite = true)
-            recovered += if (restored != null) "$name:prev" else "$name:empty"
-            restored ?: emptyList()
+            val copy = runCatching { prev.readText() }.getOrNull()
+            val restored = copy?.let { runCatching { json.decodeFromString(ser, it) }.getOrNull() }
+            if (restored == null) {
+                if (copy == null && prev.exists()) pendingRepairs.add(f)
+                else if (f.renameTo(bad)) pendingRepairs.remove(f)
+            } else {
+                try {
+                    f.copyTo(bad)
+                    SafeFile.writeText(f, copy)
+                    pendingRepairs.remove(f)
+                } catch (_: java.io.IOException) {
+                    // 空间不足时仍能读副本，保留原文件让下次启动再试。
+                    pendingRepairs.add(f)
+                    bad.delete()
+                }
+            }
+            recovered += "$name:" + if (restored != null) "prev" else "empty"
+            return restored
         }
     }
 
@@ -87,8 +111,32 @@ class Store(context: Context) {
     private fun atomicWrite(name: String, content: String) {
         val target = File(dir, name)
         val prev = File(dir, "$name.prev")
-        if (target.exists() && System.currentTimeMillis() - prev.lastModified() > PREV_INTERVAL) {
-            runCatching { target.copyTo(prev, overwrite = true) }
+        val checked = name.startsWith("$CONV_DIR/") || target in pendingRepairs
+        if (checked) {
+            // 旧版 AtomicFile 遗留的 .bak 要先接回，否则下次读会把刚写的新内容盖掉。
+            val bak = File(dir, "$name.bak")
+            if (bak.exists()) {
+                AtomicFile(target).openRead().close()
+                if (bak.exists()) throw java.io.IOException("无法恢复旧副本：$name")
+            }
+        }
+        if (target !in pendingRepairs && target.exists() && System.currentTimeMillis() - prev.lastModified() > PREV_INTERVAL) {
+            // 副本也要整份替换，不能在复制中途把旧的截断。
+            val tmp = File(dir, "$name.prev.tmp")
+            try {
+                target.copyTo(tmp, overwrite = true)
+                tmp.renameTo(prev)
+            } catch (_: java.io.IOException) {
+                // 副本写不进去不挡住正常保存。
+            } finally {
+                tmp.delete()
+            }
+        }
+        if (checked) {
+            // AtomicFile.finishWrite 可能仅记录刷盘或改名失败；对话必须在明确写成后才能更新缓存。
+            SafeFile.writeText(target, content)
+            pendingRepairs.remove(target)
+            return
         }
         val af = AtomicFile(target)
         val stream = af.startWrite()
@@ -133,6 +181,9 @@ class Store(context: Context) {
         val f = convFile(id)
         AtomicFile(f).delete()
         File(convDir, f.name + ".prev").delete()
+        File(convDir, f.name + ".prev.tmp").delete()
+        File(convDir, f.name + ".tmp").delete()
+        pendingRepairs.remove(f)
         convCache.remove(f.name)
     }
 
@@ -143,17 +194,7 @@ class Store(context: Context) {
         } catch (e: java.io.IOException) {
             return null
         }
-        val ser = Conversation.serializer()
-        return try {
-            json.decodeFromString(ser, text)
-        } catch (e: Exception) {
-            f.renameTo(File(convDir, "${f.name}.corrupt-${System.currentTimeMillis()}"))
-            val prev = File(convDir, f.name + ".prev")
-            val restored = runCatching { json.decodeFromString(ser, prev.readText()) }.getOrNull()
-            if (restored != null) prev.copyTo(f, overwrite = true)
-            recovered += "$CONV_DIR/${f.name}:" + if (restored != null) "prev" else "empty"
-            restored
-        }
+        return decodeOrRecover("$CONV_DIR/${f.name}", text, Conversation.serializer())
     }
 
     /**
@@ -168,14 +209,13 @@ class Store(context: Context) {
             if (kept.exists() && System.currentTimeMillis() - kept.lastModified() > MIGRATED_KEEP_DAYS * 86_400_000L) kept.delete()
             return
         }
-        val list = loadUnlocked(LEGACY_CONVS, Conversation.serializer())
-        // 旧文件坏了又没有副本（这时它已经被改名留着了）：不动已经拆好的对话
-        if (legacy.exists()) {
-            // 目录里原有的（上次拆到一半留下的，或者恢复备份前的对话）整个换掉；不去读它们，半截文件也不会被当成「损坏」报出来
-            convDir.listFiles()?.filter { ".corrupt-" !in it.name }?.forEach { it.delete() }
-            convCache.clear()
-            list.forEach { writeConv(it) }
-        }
+        // 只有确实读到 [] 才能清空现有对话；打不开、解析失败都不等于空备份。
+        val list = readList(LEGACY_CONVS, Conversation.serializer()) ?: return
+        if (legacy in pendingRepairs) return
+        // 目录里原有的（上次拆到一半留下的，或者恢复备份前的对话）整个换掉
+        convDir.listFiles()?.filter { ".corrupt-" !in it.name }?.forEach { it.delete() }
+        convCache.clear()
+        list.forEach { writeConv(it) }
         if (legacy.exists()) {
             kept.delete()
             if (legacy.renameTo(kept)) kept.setLastModified(System.currentTimeMillis()) else legacy.delete()
@@ -191,7 +231,7 @@ class Store(context: Context) {
             cache.remove(name)
             val fresh = readConv(f) ?: return null
             if (convFile(fresh.id).name != name) return null
-            cache[name] = CachedConv(f.lastModified(), f.length(), fresh)
+            if (f !in pendingRepairs) cache[name] = CachedConv(f.lastModified(), f.length(), fresh)
             fresh
         }
         // 拆分模式前开的长任务不能被收窄成 Chat

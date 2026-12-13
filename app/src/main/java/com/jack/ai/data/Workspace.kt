@@ -31,8 +31,19 @@ object Workspace {
         File(path).canonicalPath.startsWith(root(ctx).canonicalPath + File.separator)
     }.getOrDefault(false)
 
-    fun files(dir: File): List<File> =
-        dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") }?.sortedByDescending { it.lastModified() }.orEmpty()
+    // 排序期间固定同一份元数据；比较器不再反复访问文件系统。
+    private class Dated(val file: File) { val modified = file.lastModified() }
+
+    private fun visible(dir: File, accepts: (String) -> Boolean): List<File> =
+        dir.listFiles { _, name -> !name.startsWith(".") && accepts(name) }?.filter { it.isFile }.orEmpty()
+
+    fun files(dir: File): List<File> {
+        val files = visible(dir) { true }
+        if (files.size < 2) return files
+        val dated = files.mapTo(ArrayList(files.size), ::Dated)
+        dated.sortWith { a, b -> b.modified.compareTo(a.modified) }
+        return dated.map { it.file }
+    }
 
     fun safeName(name: String): String =
         name.trim().replace(Regex("""[\\/:*?"<>|\n\r\t]"""), "_").trimStart('.').take(80).ifBlank { "未命名" }
@@ -50,18 +61,20 @@ object Workspace {
     }
 
     /** 按名字找文件，名字不完全一样时宽松匹配。 */
-    fun find(dir: File, name: String): File? {
-        val n = name.trim().substringAfterLast('/')
-        val list = files(dir)
-        return list.firstOrNull { it.name == n } ?: list.firstOrNull { it.name.equals(n, true) }
-            ?: list.firstOrNull { it.name.substringBeforeLast('.') == n.substringBeforeLast('.') }
-    }
+    fun find(dir: File, name: String): File? = lookup(dir, name, allowStem = true)
 
     /** 只认名字完全一样的（不分大小写）。删文件、发附件这类收不回的操作用它，免得「报告.pdf」认成「报告.docx」。 */
-    fun findExact(dir: File, name: String): File? {
+    fun findExact(dir: File, name: String): File? = lookup(dir, name, allowStem = false)
+
+    private fun lookup(dir: File, name: String, allowStem: Boolean): File? {
         val n = name.trim().substringAfterLast('/')
-        val list = files(dir)
-        return list.firstOrNull { it.name == n } ?: list.firstOrNull { it.name.equals(n, true) }
+        val stem = n.substringBeforeLast('.')
+        // 只对匹配的名字查文件状态。同级候选取最新；修改时间相同时保留目录顺序。
+        val candidates = visible(dir) { it.equals(n, true) || (allowStem && it.substringBeforeLast('.') == stem) }
+        if (candidates.size < 2) return candidates.firstOrNull()
+        return candidates.firstOrNull { it.name == n }
+            ?: candidates.filter { it.name.equals(n, true) }.maxByOrNull { it.lastModified() }
+            ?: if (allowStem) candidates.maxByOrNull { it.lastModified() } else null
     }
 
     fun delete(file: File) {

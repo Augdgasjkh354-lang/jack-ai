@@ -28,13 +28,22 @@ object FileLibrary {
 
     /** 扫一遍 workspaces 下面每个文件夹（只看第一层的文件，隐藏的 .src、.repos 这类不算），新的在前。 */
     fun scan(root: File, conversations: List<Conversation>, projects: List<Project>): List<Entry> {
-        val convs = conversations.associateBy { it.id }
+        // 每个项目只找一次最近对话。时间相同留原列表的第一条，和 maxByOrNull 一致。
+        val names = projects.asReversed().associate { it.id to it.name }
+        val latest = HashMap<String, Conversation>()
+        val convs = HashMap<String, Conversation>()
+        for (c in conversations) {
+            convs[c.id] = c
+            val pid = c.projectId ?: continue
+            val previous = latest[pid]
+            if (previous == null || c.updatedAt > previous.updatedAt) latest[pid] = c
+        }
         return root.listFiles()?.filter { it.isDirectory }.orEmpty().flatMap { dir ->
             val key = dir.name
             val (place, convId) = if (key.startsWith("p_")) {
                 val pid = key.removePrefix("p_")
-                val name = projects.firstOrNull { it.id == pid }?.name ?: return@flatMap emptyList()
-                "项目「$name」" to conversations.filter { it.projectId == pid }.maxByOrNull { it.updatedAt }?.id
+                val name = names[pid] ?: return@flatMap emptyList()
+                "项目「$name」" to latest[pid]?.id
             } else {
                 val c = convs[key] ?: return@flatMap emptyList()
                 "「${c.title}」" to c.id

@@ -63,7 +63,8 @@ internal sealed interface MdPart {
 
 private val HEADING = Regex("""^(#{1,6})\s+(.*)$""")
 private val ITEM = Regex("""^(\s*)([-*+]|\d{1,3}[.)])\s+(.*)$""")
-private val RULE = Regex("""^\s*([-*_])(\s*\1){2,}\s*$""")
+// 后面只允许空白，匹配到的横线无需回退；长分割线不再逐个字符压栈。
+internal val MD_RULE = Regex("""^\s*([-*_])(\s*\1){2,}+\s*$""")
 private val MATH = Regex("""\$\$|\\\(|\\\[|(?<![\$\\])\$(?!\$)[^\$\n]+?(?<![\$\\])\$(?![\$\d])""")
 
 /** 有公式的段落交给 Markwon（它能画 LaTeX）。 */
@@ -74,7 +75,17 @@ internal fun parseParts(block: String): List<MdPart> {
     val out = mutableListOf<MdPart>()
     val para = StringBuilder()
     val quote = StringBuilder()
-    fun flushPara() { if (para.isNotBlank()) out += MdPart.Para(para.toString().trim('\n')); para.clear() }
+    // 缩进续行共用缓冲，避免每加一行都复制前面整项。遇到新块或段尾再一次写回。
+    var continuation: StringBuilder? = null
+    fun flushPara() {
+        continuation?.let {
+            val last = out.last() as MdPart.Item
+            out[out.lastIndex] = last.copy(text = it.toString())
+            continuation = null
+        }
+        if (para.isNotBlank()) out += MdPart.Para(para.toString().trim('\n'))
+        para.clear()
+    }
     fun flushQuote() { if (quote.isNotBlank()) out += MdPart.Quote(quote.toString().trim('\n')); quote.clear() }
     val lines = block.split('\n')
     var i = 0
@@ -100,18 +111,19 @@ internal fun parseParts(block: String): List<MdPart> {
         flushQuote()
         val h = HEADING.matchEntire(t)
         val item = ITEM.matchEntire(line)
+        val previous = out.lastOrNull()
         when {
             h != null -> { flushPara(); out += MdPart.Heading(h.groupValues[1].length, h.groupValues[2].trim().trimEnd('#').trim()) }
-            RULE.matches(t) && t.length >= 3 && item == null -> { flushPara(); out += MdPart.Rule }
+            MD_RULE.matches(t) && t.length >= 3 && item == null -> { flushPara(); out += MdPart.Rule }
             item != null -> {
                 flushPara()
                 val marker = item.groupValues[2]
                 out += MdPart.Item(marker, marker.first().isDigit(), (item.groupValues[1].replace("\t", "    ").length / 2).coerceAtMost(3), item.groupValues[3])
             }
             // 列表项下面缩进的续行接在那一项后面
-            t.isNotEmpty() && line.startsWith("  ") && out.lastOrNull() is MdPart.Item && para.isEmpty() -> {
-                val last = out.removeAt(out.lastIndex) as MdPart.Item
-                out += last.copy(text = last.text + "\n" + t)
+            t.isNotEmpty() && line.startsWith("  ") && previous is MdPart.Item && para.isEmpty() -> {
+                val body = continuation ?: StringBuilder(previous.text).also { continuation = it }
+                body.append('\n').append(t)
             }
             else -> para.append(line).append('\n')
         }

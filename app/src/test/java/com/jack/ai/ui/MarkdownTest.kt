@@ -44,4 +44,31 @@ class MarkdownTest {
         assertEquals("开头\r", old.first())
         assertEquals("结尾", old.last())
     }
+
+    @Test
+    fun wrappedItemStopsBeforeOtherBlocks() {
+        val text = "- 开头\n  续一\n   续二\n普通段落\n  正文缩进\n2. 第二项\n  续三\n> 引用\n- 末项\n  尾巴"
+        assertEquals(listOf(
+            MdPart.Item("-", false, 0, "开头\n续一\n续二"),
+            MdPart.Para("普通段落\n  正文缩进"),
+            MdPart.Item("2.", true, 0, "第二项\n续三"),
+            MdPart.Quote("引用"),
+            MdPart.Item("-", false, 0, "末项\n尾巴")
+        ), parseParts(text))
+    }
+
+    @Test
+    fun copyKeepsPlainAndFencedTextButRemovesMarkdown() {
+        val text = "## 标题\r\n正文😀  \n- [x] **任务**\n| a | b |\n|:---|---:|\n```\n**代码**  \n```\n[看](url)"
+        assertEquals("标题\n正文😀\n• 任务\na  b\n**代码**  \n看（url）", markdownToPlain(text))
+    }
+
+    @Test
+    fun longDividersStayBoundedAndKeepTrailingText() {
+        val rule = "-".repeat(30000)
+        val separator = "|--".repeat(5000)
+        assertEquals(listOf(MdPart.Rule), parseParts(rule))
+        assertEquals("正文", markdownToPlain("$rule\n$separator\n正文"))
+        assertTrue(!MD_TABLE_SEPARATOR.matches(separator + " 正文"))
+    }
 }

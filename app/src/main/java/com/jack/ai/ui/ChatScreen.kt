@@ -210,9 +210,12 @@ internal fun ChatScreen(
     LaunchedEffect(state.toastGo) {
         val (msg, page) = state.toastGo ?: return@LaunchedEffect
         vm.consumeToastGo()
-        snackbar.currentSnackbarData?.dismiss()
-        val r = snackbar.showSnackbar(msg, actionLabel = "去看看", duration = androidx.compose.material3.SnackbarDuration.Long)
-        if (r == androidx.compose.material3.SnackbarResult.ActionPerformed) onOpenSettingsPage(page)
+        // 消费事件会改变 LaunchedEffect 的 key。提示条跟着页面走，不能一起被取消。
+        scope.launch {
+            snackbar.currentSnackbarData?.dismiss()
+            val r = snackbar.showSnackbar(msg, actionLabel = "去看看", duration = androidx.compose.material3.SnackbarDuration.Long)
+            if (r == androidx.compose.material3.SnackbarResult.ActionPerformed) onOpenSettingsPage(page)
+        }
     }
     // 从顶栏「更多」删掉眼前的对话：回到空白页，底下出「撤销」，撤销了再切回来
     fun deleteChat(c: Conversation) {

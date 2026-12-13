@@ -91,13 +91,23 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
             kotlinx.coroutines.delay(300)
             saveQueued.set(false)
             // 空对话不保存
-            store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() })
+            try {
+                store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() })
+            } catch (_: java.io.IOException) {
+                toast("对话未能完整保存，请检查剩余空间，暂时不要关闭应用")
+            }
         }
     }
 
     fun persistProjects() {
         val snapshot = state.value.projects
-        scope.launch(ioSerial) { store.saveProjects(snapshot) }
+        scope.launch(ioSerial) {
+            try {
+                store.saveProjects(snapshot)
+            } catch (_: java.io.IOException) {
+                toast("项目未能保存，请检查剩余空间，暂时不要关闭应用")
+            }
+        }
     }
 
     fun refreshWidget() {

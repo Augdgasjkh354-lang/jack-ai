@@ -20,6 +20,10 @@ object MemoryReset {
     /** 关于用户的那些文件（相对 filesDir）；Store 的 JSON 连 .prev 副本一起挪走，免得坏了时又被读回来。 */
     private val FILES = listOf(
         "memories.json", "memories.json.prev", "dreams.json", "dreams.json.prev",
+        // 原子保存、修复或轮换副本被打断，临时文件里也可能有记忆。
+        "memories.json.bak", "memories.json.new", "dreams.json.bak", "dreams.json.new",
+        "memories.json.tmp", "memories.json.prev.tmp", "dreams.json.tmp", "dreams.json.prev.tmp",
+        "deep_memories.json.tmp", "memories_archive.json.tmp",
         "deep_memories.json", "memories_archive.json", "memories_versions",
         "threads.json", "timeline.jsonl", "dream_held.txt",
     )

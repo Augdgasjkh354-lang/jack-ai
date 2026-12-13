@@ -57,6 +57,18 @@ class TaskCheckpointTest {
     }
 
     @Test
+    fun interruptedFirstCallKeepsUncertainOutcomeAndSpend() {
+        val f = TaskCheckpoint.file(tmp.root, "first")
+        val msgs = listOf(msg("system", "s"), msg("user", "u"), call("a"))
+        TaskCheckpoint.save(f, "k", msgs, 0.25, now = 1000, run = "work-1")
+        val resumed = TaskCheckpoint.load(f, "k", now = 2000, run = "work-1")!!
+        assertEquals(0.25, resumed.spent, 0.0)
+        assertEquals(msgs + buildJsonObject {
+            put("role", "tool"); put("tool_call_id", "a"); put("content", TaskCheckpoint.UNKNOWN)
+        }, resumed.messages)
+    }
+
+    @Test
     fun halfDoneRoundGetsPlaceholderResults() {
         val msgs = listOf(msg("system", "s"), msg("user", "u"), call("a"), result("a"), call("b", "c"), result("b"))
         val fixed = TaskCheckpoint.repair(msgs)
@@ -78,5 +90,8 @@ class TaskCheckpointTest {
             })
         }
         assertEquals(listOf("操作浏览器"), TaskCheckpoint.skillsUsed(listOf(msg("user", "u"), use, result("x"))))
+        val interrupted = TaskCheckpoint.repair(listOf(msg("user", "u"), use))
+        assertTrue(TaskCheckpoint.skillsUsed(interrupted).isEmpty())
+        assertEquals(listOf("操作浏览器"), TaskCheckpoint.skillsUsed(interrupted + use + result("x")))
     }
 }

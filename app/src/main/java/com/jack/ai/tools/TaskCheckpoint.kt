@@ -49,7 +49,7 @@ object TaskCheckpoint {
         }
     }
 
-    /** 读断点：对不上、太旧、还没做过工具、最后一条是没执行完的工具调用，都不算。 */
+    /** 读断点：先补齐结果不明的调用，第一次工具执行中断也要保留；仅有提示词的不接。 */
     fun load(f: File, key: String, now: Long = System.currentTimeMillis(), run: String? = null): Saved? {
         if (!f.isFile) return null
         val o = runCatching { Json.parseToJsonElement(f.readText()).jsonObject }.getOrNull() ?: return null
@@ -60,22 +60,30 @@ object TaskCheckpoint {
         val sameRun = run != null && s("run") == run
         if (!sameRun && (now - at > MAX_AGE_MS || at > now)) return null
         val msgs = runCatching { (o["messages"] as JsonArray).map { it.jsonObject } }.getOrNull() ?: return null
-        if (msgs.none { (it["role"] as? JsonPrimitive)?.content == "tool" }) return null
-        return Saved(repair(msgs), s("spent")?.toDoubleOrNull() ?: 0.0)
+        val repaired = repair(msgs)
+        if (repaired.none { (it["role"] as? JsonPrimitive)?.content == "tool" }) return null
+        return Saved(repaired, s("spent")?.toDoubleOrNull() ?: 0.0)
     }
 
     fun clear(f: File) { f.delete() }
 
     /** 上次用 use_skill 打开过的技能名。 */
-    fun skillsUsed(msgs: List<JsonObject>): List<String> = msgs.flatMap { m ->
+    fun skillsUsed(msgs: List<JsonObject>): List<String> = msgs.flatMapIndexed { i, m ->
         (m["tool_calls"] as? JsonArray).orEmpty().mapNotNull { c ->
-            val fn = (c as? JsonObject)?.get("function") as? JsonObject ?: return@mapNotNull null
+            val call = c as? JsonObject ?: return@mapNotNull null
+            val fn = call["function"] as? JsonObject ?: return@mapNotNull null
             if ((fn["name"] as? JsonPrimitive)?.content != "use_skill") return@mapNotNull null
+            // 同一编号可能在下一轮复用，只看紧跟这次调用的结果。未知的不算已打开。
+            val id = call["id"] as? JsonPrimitive ?: return@mapNotNull null
+            val result = msgs.listIterator(i + 1).asSequence()
+                .takeWhile { (it["role"] as? JsonPrimitive)?.content == "tool" }
+                .firstOrNull { it["tool_call_id"] == id }?.get("content") as? JsonPrimitive
+            if (result?.isString != true || result.content == UNKNOWN) return@mapNotNull null
             runCatching { (Json.parseToJsonElement((fn["arguments"] as JsonPrimitive).content).jsonObject["name"] as JsonPrimitive).content }.getOrNull()
         }
     }.distinct()
 
-    /** 一轮里好几个工具、做到一半断了：没做的那几个补一条「被打断，没做」，不然接口不收。 */
+    /** 中断时缺结果的调用补「结果不明」，不能推断操作一定成功或一定没做。 */
     internal fun repair(msgs: List<JsonObject>): List<JsonObject> {
         val i = msgs.indexOfLast { (it["role"] as? JsonPrimitive)?.content == "assistant" && it["tool_calls"] != null }
         if (i < 0) return msgs

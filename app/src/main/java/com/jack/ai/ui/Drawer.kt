@@ -576,22 +576,37 @@ internal fun searchHitId(c: Conversation, query: String): String? {
 /** 按标题和消息内容搜索对话，返回 (对话, 命中的一小段原文)。标题命中的排前面。 */
 internal fun searchConversations(all: List<Conversation>, query: String): List<Pair<Conversation, String>> {
     val q = query.trim()
-    val out = mutableListOf<Triple<Conversation, String, Int>>()
+    // 常用汉字和 ASCII 数字没有大小写，纯这类查询可直接查子串；其他字符仍按原规则忽略大小写。
+    val ignoreCase = q.any { it !in '\u4e00'..'\u9fff' && it !in '0'..'9' }
+    var previous = Long.MAX_VALUE
+    val newestFirst = all.all { c ->
+        val ordered = c.updatedAt <= previous
+        previous = c.updatedAt
+        ordered
+    }
+    val titles = mutableListOf<Pair<Conversation, String>>()
+    val bodies = mutableListOf<Pair<Conversation, String>>()
+    // 标题优先。时间已排好时，前 100 条凑齐后只看更老的标题；乱序时只排序命中的对话。
     for (c in all) {
         if (c.messages.isEmpty()) continue
-        val inTitle = c.title.contains(q, ignoreCase = true)
-        val hit = c.messages.asReversed().firstOrNull { it.content.contains(q, ignoreCase = true) }
+        val inTitle = c.title.contains(q, ignoreCase)
+        if (newestFirst && !inTitle && titles.size + bodies.size >= 100) continue
+        val hit = c.messages.asReversed().firstOrNull { it.content.contains(q, ignoreCase) }
         if (!inTitle && hit == null) continue
         val snippet = hit?.let { m ->
-            val i = m.content.indexOf(q, ignoreCase = true)
+            val i = m.content.indexOf(q, ignoreCase = ignoreCase)
             val start = (i - 18).coerceAtLeast(0)
             val end = (i + q.length + 40).coerceAtMost(m.content.length)
             (if (start > 0) "…" else "") + m.content.substring(start, end).replace('\n', ' ') + (if (end < m.content.length) "…" else "")
         } ?: ""
-        out += Triple(c, snippet, if (inTitle) 0 else 1)
+        if (inTitle) titles += c to snippet else bodies += c to snippet
+        if (newestFirst && titles.size == 100) break
     }
-    return out.sortedWith(compareBy<Triple<Conversation, String, Int>> { it.third }.thenByDescending { it.first.updatedAt })
-        .take(100).map { it.first to it.second }
+    if (!newestFirst) {
+        titles.sortByDescending { it.first.updatedAt }
+        bodies.sortByDescending { it.first.updatedAt }
+    }
+    return titles.take(100) + bodies.take((100 - titles.size).coerceAtLeast(0))
 }
 
 @Composable

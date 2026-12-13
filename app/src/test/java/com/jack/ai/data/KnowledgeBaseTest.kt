@@ -53,6 +53,8 @@ class KnowledgeBaseTest {
 
     @Test
     fun hybridRankFindsParaphraseThroughVectors() {
+        // 兼容旧向量文件里的键：SHA-1 前 10 个字节的小写十六进制。
+        assertEquals("a9993e364706816aba3e", LibraryVectors.key("abc"))
         val idx = LibraryIndex(listOf(
             "财报.md" to "本季度营收同比增长三成，净利润创新高。",
             "日记.md" to "今天去公园散步，天气很好。",
