@@ -86,9 +86,9 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
     val colors = MaterialTheme.colorScheme
     val recent = others.filter { it.phase == TaskPhase.RECENT }
     val attention = others.filterNot { it.phase == TaskPhase.RECENT }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = listGutter)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("任务中心", Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("任务中心", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
             TextButton(onClick = onToday) { Text("今日回顾") }
             IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, "关闭任务中心") }
         }
@@ -123,8 +123,7 @@ internal fun TaskList(tasks: TaskOverview, others: List<ConversationTask>, curre
 
 @Composable
 internal fun TaskSectionTitle(title: String) {
-    Text(title, Modifier.padding(top = 12.dp, start = 4.dp, bottom = 2.dp),
-        style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    ListGroupHeading(title, Modifier.padding(top = 12.dp, start = 4.dp))
 }
 
 @Composable
@@ -195,14 +194,12 @@ internal fun TaskCard(icon: androidx.compose.ui.graphics.vector.ImageVector, hue
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().clip(Radii.l).background(raisedColor)
         .clickable(role = Role.Button, onClickLabel = action, onClick = onOpen)
-        .padding(start = 14.dp, top = 14.dp, end = 10.dp, bottom = 14.dp),
+        .padding(start = 16.dp, top = 12.dp, end = 12.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(40.dp).background(hue.wash, CircleShape), contentAlignment = Alignment.Center) {
-            Icon(icon, null, Modifier.size(20.dp), tint = hue.color)
-        }
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        ListGlyph(icon, hue.color, hue.wash)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(label,
-                style = MaterialTheme.typography.labelMedium, color = if (hue == Hue.GRAY) colors.onSurfaceVariant else hue.color)
+                style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             if (detail.isNotBlank()) Text(detail, style = MaterialTheme.typography.bodySmall,
