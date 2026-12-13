@@ -5,6 +5,9 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitLongPressOrCancellation
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -34,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,8 +46,11 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -131,6 +138,12 @@ private val BAR_CELL_H = 52.dp
 /** 记住上一次底栏选中的是第几格：换页时新页面的底栏从那里「流」过来，而不是凭空出现在新位置。 */
 internal object TabMemory { var last = 0 }
 
+/** 以格宽为单位，跨过交界约 3～4dp 才换格。边界附近手指轻颤不来回切换、震动。 */
+internal fun dragSlot(position: Float, previous: Int, last: Int): Int {
+    if (previous in 0..last && position >= previous - 0.06f && position <= previous + 1.06f) return previous
+    return position.toInt().coerceIn(0, last)
+}
+
 /**
  * 底部标签栏：一条玻璃胶囊，格子不多时缩成小胶囊居中（只有两格就不撑满整行）。
  * 选中的那块像一滴水：换格时弹着滑过去，滑的途中横向拉长、纵向压扁一点，到了再回弹成圆的。
@@ -144,63 +157,74 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
     BoxWithConstraints(modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         // 一格最宽 76dp：五格差不多铺满，两三格就是中间一个小胶囊
         val cell: Dp = minOf((maxWidth - 8.dp) / items.size, 76.dp)
-        val cellPx = with(density) { cell.toPx() }
-        val target = selected.coerceIn(0, items.lastIndex) * cellPx
-        val start = TabMemory.last.coerceIn(0, items.lastIndex) * cellPx
-        val still = reduceMotion()
+        val cellPx = with(density) { cell.roundToPx() }.coerceAtLeast(1).toFloat()
+        val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+        val target = selected.coerceIn(0, items.lastIndex).toFloat()
+        val start = TabMemory.last.coerceIn(0, items.lastIndex).toFloat()
         val rich = richFx()
-        val x = remember { Animatable(if (still) target else start) }
-        LaunchedEffect(target) {
+        val animateRelease by rememberUpdatedState(rich)
+        // 位置以格为单位，旋转或分屏改变宽度时不必从旧的像素位置重新滑入。
+        val x = remember { Animatable(if (rich) start else target) }
+        val settle = spring<Float>(dampingRatio = 0.82f, stiffness = 580f)
+        LaunchedEffect(target, rich) {
             TabMemory.last = selected
-            x.animateTo(target, spring(dampingRatio = 0.62f, stiffness = 420f))
+            if (rich) x.animateTo(target, settle) else x.snapTo(target)
         }
-        // 长按底栏再左右滑：那块玻璃跟着手指走（放大一点，像放大镜），滑过一格震一下，松手就换到手指下那一页
         val scope = androidx.compose.runtime.rememberCoroutineScope()
+        val latest by rememberUpdatedState(items)
         var scrubbing by remember { mutableStateOf(false) }
         var hover by remember { androidx.compose.runtime.mutableIntStateOf(selected) }
         var finger by remember { mutableFloatStateOf(0f) }
-        val lift by animateFloatAsState(if (scrubbing) 1f else 0f, Springs.fastSpatial(), label = "lens")
-        fun cellAt(px: Float) = (px / cellPx).toInt().coerceIn(0, items.lastIndex)
-        fun endScrub() {
-            if (!scrubbing) return
-            scrubbing = false
-            val i = hover
-            TabMemory.last = i
-            scope.launch { x.animateTo(i * cellPx, spring(dampingRatio = 0.62f, stiffness = 420f)) }
-            if (i != selected) items[i].onClick()
-        }
-        fun follow(px: Float) { scope.launch { x.snapTo((px - cellPx / 2f).coerceIn(0f, items.lastIndex * cellPx)) } }
-        // 离目标越远拉得越长：最多宽出 45%、矮 14%（手指拖着时不拉，跟着手指走）
-        val stretch = if (scrubbing) 0f else (abs(x.value - target) / cellPx).coerceIn(0f, 1f)
-        val lensW = cell * (1f + 0.45f * stretch)
+        val lift by animateFloatAsState(if (scrubbing && rich) 1f else 0f, Springs.fastSpatial(), label = "lens")
+        fun position() = (if (scrubbing) finger - 0.5f else x.value).coerceIn(0f, items.lastIndex.toFloat())
         Box(Modifier.width(cell * items.size + 8.dp).then(if (tourKey != null) Modifier.tourTarget(tourKey) else Modifier).glass(CircleShape).padding(4.dp)
-            .pointerInput(items.size, cellPx, selected) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { o ->
-                        haptics.longPress(); scrubbing = true
-                        finger = o.x; hover = cellAt(finger)
-                        scope.launch { x.animateTo((finger - cellPx / 2f).coerceIn(0f, items.lastIndex * cellPx), Springs.fastSpatial()) }
-                    },
-                    onDrag = { change, amount ->
-                        change.consume()
-                        finger += amount.x
-                        follow(finger)
-                        val h = cellAt(finger)
-                        if (h != hover) { hover = h; haptics.select() }
-                    },
-                    onDragEnd = { endScrub() },
-                    // 长按不动就松手时，松手那一下被格子自己的「点」先收走了，这边收到的是取消：照样按松手处理
-                    onDragCancel = { endScrub() },
-                )
+            .pointerInput(items.size, cellPx, selected, rtl) {
+                fun at(px: Float) = if (rtl) items.size - px / cellPx else px / cellPx
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val held = awaitLongPressOrCancellation(down.id) ?: return@awaitEachGesture
+                    haptics.longPress()
+                    finger = at(held.position.x)
+                    hover = dragSlot(finger, -1, items.lastIndex)
+                    scrubbing = true
+                    try {
+                        // 长按成立后由底栏先接管抬手；取消、切窗或多指时不跳页，也不让格子再点一次。
+                        while (true) {
+                            val changes = awaitPointerEvent(PointerEventPass.Initial).changes
+                            if (changes.size != 1) { changes.forEach { it.consume() }; break }
+                            val change = changes.first()
+                            if (change.id != held.id || change.isConsumed) break
+                            change.consume()
+                            finger = at(change.position.x)
+                            val next = dragSlot(finger, hover, items.lastIndex)
+                            if (next != hover) { hover = next; haptics.select() }
+                            if (!change.pressed) {
+                                val end = position()
+                                if (hover != selected) {
+                                    TabMemory.last = hover
+                                    latest[hover].onClick()
+                                }
+                                // 新页从手指落点接手；打开独立浏览器后，原页底栏仍要回到自己的格子。
+                                if (animateRelease) scope.launch { x.snapTo(end); x.animateTo(target, settle) }
+                                break
+                            }
+                        }
+                    } finally {
+                        scrubbing = false
+                    }
+                }
             }) {
             Box(
-                Modifier
-                    .offset { androidx.compose.ui.unit.IntOffset((x.value - (lensW.toPx() - cellPx) / 2f).roundToInt(), 0) }
-                    .width(lensW).height(BAR_CELL_H)
+                Modifier.width(cell).height(BAR_CELL_H)
                     .graphicsLayer {
-                        scaleY = (1f - 0.14f * stretch) * (1f + 0.14f * lift)
-                        scaleX = 1f + 0.14f * lift
-                        alpha = 1f - 0.25f * lift
+                        // 只改绘制层，不随帧重组整条底栏、重测胶囊宽度，也不为每次移动新开协程。
+                        val pos = position()
+                        translationX = (if (rtl) -cellPx else cellPx) * pos
+                        val stretch = if (!rich || scrubbing) 0f else abs(pos - target).coerceAtMost(1f)
+                        val raised = if (rich) lift.coerceIn(0f, 1f) else 0f
+                        scaleX = 1f + 0.23f * stretch + 0.08f * raised
+                        scaleY = 1f - 0.08f * stretch + 0.08f * raised
+                        alpha = 1f - 0.14f * raised
                     }
                     .shadow(if (isDarkSurface) 0.dp else 3.dp, CircleShape, clip = false)
                     .clip(CircleShape)
@@ -213,9 +237,9 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                     val ink by androidx.compose.animation.animateColorAsState(if (on) colors.onSurface else colors.onSurfaceVariant,
                         Springs.defaultEffects(), label = "tabInk")
                     Box(
-                        Modifier.width(cell).height(BAR_CELL_H).pressScale(press, 0.86f).clip(CircleShape)
+                        Modifier.width(cell).height(BAR_CELL_H).pressScale(press, 0.93f).clip(CircleShape)
                             .clickable(interactionSource = press, indication = null, onClickLabel = t.label) {
-                                // 长按滑动松手时这里也会收到一次「点」：那次交给滑动处理，不重复打开
+                                // 手势由外层接管时，格子不重复打开
                                 if (scrubbing) return@clickable
                                 if (i == selected) t.onClick() else { haptics.select(); t.onClick() }
                             },
@@ -226,7 +250,7 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                             // 玻璃滑到图标下面时轻轻托起，长按拖动时也跟手。
                             Icon(t.icon, t.label, Modifier.size(20.dp).graphicsLayer {
                                 if (rich) {
-                                    val near = (1f - abs(x.value / cellPx - i)).coerceIn(0f, 1f)
+                                    val near = (1f - abs(position() - i)).coerceIn(0f, 1f)
                                     translationY = -1.5.dp.toPx() * near
                                     scaleX = 1f + 0.08f * near
                                     scaleY = scaleX
@@ -271,16 +295,14 @@ internal fun TabArranger(
     var dragging by remember { mutableStateOf<KaviTab?>(null) }
     var dy by remember { mutableFloatStateOf(0f) }
     val from = slots.indexOf(dragging)
-    val to = if (dragging == null) -1 else (from + (dy / rowPx).roundToInt()).coerceIn(0, slots.lastIndex)
-    // 拖到哪一格换了：轻轻震一下
-    LaunchedEffect(to) { if (dragging != null && to >= 0) haptics.select() }
+    var to by remember { androidx.compose.runtime.mutableIntStateOf(-1) }
+    val rich = richFx()
 
-    // 拖手势在 pointerInput 里，闭包是旧的：位置都从状态现算，不用组合时算好的 from / to
+    // 预览、触感和最终保存共用同一个落点。
     fun commit() {
         val d = dragging ?: return
         val from = slots.indexOf(d)
-        val to = (from + (dy / rowPx).roundToInt()).coerceIn(0, slots.lastIndex)
-        if (from < 0 || to == from) return
+        if (from < 0 || to == from || to !in slots.indices) return
         val list = slots.toMutableList()
         list.removeAt(from)
         list.add(to, d)
@@ -313,27 +335,35 @@ internal fun TabArranger(
                 }
                 val moved by animateFloatAsState(shift, Springs.defaultSpatial(), label = "slot")
                 val isDragged = t != null && t == dragging
-                val lift by animateFloatAsState(if (isDragged) 1f else 0f, Springs.fastSpatial(), label = "lift")
+                val lift by animateFloatAsState(if (isDragged && rich) 1f else 0f, Springs.fastSpatial(), label = "lift")
                 val rowMod = Modifier
                     .offset { androidx.compose.ui.unit.IntOffset(0, (i * rowPx + if (isDragged) dy else moved).roundToInt()) }
                     .zIndex(if (isDragged) 1f else 0f)
                     .height(rowH)
-                    .graphicsLayer { scaleX = 1f + 0.03f * lift; scaleY = 1f + 0.03f * lift }
+                    .graphicsLayer {
+                        scaleX = 1f + 0.02f * lift; scaleY = scaleX
+                        shape = Radii.m
+                        shadowElevation = 5.dp.toPx() * lift.coerceAtLeast(0f)
+                    }
                 if (t == null) {
                     Row(rowMod.fillMaxWidth().padding(start = 28.dp, end = 16.dp), verticalAlignment = Alignment.Bottom) {
                         Text("其他", Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                     }
                 } else {
                     TabRow(t, badge(t), dot(t), rowMod
-                        .shadow((6f * lift).dp, Radii.m, clip = false)
-                        .pointerInput(t, slots) {
+                        .pointerInput(t, slots, rowPx) {
                             detectDragGesturesAfterLongPress(
-                                onDragStart = { haptics.longPress(); dragging = t; dy = 0f },
-                                onDrag = { change, amount -> change.consume(); dy += amount.y },
+                                onDragStart = { haptics.longPress(); dragging = t; dy = 0f; to = i },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    dy += amount.y
+                                    val next = dragSlot(i + 0.5f + dy / rowPx, to, slots.lastIndex)
+                                    if (next != to) { to = next; haptics.select() }
+                                },
                                 onDragEnd = { commit(); dragging = null; dy = 0f },
                                 onDragCancel = { dragging = null; dy = 0f },
                             )
-                        }, lifted = lift > 0.01f, onClick = { onOpen(t) })
+                        }, lifted = isDragged, onClick = { onOpen(t) })
                 }
             }
             // 撑起高度（子项都是按偏移摆的）

@@ -175,9 +175,9 @@ object Motion {
 /** 同级页面从底栏上方轻轻展开，底栏中心留在原位。 */
 internal fun tabTransition(): ContentTransform {
     val anchor = androidx.compose.ui.graphics.TransformOrigin(0.5f, 1f)
-    return (fadeIn(tween(190, delayMillis = 45)) +
-        scaleIn(tween(260), initialScale = 0.982f, transformOrigin = anchor)) togetherWith
-        (fadeOut(tween(125)) + scaleOut(tween(160), targetScale = 0.99f, transformOrigin = anchor))
+    return (fadeIn(tween(170, delayMillis = 20)) +
+        scaleIn(tween(215), initialScale = 0.988f, transformOrigin = anchor)) togetherWith
+        (fadeOut(tween(120)) + scaleOut(tween(150), targetScale = 0.994f, transformOrigin = anchor))
 }
 
 /**
@@ -185,20 +185,20 @@ internal fun tabTransition(): ContentTransform {
  * 上面那页滑走，下面那页从后面浮回来。位移用弹簧，切到一半又返回也接得上。[depth] 是切过去以后的页数，越深的页叠得越上面。
  */
 fun pageTransition(forward: Boolean, depth: Int = 0): ContentTransform {
-    val move = spring<IntOffset>(dampingRatio = 0.95f, stiffness = 480f, visibilityThreshold = IntOffset(1, 1))
-    val fade = tween<Float>(210)
-    val quick = tween<Float>(170)
-    val sink = spring<Float>(dampingRatio = 1f, stiffness = 420f)
+    val move = spring<IntOffset>(dampingRatio = 0.94f, stiffness = 640f, visibilityThreshold = IntOffset(1, 1))
+    val fade = tween<Float>(190)
+    val quick = tween<Float>(150)
+    val sink = spring<Float>(dampingRatio = 1f, stiffness = 580f)
     return if (forward) {
         ContentTransform(
-            slideInHorizontally(move) { it / 5 } + fadeIn(fade),
-            slideOutHorizontally(move) { -it / 18 } + scaleOut(sink, targetScale = 0.97f) + fadeOut(quick),
+            slideInHorizontally(move) { it / 8 } + fadeIn(fade),
+            slideOutHorizontally(move) { -it / 26 } + scaleOut(sink, targetScale = 0.982f) + fadeOut(quick),
             targetContentZIndex = depth.toFloat(),
         )
     } else {
         ContentTransform(
-            slideInHorizontally(move) { -it / 18 } + scaleIn(sink, initialScale = 0.97f) + fadeIn(fade),
-            slideOutHorizontally(move) { it / 5 } + fadeOut(quick),
+            slideInHorizontally(move) { -it / 26 } + scaleIn(sink, initialScale = 0.982f) + fadeIn(fade),
+            slideOutHorizontally(move) { it / 8 } + fadeOut(quick),
             // 按层数叠：返回时被关掉的那页（更深一层）在上面滑走，下面那页从后面浮上来
             targetContentZIndex = depth.toFloat(),
         )
@@ -207,8 +207,9 @@ fun pageTransition(forward: Boolean, depth: Int = 0): ContentTransform {
 
 /** 按下去微微缩一下，松手弹回来。和 clickable 用同一个 interactionSource。 */
 fun Modifier.pressScale(source: InteractionSource, to: Float = 0.96f): Modifier = composed {
+    if (reduceMotion()) return@composed this
     val pressed by source.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) to else 1f, spring(dampingRatio = 0.6f, stiffness = 600f), label = "press")
+    val scale by animateFloatAsState(if (pressed) to else 1f, spring(dampingRatio = 0.78f, stiffness = 850f), label = "press")
     graphicsLayer { scaleX = scale; scaleY = scale }
 }
 
