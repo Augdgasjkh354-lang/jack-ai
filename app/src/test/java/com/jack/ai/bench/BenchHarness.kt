@@ -204,7 +204,8 @@ internal class BenchChrome private constructor(
 
         private fun launch(binary: String, waitSeconds: Long): Pair<BenchChrome?, List<String>>? {
             val profile = Files.createTempDirectory("jack-browser-bench").toFile()
-            val process = ProcessBuilder(binary, "--headless=new", "--remote-debugging-port=0",
+            // 无头 Shell 与完整 Chrome 默认值不同；确保跨站夹具实际走独立渲染器。
+            val process = ProcessBuilder(binary, "--headless=new", "--site-per-process", "--remote-debugging-port=0",
                 "--user-data-dir=" + profile.absolutePath, "--no-sandbox", "--disable-gpu",
                 "--disable-dev-shm-usage", "--no-first-run", "--no-proxy-server",
                 "--window-size=1200,900")

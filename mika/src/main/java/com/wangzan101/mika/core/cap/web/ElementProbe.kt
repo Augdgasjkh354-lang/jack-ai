@@ -47,7 +47,6 @@ class ElementProbe(private val session: CdpSession) {
     // 跨站 iframe 是独立 CDP target，必须把命令发往该 target 的子会话。
     private val childFrames = HashSet<String>()
     private val childSessions = ConcurrentHashMap<String, String>()
-    private val backendSessions = ConcurrentHashMap<Int, String>()
 
     suspend fun read(page: List<ElementFusion.PageNode>, frames: List<Box>,
                      listenerNodes: List<Listener>, viewport: Box): Snapshot? {
@@ -99,9 +98,10 @@ class ElementProbe(private val session: CdpSession) {
         val axExtras = wanted.map { c ->
             async {
                 val id = c.node.backendId ?: return@async null
-                val placed = place(id, ElementFusion.subtreeIds(ax, c.node), c.clip, c.ownerId, viewport)
+                val sid = childSessions[c.node.frameId]
+                val placed = place(id, ElementFusion.subtreeIds(ax, c.node), c.clip, c.ownerId, viewport, sid)
                     ?: return@async null
-                val details = details(id)
+                val details = details(id, sid)
                 Extra(
                     id, c.node.frameId, c.node.order,
                     if (details.second == "password") "密码框" else ElementFusion.kindFor(c.node.role) ?: return@async null,
@@ -228,9 +228,7 @@ class ElementProbe(private val session: CdpSession) {
         val sid = if (child) attachFrame(frame) ?: return@runCatching emptyList() else null
         val params = buildJsonObject { if (!child) put("frameId", frame) }
         val nodes = session.send("Accessibility.getFullAXTree", params, sid, CALL_MS)["nodes"] as? JsonArray
-        val parsed = parseAx(nodes.orEmpty().mapNotNull { it as? JsonObject }, frame)
-        if (sid != null) parsed.forEach { it.backendId?.let { backend -> backendSessions[backend] = sid } }
-        parsed
+        parseAx(nodes.orEmpty().mapNotNull { it as? JsonObject }, frame)
     }.getOrDefault(emptyList())
 
     private suspend fun listens(oid: String): Boolean = runCatching {
@@ -239,51 +237,54 @@ class ElementProbe(private val session: CdpSession) {
         a.orEmpty().any { (it as? JsonObject)?.str("type") in POINTER_EVENTS }
     }.getOrDefault(false)
 
-    private suspend fun details(backend: Int): Pair<String, String> {
+    private suspend fun details(backend: Int, sid: String?): Pair<String, String> {
         val node = runCatching {
             session.send("DOM.describeNode", buildJsonObject { put("backendNodeId", backend) },
-                backendSessions[backend], CALL_MS)["node"] as? JsonObject
+                sid, CALL_MS)["node"] as? JsonObject
         }.getOrNull() ?: return "" to ""
         val attrs = (node["attributes"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
         val attrMap = attrs.chunked(2).filter { it.size == 2 }.associate { it[0] to it[1] }
         return node.str("nodeName").orEmpty().lowercase() to attrMap["type"].orEmpty().lowercase()
     }
 
-    private suspend fun box(backend: Int, content: Boolean = false): Box? = runCatching {
+    private suspend fun box(backend: Int, content: Boolean = false, sid: String? = null): Box? = runCatching {
         val model = session.send("DOM.getBoxModel", buildJsonObject {
             put("backendNodeId", backend)
-        }, backendSessions[backend], CALL_MS)["model"] as? JsonObject
+        }, sid, CALL_MS)["model"] as? JsonObject
         quad(model?.get(if (content) "content" else "border") as? JsonArray)
     }.getOrNull()
 
     suspend fun locate(backend: Int, owner: Int?, viewport: Box,
                        frame: String? = null, hits: Set<Int> = setOf(backend)): Placed? =
         withTimeoutOrNull(3_000) {
-            if (owner != null && !frame.isNullOrBlank()) {
-                attachFrame(frame)?.let { backendSessions[backend] = it }
-            }
+            val sid = if (owner != null && !frame.isNullOrBlank()) attachFrame(frame) else null
             runCatching { session.send("DOM.scrollIntoViewIfNeeded",
-                buildJsonObject { put("backendNodeId", backend) }, backendSessions[backend], 1_000) }
-            // 滚动后重新取所属 iframe 的可见区域，旧快照的框可能已移位。
-            place(backend, hits, owner?.let { box(it, content = true) }, owner, viewport)
+                buildJsonObject { put("backendNodeId", backend) }, sid, 1_000) }
+            // 父框架和子渲染器可能分配相同的 backendNodeId；父 iframe 始终从根会话读。
+            val clip = if (owner == null) null else box(owner, content = true)
+                ?: return@withTimeoutOrNull null
+            place(backend, hits, clip, owner, viewport, sid)
         }
 
     /** 尝试顶层坐标；部分 WebView 把子框架的 BoxModel 坐标算在框架内，再加上框架偏移重试。 */
-    private suspend fun place(backend: Int, hits: Set<Int>, clip: Box?, owner: Int?, viewport: Box): Placed? {
-        val raw = box(backend) ?: return null
-        val child = backendSessions[backend]
+    private suspend fun place(backend: Int, hits: Set<Int>, clip: Box?, owner: Int?,
+                              viewport: Box, child: String? = null): Placed? {
+        val raw = box(backend, sid = child) ?: return null
+        fun clipped(rect: Box): Box? {
+            val visible = rect.intersect(viewport) ?: return null
+            return if (clip == null) visible else visible.intersect(clip)
+        }
         if (child != null && owner != null) {
-            // 在 iframe 子进程验证命中，再把局部坐标换到主页面。
-            val localHit = hitAt(raw.x, raw.y, child)
-            if (localHit !in hits) return null
             val frame = box(owner, content = true) ?: return null
             val shifted = Box(raw.l + frame.l, raw.t + frame.t, raw.r + frame.l, raw.b + frame.t)
-            val visible = shifted.intersect(viewport)?.let { clip?.let(it::intersect) ?: it } ?: return null
+            val visible = clipped(shifted) ?: return null
+            // 验证真正派发的裁剪中心，而非裁剪前另一个点。
             val hit = hitAt(visible.x, visible.y)
-            return if (hit == owner) Placed(shifted, visible.x, visible.y, hit) else null
+            if (hit != owner || hitAt(visible.x - frame.l, visible.y - frame.t, child) !in hits) return null
+            return Placed(shifted, visible.x, visible.y, hit)
         }
         suspend fun trial(rect: Box): Placed? {
-            val visible = rect.intersect(viewport)?.let { clip?.let(it::intersect) ?: it } ?: return null
+            val visible = clipped(rect) ?: return null
             val hit = hitAt(visible.x, visible.y)
             return Placed(rect, visible.x, visible.y, hit)
         }
