@@ -65,7 +65,7 @@ internal fun DailyRecapBody(
     val colors = MaterialTheme.colorScheme
     val clock = remember(recap?.at) { SimpleDateFormat("HH:mm", Locale.CHINA) }
     fun time(at: Long) = clock.format(Date(at))
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = listGutter)) {
         RecapHeader("今日回顾", "返回任务中心", onBack, onRefresh.takeIf { recap != null }, onDismiss)
         if (recap == null) {
             Text("正在汇总本机记录…", Modifier.padding(vertical = 32.dp), color = colors.onSurfaceVariant)
@@ -126,7 +126,7 @@ internal fun DailyRecapBody(
 private fun RecapHeader(title: String, backLabel: String, back: (() -> Unit)?, refresh: (() -> Unit)?, close: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (back != null) IconButton(onClick = back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, backLabel) }
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
         IconButton(onClick = { refresh?.invoke() }, enabled = refresh != null) { Icon(Icons.Default.Refresh, "刷新$title") }
         IconButton(onClick = close) { Icon(Icons.Default.Close, "关闭$title") }
     }
@@ -160,7 +160,7 @@ private fun RecapFiles(recap: DailyRecap, latest: () -> UiState, onOpen: (String
             ChatJump.target = ref.chatId to ref.messageId
         }
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp)) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = listGutter)) {
         val all = files
         RecapHeader("今日文件", "返回今日回顾", onBack, onRefresh.takeIf { all != null }, onDismiss)
         if (all == null) {
@@ -174,7 +174,7 @@ private fun RecapFiles(recap: DailyRecap, latest: () -> UiState, onOpen: (String
                 file.name.contains(q, true) || titles[ref.chatId].orEmpty().contains(q, true)
             }
         }
-        LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(contentPadding = PaddingValues(top = 8.dp, bottom = 28.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             items(shown, key = { it.first.fileId }) { (ref, file) ->
                 val kind = FileLibrary.kindOf(file.name)
                 val (icon, hue) = when (kind) {
@@ -188,12 +188,12 @@ private fun RecapFiles(recap: DailyRecap, latest: () -> UiState, onOpen: (String
                 Column(Modifier.fillMaxWidth().clip(Radii.l).background(raisedColor)) {
                     TaskCard(icon, hue, info.joinToString(" · "), file.name, "", "打开文件") { visit(ref, file, source = false) }
                     val colors = MaterialTheme.colorScheme
-                    Spacer(Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(1.dp).background(colors.outlineVariant.copy(alpha = 0.5f)))
+                    Spacer(Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(0.5.dp).background(colors.outlineVariant))
                     Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "回到${file.name}的原回答") {
                         visit(ref, file, source = true)
                     }.heightIn(min = 48.dp).padding(start = 16.dp, end = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(titles[ref.chatId].orEmpty(), Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
                         Text("原回答", Modifier.padding(start = 8.dp), style = MaterialTheme.typography.labelLarge, color = colors.primary)
                         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = colors.primary)
                     }

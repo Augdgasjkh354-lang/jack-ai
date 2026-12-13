@@ -170,7 +170,7 @@ fun SettingsScreen(
                 .imePadding()
                 .verticalScroll(if (page == null) homeScroll else pageScroll)
                 .padding(padding)
-                .padding(16.dp),
+                .padding(horizontal = if (page == null) listGutter else 16.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             // 大标题：往下翻时淡出、轻轻往上收，顶栏里的小标题接着淡出来
@@ -838,27 +838,32 @@ private fun SettingsGroup(order: Int = 0, title: String, entries: List<SettingsE
     val colors = MaterialTheme.colorScheme
     // 设置首页的几组一组接一组浮上来
     Column(Modifier.fillMaxWidth().appear(order, rise = 8)) {
-        Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
-            color = colors.onSurfaceVariant, modifier = Modifier.padding(start = 16.dp, bottom = 8.dp))
+        ListGroupHeading(title, Modifier.padding(start = 4.dp, bottom = 8.dp))
         androidx.compose.material3.Surface(shape = Radii.l, color = plainCard, modifier = Modifier.fillMaxWidth()) {
             androidx.compose.foundation.layout.BoxWithConstraints {
-                val valueMax = maxWidth * 0.42f
+                val compact = maxWidth < 340.dp * androidx.compose.ui.platform.LocalDensity.current.fontScale
+                val valueMax = maxWidth * 0.34f
                 Column {
                     entries.forEachIndexed { i, e ->
-                        // 细线从文字起头：左边距 16 + 图标 22 + 间距 14
-                        if (i > 0) androidx.compose.material3.HorizontalDivider(Modifier.padding(start = 52.dp), thickness = 0.5.dp,
+                        // 细线从文字起头：左边距 16 + 图标 36 + 间距 12
+                        if (i > 0) androidx.compose.material3.HorizontalDivider(Modifier.padding(start = 64.dp), thickness = 0.5.dp,
                             color = colors.outlineVariant)
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.fillMaxWidth().clickable(onClick = e.onClick).heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 11.dp),
+                            modifier = Modifier.fillMaxWidth().clickable(onClick = e.onClick).heightIn(min = 52.dp).padding(horizontal = 16.dp, vertical = 8.dp),
                         ) {
-                            Icon(e.icon, null, Modifier.size(22.dp), tint = colors.onSurface)
-                            Spacer(Modifier.size(14.dp))
-                            Text(e.title, style = MaterialTheme.typography.bodyLarge, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            e.value?.takeIf { it.isNotBlank() }?.let {
-                                Text(it, style = MaterialTheme.typography.bodyMedium, color = if (e.warn) colors.error else colors.onSurfaceVariant,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp).widthIn(max = valueMax))
+                            ListGlyph(e.icon)
+                            Spacer(Modifier.size(12.dp))
+                            val value = e.value?.takeIf { it.isNotBlank() }
+                            val stack = compact || e.warn
+                            val tint = if (e.warn) colors.error else colors.onSurfaceVariant
+                            Column(Modifier.weight(1f)) {
+                                Text(e.title, style = MaterialTheme.typography.bodyLarge)
+                                if (stack && value != null) Text(value, style = MaterialTheme.typography.bodyMedium,
+                                    color = tint, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             }
+                            if (!stack && value != null) Text(value, style = MaterialTheme.typography.bodyMedium, color = tint,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(start = 12.dp).widthIn(max = valueMax))
                             Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.padding(start = 4.dp).size(18.dp), tint = colors.outline)
                         }
                     }

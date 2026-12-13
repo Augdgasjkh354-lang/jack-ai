@@ -2,15 +2,12 @@ package com.jack.ai.ui
 
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.background
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -23,7 +20,6 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -49,7 +45,7 @@ import java.util.Locale
 private data class LibraryItem(val file: File, val title: String, val game: Boolean, val opened: Long)
 
 /** 最近打开的排在前面，区分工作区原件与独立副本。 */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit = {}, onTogglePage: (File) -> Unit = {}, onDevelop: (com.jack.ai.data.AppStudio) -> Unit = {}) {
     val ctx = LocalContext.current
@@ -122,18 +118,18 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
     ) { padding ->
         LazyColumn(
             Modifier.padding(padding).fillMaxSize(),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(horizontal = listGutter, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("点应用旁的 ⋮ 保存独立副本，删除原对话后仍可使用。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Row {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         Button(onClick = { creating = true }, enabled = !busy) { Text("新建应用") }
                         TextButton(onClick = { install { MiniApps.ledger(ctx) } }, enabled = !busy) { Text("新建账本") }
                         TextButton(onClick = { picker.launch(arrayOf("application/zip", "application/x-zip-compressed")) }, enabled = !busy) { Text("导入 ZIP") }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("全部", "独立应用", "游戏").forEachIndexed { index, label ->
                             androidx.compose.material3.FilterChip(selected = filter == index, onClick = { filter = index }, label = { Text(label) })
                         }
@@ -144,7 +140,7 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                 item {
                     Text(
                         "还没有小工具。在聊天里说“做一个能调参数的贷款计算器”试试。",
-                        color = MaterialTheme.colorScheme.outline,
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -157,14 +153,11 @@ fun AppsScreen(state: UiState, onBack: () -> Unit, onOpenChat: (String) -> Unit 
                 ToolCard(onClick = { open = AppLaunch(f, it) }, tint = if (details.getValue(f).game) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary) {
                     Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                         val item = details.getValue(f)
-                        val color = if (item.game) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.secondaryContainer
-                        Box(Modifier.size(44.dp).background(color, RoundedCornerShape(14.dp)), contentAlignment = Alignment.Center) {
-                            Text(if (item.game) "✦" else item.title.take(1), style = MaterialTheme.typography.titleLarge,
-                                color = if (item.game) MaterialTheme.colorScheme.onTertiaryContainer else MaterialTheme.colorScheme.onSecondaryContainer)
-                        }
+                        if (item.game) ListGlyph(AppIcons.Game, MaterialTheme.colorScheme.tertiary)
+                        else ListGlyph(AppIcons.Code)
                         Column(Modifier.weight(1f).padding(start = 12.dp)) {
                             if (f == recent && item.opened > 0) Text("最近使用", color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelMedium)
-                            Text(item.title, style = MaterialTheme.typography.titleSmall)
+                            Text(item.title, style = MaterialTheme.typography.titleMedium)
                             Text(
                                 SimpleDateFormat("M月d日 HH:mm", Locale.CHINA).format(Date(item.opened.takeIf { it > 0 } ?: f.lastModified())) +
                                     from(f).let { if (it.isEmpty()) "" else " · $it" },

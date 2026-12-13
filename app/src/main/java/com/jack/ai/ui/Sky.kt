@@ -11,9 +11,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.graphicsLayer
@@ -27,8 +29,7 @@ import kotlin.math.sin
 
 /**
  * Kavi 的那片天：记忆页是整页的夜空，新对话的空白页顶上也露一角——
- * 右上角一轮光（白天是太阳的暖光，夜里是月光），深色模式下再撒几颗星。
- * 开着「动态特效」时天是活的：一层跟着钟点换颜色的极光慢慢飘、星星一闪一闪、夜里偶尔划过一颗流星。
+ * 首页只有一条跟着时间变色的天幕，星光和流星留给记忆页。
  */
 
 /** 星星的位置是固定的（每次打开一样）：x、y 在 0..1 之间，第三个数是大小，第四个是闪的快慢和起点。 */
@@ -112,18 +113,15 @@ internal fun skyGlow(hour: Int): Long = when (hour) {
     else -> 0xFFF2D38A
 }
 
-/** 这个钟点极光的三种颜色：清晨橙粉金、白天天蓝青金、傍晚紫粉橙、夜里是真极光的绿蓝紫。 */
+/** 冷色弧带随钟点改变色温。暖色只染一侧，不再单独画光球。 */
 internal fun auroraHues(hour: Int): List<Long> = when (hour) {
-    in 5..7 -> listOf(0xFFFF9E6B, 0xFFFF7EB6, 0xFFFFD27A)
-    in 8..16 -> listOf(0xFF5AB8FF, 0xFF7CE0D3, 0xFFFFC857)
-    in 17..19 -> listOf(0xFFB58CFF, 0xFFFF7EB6, 0xFFFF9E6B)
+    in 5..7 -> listOf(0xFF75D8CC, 0xFF8A9DFA, 0xFFE99EBA)
+    in 8..16 -> listOf(0xFF57DBC9, 0xFF638DFC, 0xFFA392FF)
+    in 17..19 -> listOf(0xFF729DF2, 0xFFAC83F0, 0xFFFB8EAD)
     else -> listOf(0xFF4FE0A8, 0xFF5AA8FF, 0xFFAB8CFF)
 }
 
-/**
- * 极光的着色器（AGSL，Android 13 起）：三条波浪形的光带慢慢飘，下沿清楚，往上拖出一片一缕一缕的光帘，越往下越淡。
- * 深色模式光是「加」上去的（像真的发光）；浅色模式是淡淡的一层彩色。
- */
+/** 与静态画法共用同一条弧线，开特效时只有边沿和薄幕轻轻浮动。 */
 private const val AURORA_SRC = """
 uniform float2 iSize;
 uniform float iTime;
@@ -148,40 +146,23 @@ float vnoise(float2 p) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
-float ribbon(float2 uv, float base, float freq, float speed, float phase, float t) {
-    float y = base
-        + 0.06 * sin(uv.x * freq + t * speed + phase)
-        + 0.04 * sin(uv.x * freq * 2.3 - t * speed * 0.7 + phase * 1.9)
-        + 0.06 * (vnoise(float2(uv.x * 2.2 + t * 0.06, phase)) - 0.5);
-    float d = uv.y - y;
-    float core = exp(-d * d * 600.0);
-    float rays = 0.35 + 0.65 * vnoise(float2(uv.x * 22.0 + t * 0.25 + phase * 5.0, t * 0.1 + phase));
-    float curtain = exp(min(d, 0.0) * 4.0) * rays;
-    float above = step(d, 0.0);
-    return mix(core * 0.8, 0.75 * curtain + 0.35 * core, above);
-}
-
 half4 main(float2 fragCoord) {
     float2 uv = fragCoord / iSize;
     float t = iTime;
-    float r1 = ribbon(uv, 0.30, 3.2, 0.32, 0.0, t);
-    float r2 = ribbon(uv, 0.42, 2.4, 0.26, 2.1, t);
-    float r3 = ribbon(uv, 0.22, 4.1, 0.21, 4.3, t);
-    float3 col = c1.rgb * r1 + c2.rgb * r2 + c3.rgb * r3;
-    float sum = r1 + r2 + r3;
-    float fade = 1.0 - smoothstep(0.45, 1.0, uv.y);
-    float a = clamp(sum, 0.0, 1.0) * strength * fade;
-    if (glowMode > 0.5) {
-        float3 glow = clamp(col * strength * fade, 0.0, 1.0);
-        float m = max(glow.r, max(glow.g, glow.b));
-        return half4(half3(glow), half(clamp(max(m, a * 0.5), 0.0, 1.0)));
-    }
-    float3 rgb = col / max(sum, 0.001);
+    float d = length(float2(uv.x - 0.25, uv.y / 1.12 + 0.40));
+    d += 0.028 * sin(uv.x * 5.4 + t * 0.36) + 0.014 * sin(uv.x * 9.0 - t * 0.24);
+    float wave = smoothstep(0.56, 0.92, d) * (1.0 - smoothstep(0.92, 1.18, d));
+    float rays = vnoise(float2(uv.x * 18.0 + t * 0.16, t * 0.08));
+    float band = wave * (0.80 + 0.20 * rays) + 0.12 * (1.0 - smoothstep(0.5, 1.0, d));
+    float3 rgb = mix(c1.rgb, c2.rgb, smoothstep(0.0, 0.42, uv.x));
+    rgb = mix(rgb, c3.rgb, smoothstep(0.42, 1.0, uv.x));
+    rgb += 0.055 * glowMode * wave * wave * (1.0 - rgb);
+    float a = clamp(band, 0.0, 1.0) * strength * (1.0 - smoothstep(0.59, 0.86, uv.y));
     return half4(half3(rgb * a), half(a));
 }
 """
 
-/** 编好的极光着色器；编不了（老系统、测试环境）就是 null，退回画几团飘着的光。 */
+/** 编好的极光着色器；编不了（老系统、测试环境）就是 null，退回静态弧带。 */
 @RequiresApi(33)
 private class AuroraShader {
     val shader = android.graphics.RuntimeShader(AURORA_SRC)
@@ -237,32 +218,27 @@ private object AuroraCache {
     }
 }
 
-/** 没有着色器时的极光：三团颜色的光慢慢绕着飘，叠在一起像流动的晕彩。 */
-private fun DrawScope.drawAuroraBlobs(time: Float, hues: List<Color>, alpha: Float) {
-    val w = size.width
-    val h = size.height
-    hues.forEachIndexed { i, c ->
-        val sp = 0.11f + 0.04f * i
-        val cx = w * (0.25f + 0.3f * i + 0.12f * sin(time * sp + i * 2.1f))
-        val cy = h * (0.22f + 0.06f * i + 0.07f * cos(time * sp * 1.3f + i))
-        val r = w * (0.55f + 0.08f * sin(time * 0.2f + i))
-        // 在平板和横屏上压低光晕，边界自然褪尽，不把整页染上底色。
-        val center = Offset(cx, cy)
-        val light = Brush.radialGradient(listOf(c.copy(alpha = alpha), c.copy(alpha = 0f)), center, r)
-        scale(1f, minOf(1f, h * 0.58f / r), center) { drawCircle(light, r, center) }
-    }
+/**
+ * 用一个横向渐变和一条弧形透明度蒙版合成笔刷，不用离屏图层。
+ * 坐标按画布归一化，横屏、平板和窄屏都保留同一个向右上方扬起的弧度。
+ */
+private fun skyRibbon(hues: List<Color>): Brush {
+    val clamp = android.graphics.Shader.TileMode.CLAMP
+    val tint = android.graphics.LinearGradient(0f, 0f, 1f, 0f,
+        IntArray(3) { hues[it].toArgb() }, floatArrayOf(0f, 0.42f, 1f), clamp)
+    val mask = android.graphics.RadialGradient(0.25f, -0.4f, 1.18f,
+        intArrayOf(0x20000000, 0x24000000, 0x79000000, 0xED000000.toInt(), 0x68000000, 0),
+        floatArrayOf(0f, 0.48f, 0.62f, 0.78f, 0.89f, 1f), clamp)
+    return ShaderBrush(android.graphics.ComposeShader(tint, mask, android.graphics.PorterDuff.Mode.DST_IN))
 }
 
-/**
- * 空白页顶上的那一角天：跟着钟点换颜色的一轮光；深色模式下有星星。
- * 开着特效时：一层极光在飘、光圈微微呼吸、星星闪、夜里偶尔一颗流星；关了就直接显示静止的星光。
- */
+/** 首页天幕，发送时退到顶栏，完成时停止绘制。 */
 @Composable
 internal fun SkyBackdrop(modifier: Modifier, key: Any?, empty: Boolean, streaming: Boolean) {
     // 首次发送沿用同一片极光，收至顶栏。回答结束后移出画布，让绘制时钟停下来。
-    val rich = richFx()
+    val rich = richFx() && !LocalLowRam.current
     val target = if (empty) 1f else if (streaming && rich) 0.42f else 0f
-    val appear = remember { Animatable(if (rich) 0f else target) }
+    val appear = remember { Animatable(if (rich && empty) 0.62f else target) }
     LaunchedEffect(target, rich) {
         if (!rich) {
             appear.snapTo(target)
@@ -271,49 +247,50 @@ internal fun SkyBackdrop(modifier: Modifier, key: Any?, empty: Boolean, streamin
         val duration = when {
             target == 0f -> 720
             !empty -> 480
-            else -> 1400
+            else -> 580
         }
         appear.animateTo(target, tween(duration))
     }
     val visible = remember { androidx.compose.runtime.derivedStateOf { appear.value > 0f } }
     if (!visible.value || (!empty && !rich)) return
     val height = androidx.compose.animation.core.animateFloatAsState(
-        if (empty) 1f else 0.36f, tween(520), label = "skyHeight",
+        if (empty || !rich) 1f else 0.36f, if (rich) tween(420) else androidx.compose.animation.core.snap(), label = "skyHeight",
     )
     val dark = isDarkSurface
-    val ink = MaterialTheme.colorScheme.onSurface
     val hour = remember(key) { Calendar.getInstance().get(Calendar.HOUR_OF_DAY) }
-    val glow = remember(hour) { Color(skyGlow(hour)) }
     val accent = MaterialTheme.colorScheme.primary
     val hues = remember(hour, accent) {
-        // 只让最上方的一缕光呼应主题，保留早晚天色，黑白主题不染色。
         val tinted = accent.red != accent.green || accent.green != accent.blue
         auroraHues(hour).mapIndexed { i, value ->
-            if (tinted && i == 2) androidx.compose.ui.graphics.lerp(Color(value), accent, 0.18f) else Color(value)
+            val hue = Color(value)
+            when {
+                i == 0 -> androidx.compose.ui.graphics.lerp(hue, Color(skyGlow(hour)), 0.08f)
+                i == 2 && tinted -> androidx.compose.ui.graphics.lerp(hue, accent, 0.28f)
+                else -> hue
+            }
         }
     }
     val clock = rememberFxClock(rich)
-    val useShader = rich && !LocalLowRam.current
-    val aurora = remember(useShader) { if (useShader) AuroraCache.get() else null }
+    val aurora = remember(rich) { if (rich) AuroraCache.get() else null }
+    val fallback = remember(hues) { skyRibbon(hues) }
     // 自己一层：每帧只重画这片天，不连带整页
     Canvas(modifier.graphicsLayer {
         transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
         scaleY = height.value
     }) {
-        val a = appear.value
-        val t = if (rich) clock.value else null
-        if (t != null && size.minDimension > 0f) {
-            // 极光：先画，星星和那轮光在它上面
-            // 着色器只能画在硬件加速的画布上：截图、长图这类画到 Bitmap 上的（软件画布）会直接抛错，那时退回画光团
-            val hw = drawContext.canvas.nativeCanvas.isHardwareAccelerated
-            if (hw && Build.VERSION.SDK_INT >= 33 && aurora is AuroraShader &&
-                aurora.set(size.width, size.height, t, hues, (if (dark) 0.62f else 0.36f) * a, glow = dark)) {
-                drawRect(aurora.brush)
-            } else drawAuroraBlobs(t, hues, (if (dark) 0.16f else 0.2f) * a)
+        if (size.minDimension <= 0f) return@Canvas
+        val a = (if (dark) 0.51f else 0.28f) * appear.value
+        val t = clock.value
+        // 软件画布（截图、长图等）绝不能绘制 RuntimeShader。
+        if (Build.VERSION.SDK_INT >= 33 && aurora is AuroraShader &&
+            drawContext.canvas.nativeCanvas.isHardwareAccelerated &&
+            aurora.set(size.width, size.height, t, hues, a, glow = dark)) {
+            drawRect(aurora.brush, size = Size(size.width, size.height * 0.86f))
+        } else {
+            val drift = if (rich) 0.035f * sin(t * 0.36f) else 0f
+            scale(size.width, size.height * (1.12f + drift), Offset.Zero) {
+                drawRect(fallback, size = Size(1f, 0.8f), alpha = a)
+            }
         }
-        val breath = if (t == null) 0f else 0.5f + 0.5f * sin(t * 0.7f)
-        if (dark) drawStars(ink, strength = 0.7f * a, time = t)
-        drawHalo(glow, (if (dark) 0.16f else 0.22f) * a, breath)
-        if (dark && t != null) drawShootingStar(t, ink.copy(alpha = a))
     }
 }

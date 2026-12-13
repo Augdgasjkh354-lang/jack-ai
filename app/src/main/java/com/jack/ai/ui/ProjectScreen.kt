@@ -141,7 +141,9 @@ fun ProjectScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(project.iconOrDefault(), fontSize = 20.sp)
                             Spacer(Modifier.size(8.dp))
-                            Text(project.name + if (project.isolated) " 🔒" else "", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(project.name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (project.isolated) Icon(AppIcons.Lock, "仅项目记忆", Modifier.padding(start = 8.dp).size(20.dp),
+                                tint = colors.onSurfaceVariant)
                         }
                     },
                     navigationIcon = { CircleIconButton(Icons.AutoMirrored.Filled.ArrowBack, "返回", Modifier.padding(start = 12.dp, end = 4.dp), onClick = onBack) },
@@ -158,7 +160,7 @@ fun ProjectScreen(
                     },
                 )
                 // 聊天 / 资料 / 记忆：一条玻璃胶囊，选中的那块底滑着跟过去
-                GlassTabs(ProjectTab.entries.map { it.label }, tab.ordinal, Modifier.padding(horizontal = 16.dp).padding(bottom = 8.dp).tourTarget("p-tabs")) { tab = ProjectTab.entries[it] }
+                GlassTabs(ProjectTab.entries.map { it.label }, tab.ordinal, Modifier.padding(horizontal = listGutter).padding(bottom = 8.dp).tourTarget("p-tabs")) { tab = ProjectTab.entries[it] }
             }
         },
         bottomBar = {
@@ -334,17 +336,17 @@ private fun ProjectSources(vm: ChatViewModel, state: UiState, project: Project, 
     if (project.files.isEmpty()) Box(Modifier.padding(bars)) {
         EmptyHint("给 Kavi 更多背景资料", "加上文件或一段文字（资料、设定、参考文章），项目里的每个对话都能用；太长的会在需要时搜着看。", addButton)
     } else LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(
-        start = 16.dp, end = 16.dp, top = bars.calculateTopPadding() + 12.dp, bottom = bars.calculateBottomPadding() + 16.dp),
+        start = listGutter, end = listGutter, top = bars.calculateTopPadding() + 12.dp, bottom = bars.calculateBottomPadding() + 16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         items(project.files, key = { it.id }) { f ->
             // 点一下看里面写了什么
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.animateItem().fillMaxWidth().glass(Radii.m).clip(Radii.m)
-                .clickable { viewing = f }.padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp)) {
-                Icon(AppIcons.File, null, Modifier.size(20.dp), tint = colors.primary)
-                Spacer(Modifier.size(10.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.animateItem().fillMaxWidth().clip(Radii.l).background(plainCard)
+                .clickable { viewing = f }.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
+                ListGlyph(AppIcons.File)
+                Spacer(Modifier.size(12.dp))
                 Column(Modifier.weight(1f)) {
-                    Text(f.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${f.text.length} 字", style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+                    Text(f.name, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("${f.text.length} 字", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
                 IconButton(onClick = {
                     vm.saveProject(project.copy(files = project.files.filterNot { it.id == f.id }))
@@ -434,12 +436,12 @@ internal fun ProjectMemoryTab(vm: ChatViewModel, project: Project, chats: List<C
     }
     val entries = notes.orEmpty()
     val groups = entries.filter { it.matches(query.trim(), project.id, chats) }.groupBy { ChatMemory.sectionOf(it.text) ?: "其他" }
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 16.dp, end = 16.dp,
+    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = listGutter, end = listGutter,
         top = bars.calculateTopPadding() + 12.dp, bottom = bars.calculateBottomPadding() + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Icon(if (project.isolated) AppIcons.Lock else AppIcons.Brain, null, Modifier.size(22.dp), tint = colors.primary)
+                ListGlyph(if (project.isolated) AppIcons.Lock else AppIcons.Brain)
                 Column {
                     Text("本项目共享 · ${entries.size} 条记忆", style = MaterialTheme.typography.titleSmall)
                     Text(if (project.isolated) "仅项目模式，不读写全局记忆。" else "保存在项目记忆.md。对话可另用全局记忆。",

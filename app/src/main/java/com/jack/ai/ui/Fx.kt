@@ -411,7 +411,7 @@ fun Modifier.drawerDepth(state: androidx.compose.material3.DrawerState): Modifie
     val corner = with(d) { 24.dp.toPx() }
     val maxWidth = with(d) { androidx.compose.material3.DrawerDefaults.MaximumDrawerWidth.roundToPx().toFloat() }
     // 只有真的拉开才创建模糊，最多缓存 8 档。关闭时不保留缩放和偏移。
-    val effects = remember(d) { arrayOfNulls<BlurEffect>(8) }
+    val effects = if (Build.VERSION.SDK_INT >= 31 && !LocalLowRam.current) remember(d) { arrayOfNulls<BlurEffect>(8) } else null
     graphicsLayer {
         val off = state.currentOffset
         val width = minOf(size.width, maxWidth)
@@ -421,7 +421,7 @@ fun Modifier.drawerDepth(state: androidx.compose.material3.DrawerState): Modifie
         clip = p > 0.005f
         if (clip) shape = androidx.compose.foundation.shape.RoundedCornerShape(corner * p)
         val step = (8 * p).roundToInt()
-        renderEffect = if (Build.VERSION.SDK_INT >= 31 && step > 0) {
+        renderEffect = if (effects != null && step > 0) {
             val r = step.dp.toPx()
             effects[step - 1] ?: BlurEffect(r, r, TileMode.Clamp).also { effects[step - 1] = it }
         } else null

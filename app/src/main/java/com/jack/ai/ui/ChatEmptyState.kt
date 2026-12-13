@@ -170,6 +170,7 @@ internal fun EmptyState(
     onOpenGuide: () -> Unit = {},
     tasks: TaskOverview? = null,
     onOpenTasks: () -> Unit = {},
+    compact: Boolean = false,
 ) {
     val project = state.project(state.currentProjectId)
     val colors = MaterialTheme.colorScheme
@@ -180,52 +181,55 @@ internal fun EmptyState(
     Column(
         Modifier.fillMaxSize()
             .graphicsLayer { alpha = enter.value; translationY = (1f - enter.value) * 24.dp.toPx() }
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(horizontal = if (compact) 16.dp else 20.dp, vertical = if (compact) 8.dp else 16.dp),
     ) {
-        // 靠左的一句大问候，下面一行小字；入口是不带框的几行，沉在底部、离输入框近，单手好点。
-        // 问候不顶在最上面：上面留出一截（剩余空白的三成），中间不至于空一大片
-        Spacer(Modifier.height(40.dp))
-        Spacer(Modifier.weight(0.3f))
-        val name = state.settings.userName.trim()
-        Text(
-            greeting() + if (name.isNotEmpty()) "，$name" else "",
-            style = MaterialTheme.typography.headlineLarge,
-            fontWeight = FontWeight.Bold,
-            // 一道软边的幕从左往右拉开露出问候，拉完一道虹彩的光从字上掠过
-            modifier = Modifier.padding(horizontal = 4.dp).wipeIn(conv?.id),
-        )
-        Spacer(Modifier.height(8.dp))
-        // 「今天还有 2 个提醒」点一下就去看是哪两个
-        val today = if (project == null) todayLine(state.routines) else null
-        Text(
-            if (project != null) "在项目「${project.name}」里，想做点什么？"
-            else today?.let { "$it ›" } ?: "今天想聊点什么？",
-            style = MaterialTheme.typography.bodyLarge,
-            color = colors.onSurfaceVariant,
-            modifier = (if (today != null) Modifier.clip(Radii.s).clickable(onClickLabel = "看提醒和任务", onClick = onOpenRoutines) else Modifier)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-        )
-        // Chat 还是 Work：发第一条消息前选，之后这个对话一直是这个模式
-        val work = conv?.work ?: state.draftWork
-        Spacer(Modifier.height(16.dp))
-        GlassTabs(listOf("Chat", "Work"), if (work) 1 else 0, Modifier.widthIn(max = 220.dp)) { i -> vm.setDraftWork(i == 1) }
-        Text(
-            if (work) "交给 Kavi 自己做完的大活：调研、整理资料、批量处理、操作手机，可以做很久，断了会接着做"
-            else "聊天、提问、写东西、做个文件；要做很久的事 Kavi 会问你要不要交给 Work",
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
-        )
-        if (tasks != null) {
+        // 问候贴近上方的极光。键盘、横屏、大字挤满时这组可以滚动，模式不会被裁掉。
+        Spacer(Modifier.weight(0.28f))
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+            val name = state.settings.userName.trim()
+            Text(
+                greeting() + if (name.isNotEmpty()) "，$name" else "",
+                style = MaterialTheme.typography.headlineLarge.copy(fontSize = 32.sp, lineHeight = 40.sp),
+                color = colors.onSurface,
+                maxLines = 2, overflow = TextOverflow.Ellipsis,
+                fontWeight = FontWeight.Bold,
+                // 一道软边的幕从左往右拉开露出问候，拉完一道虹彩的光从字上掠过
+                modifier = Modifier.padding(horizontal = 4.dp).wipeIn(conv?.id),
+            )
             Spacer(Modifier.height(8.dp))
-            TaskPill(tasks, compact = false, onOpen = onOpenTasks)
+            // 「今天还有 2 个提醒」点一下就去看是哪两个
+            val today = if (project == null) todayLine(state.routines) else null
+            Text(
+                if (project != null) "在项目「${project.name}」里，想做点什么？"
+                else today?.let { "$it ›" } ?: "今天想聊点什么？",
+                style = MaterialTheme.typography.bodyLarge,
+                color = colors.onSurfaceVariant,
+                modifier = (if (today != null) Modifier.clip(Radii.s).clickable(onClickLabel = "看提醒和任务", onClick = onOpenRoutines) else Modifier)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            )
+            // Chat 还是 Work：发第一条消息前选，之后这个对话一直是这个模式
+            val work = conv?.work ?: state.draftWork
+            Spacer(Modifier.height(if (compact) 12.dp else 20.dp))
+            GlassTabs(listOf("Chat", "Work"), if (work) 1 else 0, Modifier.widthIn(max = 212.dp)) { i -> vm.setDraftWork(i == 1) }
+            // 横屏或键盘挤占高度时先留给模式和输入，不露一截被裁的说明。
+            if (!compact) Text(
+                if (work) "调研、整理资料、批量处理或操作手机。长任务中断后可以接着做。"
+                else "聊天、提问、写东西或做文件。遇到长任务，Kavi 会先问你要不要交给 Work。",
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.widthIn(max = 360.dp).padding(horizontal = 4.dp, vertical = 8.dp),
+            )
+            if (tasks != null) {
+                Spacer(Modifier.height(8.dp))
+                TaskPill(tasks, compact = false, onOpen = onOpenTasks)
+            }
+            // 新手任务：做到哪了、下一步做什么，点开看全部阶段（项目里不显示）
+            if (project == null) {
+                Spacer(Modifier.height(16.dp))
+                GuideCard(state, onOpenGuide)
+            }
         }
-        // 新手任务：做到哪了、下一步做什么，点开看全部阶段（项目里不显示）
-        if (project == null) {
-            Spacer(Modifier.height(16.dp))
-            GuideCard(state, onOpenGuide)
-        }
-        Spacer(Modifier.weight(0.7f))
+        Spacer(Modifier.weight(0.72f))
         // 一大堆建议像弹幕一样从右往左慢慢飘，点哪条就把哪条填进输入框
         if (state.settings.bizStarts) {
             androidx.compose.runtime.key(conv?.id) {
@@ -254,8 +258,8 @@ internal fun EmptyState(
     }
 }
 
-private val laneGap = 12.dp
-private val chipPadding = 8.dp
+private val laneGap = 8.dp
+private val chipPadding = 10.dp
 
 /** 把建议打乱、轮流分到几条弹幕轨道上；[seed] 一样排法就一样（换个新对话换一种）。 */
 internal fun danmakuLanes(
@@ -307,7 +311,8 @@ private fun DanmakuLane(
     held: () -> Boolean,
     onPick: (com.jack.ai.data.BizStarts.Start) -> Unit,
 ) {
-    if (still) {
+    // 单条不铺两遍：短标题会在同一屏重复露出，长标题仍能手动滑动。
+    if (still || items.size == 1) {
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp)) {
             items.forEach { DanmakuChip(it, 12.dp, onPick) }
         }
@@ -397,15 +402,23 @@ private fun DanmakuChip(b: com.jack.ai.data.BizStarts.Start, gap: androidx.compo
     val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     val haptics = rememberHaptics()
     val colors = MaterialTheme.colorScheme
-    Text(
-        b.title,
-        style = MaterialTheme.typography.bodyMedium,
-        color = colors.onSurface.copy(alpha = 0.78f),
-        maxLines = 1, softWrap = false,
-        modifier = Modifier.padding(end = gap).pressScale(press, 0.94f).clip(CircleShape)
-            .background(colors.onSurface.copy(alpha = if (isDarkSurface) 0.08f else 0.045f))
-            .border(0.5.dp, colors.onSurface.copy(alpha = 0.08f), CircleShape)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.padding(end = gap).pressScale(press, 0.96f).clip(CircleShape)
+            .background(colors.surfaceContainerHigh.copy(alpha = 0.84f))
+            .border(0.8.dp, colors.onSurface.copy(alpha = 0.12f), CircleShape)
             .clickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current) { haptics.tick(); onPick(b) }
             .padding(horizontal = 14.dp, vertical = chipPadding),
-    )
+    ) {
+        val icon = when (b.key) {
+            "reply", "live", "moments" -> AppIcons.Chat
+            "poster" -> AppIcons.Image
+            "quote", "ppt", "intro" -> AppIcons.File
+            "compete" -> AppIcons.Globe
+            else -> AppIcons.NewChat
+        }
+        Icon(icon, null, Modifier.size(16.dp), tint = colors.primary)
+        Text(b.title, style = MaterialTheme.typography.bodyMedium, color = colors.onSurface, maxLines = 1, softWrap = false)
+    }
 }

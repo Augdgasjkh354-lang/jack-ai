@@ -240,14 +240,7 @@ internal fun ChatScreen(
     }
     var memoryOf by remember { mutableStateOf<Conversation?>(null) }
     val bg = MaterialTheme.colorScheme.background
-    // 眼前这个对话答完了：轻轻震一下（换对话引起的变化不算）
-    val haptics = rememberHaptics()
-    var wasStreaming by remember { mutableStateOf(conv?.id to state.streamingHere) }
-    LaunchedEffect(conv?.id, state.streamingHere) {
-        val (id, on) = wasStreaming
-        if (id == conv?.id && on && !state.streamingHere) haptics.done()
-        wasStreaming = conv?.id to state.streamingHere
-    }
+    // 停止、网络错误也会结束流式状态，不把它们当成成功来震动。收尾反馈放在消息本身。
     // 分享进来或语音识别的文字，接到输入框后面
     LaunchedEffect(state.incomingText) {
         state.incomingText?.let { t ->
@@ -417,7 +410,8 @@ internal fun ChatScreen(
                             val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
                             EmptyState(vm, state, conv, onOpenMemory,
                                 onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
-                                onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                                onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks,
+                                compact = maxHeight < 260.dp * density.fontScale.coerceAtLeast(1f))
                         }
                     } else {
                         MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
@@ -566,24 +560,25 @@ private fun ModelPicker(title: String, settings: Settings, projectName: String?,
     Box {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
-            modifier = Modifier.pressScale(press, 0.95f).heightIn(min = 42.dp).glass(CircleShape)
+            modifier = Modifier.pressScale(press, 0.95f).heightIn(min = 48.dp).glass(CircleShape)
                 .clickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current) { open = true }
-                .padding(horizontal = 18.dp, vertical = 4.dp),
+                .padding(horizontal = 16.dp, vertical = 4.dp),
             verticalArrangement = Arrangement.Center,
         ) {
             // 标题（第一轮答完自动起名）和模型名换了：淡入淡出换过去，胶囊宽度跟着平滑变
             androidx.compose.animation.AnimatedContent(title, modifier = Modifier.animateContentSize(Springs.defaultSpatial()),
                 transitionSpec = { fadeIn(Springs.defaultEffects()) togetherWith fadeOut(Springs.fastEffects()) }, label = "title") { t ->
-                Text(t, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall,
+                Text(t, color = colors.onSurface, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall,
                     modifier = Modifier.widthIn(max = 150.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 androidx.compose.animation.AnimatedContent((projectName?.let { "$it · " } ?: "") + modelLabel(model),
+                    modifier = Modifier.weight(1f, fill = false),
                     transitionSpec = { fadeIn(Springs.defaultEffects()) togetherWith fadeOut(Springs.fastEffects()) }, label = "model") { label ->
                     Text(
                         label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = androidx.compose.ui.graphics.lerp(colors.onSurfaceVariant, colors.onSurface, 0.32f),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 136.dp),
