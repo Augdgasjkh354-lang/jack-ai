@@ -170,6 +170,7 @@ internal fun EmptyState(
     onOpenGuide: () -> Unit = {},
     tasks: TaskOverview? = null,
     onOpenTasks: () -> Unit = {},
+    compact: Boolean = false,
 ) {
     val project = state.project(state.currentProjectId)
     val colors = MaterialTheme.colorScheme
@@ -180,7 +181,7 @@ internal fun EmptyState(
     Column(
         Modifier.fillMaxSize()
             .graphicsLayer { alpha = enter.value; translationY = (1f - enter.value) * 24.dp.toPx() }
-            .padding(horizontal = 20.dp, vertical = 16.dp),
+            .padding(horizontal = if (compact) 16.dp else 20.dp, vertical = if (compact) 8.dp else 16.dp),
     ) {
         // 问候贴近上方的极光。键盘、横屏、大字挤满时这组可以滚动，模式不会被裁掉。
         Spacer(Modifier.weight(0.28f))
@@ -208,9 +209,10 @@ internal fun EmptyState(
             )
             // Chat 还是 Work：发第一条消息前选，之后这个对话一直是这个模式
             val work = conv?.work ?: state.draftWork
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(if (compact) 12.dp else 20.dp))
             GlassTabs(listOf("Chat", "Work"), if (work) 1 else 0, Modifier.widthIn(max = 212.dp)) { i -> vm.setDraftWork(i == 1) }
-            Text(
+            // 横屏或键盘挤占高度时先留给模式和输入，不露一截被裁的说明。
+            if (!compact) Text(
                 if (work) "调研、整理资料、批量处理或操作手机。长任务中断后可以接着做。"
                 else "聊天、提问、写东西或做文件。遇到长任务，Kavi 会先问你要不要交给 Work。",
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),

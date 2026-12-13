@@ -410,7 +410,8 @@ internal fun ChatScreen(
                             val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
                             EmptyState(vm, state, conv, onOpenMemory,
                                 onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
-                                onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                                onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks,
+                                compact = maxHeight < 260.dp * density.fontScale.coerceAtLeast(1f))
                         }
                     } else {
                         MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
