@@ -229,6 +229,20 @@ internal fun splitBlocks(md: String): List<String> = buildList {
     scanBlocks(md, 0) { block, _ -> add(block) }
 }
 
+private object PlainMd {
+    val heading = Regex("^(\\s*)#{1,6}\\s+")
+    val quote = Regex("^(\\s*)>\\s?")
+    val task = Regex("^(\\s*)[-*+]\\s+\\[( |x|X)]\\s+")
+    val bullet = Regex("^(\\s*)[-*+]\\s+")
+    val image = Regex("!\\[([^\\]]*)]\\([^)]*\\)")
+    val link = Regex("\\[([^\\]]+)]\\(([^)\\s]+)[^)]*\\)")
+    val bold = Regex("(\\*\\*|__)(.+?)\\1")
+    val strike = Regex("~~(.+?)~~")
+    val italic = Regex("(?<![\\w*])\\*(?!\\s)(.+?)(?<!\\s)\\*(?![\\w*])")
+    val code = Regex("`([^`]+)`")
+    val blankLines = Regex("\\n{3,}")
+}
+
 /**
  * 回答去掉 Markdown 符号后的纯文字，贴到微信、短信里不带一堆「**」「##」「|」。
  * 代码块留里面的代码（去掉 ``` 那两行），链接留文字和网址，列表换成「• 」，表格一行一行用空格隔开。
@@ -236,33 +250,35 @@ internal fun splitBlocks(md: String): List<String> = buildList {
 internal fun markdownToPlain(md: String): String {
     val out = mutableListOf<String>()
     var fence = false
-    for (raw in md.lines()) {
+    for (raw in md.lineSequence()) {
         val line = raw.trimEnd()
         if (line.trimStart().startsWith("```")) { fence = !fence; continue }
         if (fence) { out += raw; continue }
+        // 没有任何标记的普通正文不必逐条跑正则。
+        if (line.none { it in "#>+-*_~`[|" }) { out += line; continue }
         // 表格分隔行（|---|:--:|）不要
-        if (Regex("^\\s*\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)*\\|?\\s*$").matches(line)) continue
+        if (MD_TABLE_SEPARATOR.matches(line)) continue
         // 分割线
-        if (Regex("^\\s*([-*_])(\\s*\\1){2,}\\s*$").matches(line)) continue
+        if (MD_RULE.matches(line)) continue
         var t = line
         // 表格行：| a | b | → a  b
         if (t.trimStart().startsWith("|") && t.trimEnd().endsWith("|") && t.count { it == '|' } >= 2) {
             t = t.trim().removePrefix("|").removeSuffix("|").split("|").joinToString("  ") { it.trim() }
         }
-        t = t.replace(Regex("^(\\s*)#{1,6}\\s+"), "$1")            // 标题
-            .replace(Regex("^(\\s*)>\\s?"), "$1")                  // 引用
-            .replace(Regex("^(\\s*)[-*+]\\s+\\[( |x|X)]\\s+"), "$1• ") // 任务列表
-            .replace(Regex("^(\\s*)[-*+]\\s+"), "$1• ")            // 无序列表
-            .replace(Regex("!\\[([^\\]]*)]\\([^)]*\\)"), "$1")      // 图片
-            .replace(Regex("\\[([^\\]]+)]\\(([^)\\s]+)[^)]*\\)")) { m ->
+        t = t.replace(PlainMd.heading, "$1") // 标题
+            .replace(PlainMd.quote, "$1") // 引用
+            .replace(PlainMd.task, "$1• ") // 任务列表
+            .replace(PlainMd.bullet, "$1• ") // 无序列表
+            .replace(PlainMd.image, "$1") // 图片
+            .replace(PlainMd.link) { m ->
                 val (text, url) = m.destructured
                 if (text == url) url else "$text（$url）"
             }
-            .replace(Regex("(\\*\\*|__)(.+?)\\1"), "$2")            // 粗体
-            .replace(Regex("~~(.+?)~~"), "$1")                       // 删除线
-            .replace(Regex("(?<![\\w*])\\*(?!\\s)(.+?)(?<!\\s)\\*(?![\\w*])"), "$1") // 斜体
-            .replace(Regex("`([^`]+)`"), "$1")                       // 行内代码
+            .replace(PlainMd.bold, "$2") // 粗体
+            .replace(PlainMd.strike, "$1") // 删除线
+            .replace(PlainMd.italic, "$1") // 斜体
+            .replace(PlainMd.code, "$1") // 行内代码
         out += t
     }
-    return out.joinToString("\n").replace(Regex("\\n{3,}"), "\n\n").trim()
+    return out.joinToString("\n").replace(PlainMd.blankLines, "\n\n").trim()
 }

@@ -17,6 +17,8 @@ private val LOCK = Any()
 /** 设置的「读 → 改 → 写」都在这把锁里（见 [Store.updateSettings]）。 */
 private val SETTINGS_LOCK = Any()
 private class CachedConv(val modified: Long, val length: Long, val conv: Conversation)
+/** 修复写不回时，下一次保存不能拿坏文件盖掉唯一可读的副本。只在 LOCK 内使用。 */
+private val pendingRepairs = HashSet<File>()
 private const val PREV_INTERVAL = 60 * 60 * 1000L
 
 /** 聊天记录和项目存成手机里的 JSON 文件，设置存在 SharedPreferences。 */
@@ -37,6 +39,16 @@ class Store(context: Context) {
         /** 拆分前的旧对话文件留几天。 */
         const val MIGRATED_KEEP_DAYS = 7
         private val SAFE_ID = Regex("[A-Za-z0-9_-]{1,100}")
+        /** 对话编号当文件名：普通编号原样用，带别的字符的换成十六进制，太长的取指纹。 */
+        internal fun conversationName(id: String): String {
+            val name = if (SAFE_ID.matches(id)) id else {
+                val bytes = id.toByteArray(Charsets.UTF_8)
+                val key = if (bytes.size <= 60) bytes else java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                "x" + key.joinToString("") { "%02x".format(it) }
+            }
+            return "$name.json"
+        }
+
         /** 读过的对话（按存储目录分开），连同当时文件的修改时间和大小；只在存储锁里读写。 */
         private val convCaches = java.util.concurrent.ConcurrentHashMap<String, HashMap<String, CachedConv>>()
     }
@@ -59,24 +71,46 @@ class Store(context: Context) {
      * 读一个 JSON 列表。文件坏了不闪退、也不悄悄清空：把坏文件改名留着（.corrupt-时间），
      * 换用最近一份副本（.prev）；连副本都没有才返回空列表。恢复过的文件记进 [recovered]，界面会提示。
      */
-    private fun <T> loadUnlocked(name: String, ser: KSerializer<T>): List<T> {
-        val f = File(dir, name)
-        val decoder = ListSerializer(ser)
+    private fun <T> loadUnlocked(name: String, ser: KSerializer<T>): List<T> =
+        readList(name, ser).orEmpty()
+
+    private fun <T> readList(name: String, ser: KSerializer<T>): List<T>? {
         val text = try {
-            // AtomicFile 读的时候会顺带处理上次没写完的情况
-            String(AtomicFile(f).readFully(), Charsets.UTF_8)
+            String(AtomicFile(File(dir, name)).readFully(), Charsets.UTF_8)
         } catch (e: java.io.FileNotFoundException) {
-            return emptyList()
+            return null
         }
-        return try {
-            json.decodeFromString(decoder, text)
-        } catch (e: Exception) {
-            f.renameTo(File(dir, "$name.corrupt-${System.currentTimeMillis()}"))
+        return decodeOrRecover(name, text, ListSerializer(ser))
+    }
+
+    /** 先确认副本可用，再原子换回。不能先挪走主文件：中途被杀，下次启动就找不到它了。 */
+    private fun <T> decodeOrRecover(name: String, text: String, ser: KSerializer<T>): T? {
+        try {
+            val value = json.decodeFromString(ser, text)
+            if (pendingRepairs.isNotEmpty()) pendingRepairs.remove(File(dir, name))
+            return value
+        } catch (_: Exception) {
+            val f = File(dir, name)
+            val bad = File(dir, "$name.corrupt-${System.currentTimeMillis()}-${System.nanoTime()}")
             val prev = File(dir, "$name.prev")
-            val restored = runCatching { json.decodeFromString(decoder, prev.readText()) }.getOrNull()
-            if (restored != null) prev.copyTo(f, overwrite = true)
-            recovered += if (restored != null) "$name:prev" else "$name:empty"
-            restored ?: emptyList()
+            val copy = runCatching { prev.readText() }.getOrNull()
+            val restored = copy?.let { runCatching { json.decodeFromString(ser, it) }.getOrNull() }
+            if (restored == null) {
+                if (copy == null && prev.exists()) pendingRepairs.add(f)
+                else if (f.renameTo(bad)) pendingRepairs.remove(f)
+            } else {
+                try {
+                    f.copyTo(bad)
+                    SafeFile.writeText(f, copy)
+                    pendingRepairs.remove(f)
+                } catch (_: java.io.IOException) {
+                    // 空间不足时仍能读副本，保留原文件让下次启动再试。
+                    pendingRepairs.add(f)
+                    bad.delete()
+                }
+            }
+            recovered += "$name:" + if (restored != null) "prev" else "empty"
+            return restored
         }
     }
 
@@ -87,8 +121,32 @@ class Store(context: Context) {
     private fun atomicWrite(name: String, content: String) {
         val target = File(dir, name)
         val prev = File(dir, "$name.prev")
-        if (target.exists() && System.currentTimeMillis() - prev.lastModified() > PREV_INTERVAL) {
-            runCatching { target.copyTo(prev, overwrite = true) }
+        val checked = name.startsWith("$CONV_DIR/") || name == "inbox.json" || name == "routines.json" || target in pendingRepairs
+        if (checked) {
+            // 旧版 AtomicFile 遗留的 .bak 要先接回，否则下次读会把刚写的新内容盖掉。
+            val bak = File(dir, "$name.bak")
+            if (bak.exists()) {
+                AtomicFile(target).openRead().close()
+                if (bak.exists()) throw java.io.IOException("无法恢复旧副本：$name")
+            }
+        }
+        if (target !in pendingRepairs && target.exists() && System.currentTimeMillis() - prev.lastModified() > PREV_INTERVAL) {
+            // 副本也要整份替换，不能在复制中途把旧的截断。
+            val tmp = File(dir, "$name.prev.tmp")
+            try {
+                target.copyTo(tmp, overwrite = true)
+                tmp.renameTo(prev)
+            } catch (_: java.io.IOException) {
+                // 副本写不进去不挡住正常保存。
+            } finally {
+                tmp.delete()
+            }
+        }
+        if (checked) {
+            // AtomicFile.finishWrite 可能仅记录刷盘或改名失败；确认写成后才能更新缓存或清理任务断点。
+            SafeFile.writeText(target, content)
+            pendingRepairs.remove(target)
+            return
         }
         val af = AtomicFile(target)
         val stream = af.startWrite()
@@ -112,14 +170,12 @@ class Store(context: Context) {
     private val convDir = File(dir, CONV_DIR)
     private val convCache get() = convCaches.getOrPut(convDir.absolutePath) { HashMap() }
 
-    /** 对话编号当文件名：普通编号原样用，带别的字符的换成十六进制，太长的取指纹。 */
-    private fun convFile(id: String): File {
-        val name = if (SAFE_ID.matches(id)) id else {
-            val hex = id.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
-            "x" + if (hex.length <= 120) hex else java.security.MessageDigest.getInstance("SHA-256")
-                .digest(id.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-        }
-        return File(convDir, "$name.json")
+    private fun convFile(id: String) = File(convDir, conversationName(id))
+
+    internal fun invalidateConversations() = synchronized(LOCK) {
+        convCaches.remove(convDir.absolutePath)
+        pendingRepairs.removeAll { it.parentFile == convDir || it == File(dir, LEGACY_CONVS) }
+        Unit
     }
 
     private fun writeConv(c: Conversation) {
@@ -133,6 +189,9 @@ class Store(context: Context) {
         val f = convFile(id)
         AtomicFile(f).delete()
         File(convDir, f.name + ".prev").delete()
+        File(convDir, f.name + ".prev.tmp").delete()
+        File(convDir, f.name + ".tmp").delete()
+        pendingRepairs.remove(f)
         convCache.remove(f.name)
     }
 
@@ -143,17 +202,7 @@ class Store(context: Context) {
         } catch (e: java.io.IOException) {
             return null
         }
-        val ser = Conversation.serializer()
-        return try {
-            json.decodeFromString(ser, text)
-        } catch (e: Exception) {
-            f.renameTo(File(convDir, "${f.name}.corrupt-${System.currentTimeMillis()}"))
-            val prev = File(convDir, f.name + ".prev")
-            val restored = runCatching { json.decodeFromString(ser, prev.readText()) }.getOrNull()
-            if (restored != null) prev.copyTo(f, overwrite = true)
-            recovered += "$CONV_DIR/${f.name}:" + if (restored != null) "prev" else "empty"
-            restored
-        }
+        return decodeOrRecover("$CONV_DIR/${f.name}", text, Conversation.serializer())
     }
 
     /**
@@ -168,14 +217,13 @@ class Store(context: Context) {
             if (kept.exists() && System.currentTimeMillis() - kept.lastModified() > MIGRATED_KEEP_DAYS * 86_400_000L) kept.delete()
             return
         }
-        val list = loadUnlocked(LEGACY_CONVS, Conversation.serializer())
-        // 旧文件坏了又没有副本（这时它已经被改名留着了）：不动已经拆好的对话
-        if (legacy.exists()) {
-            // 目录里原有的（上次拆到一半留下的，或者恢复备份前的对话）整个换掉；不去读它们，半截文件也不会被当成「损坏」报出来
-            convDir.listFiles()?.filter { ".corrupt-" !in it.name }?.forEach { it.delete() }
-            convCache.clear()
-            list.forEach { writeConv(it) }
-        }
+        // 只有确实读到 [] 才能清空现有对话；打不开、解析失败都不等于空备份。
+        val list = readList(LEGACY_CONVS, Conversation.serializer()) ?: return
+        if (legacy in pendingRepairs) return
+        // 目录里原有的（上次拆到一半留下的，或者恢复备份前的对话）整个换掉
+        convDir.listFiles()?.filter { ".corrupt-" !in it.name }?.forEach { it.delete() }
+        convCache.clear()
+        list.forEach { writeConv(it) }
         if (legacy.exists()) {
             kept.delete()
             if (legacy.renameTo(kept)) kept.setLastModified(System.currentTimeMillis()) else legacy.delete()
@@ -191,7 +239,7 @@ class Store(context: Context) {
             cache.remove(name)
             val fresh = readConv(f) ?: return null
             if (convFile(fresh.id).name != name) return null
-            cache[name] = CachedConv(f.lastModified(), f.length(), fresh)
+            if (f !in pendingRepairs) cache[name] = CachedConv(f.lastModified(), f.length(), fresh)
             fresh
         }
         // 拆分模式前开的长任务不能被收窄成 Chat
@@ -244,15 +292,8 @@ class Store(context: Context) {
         disk.keys.filter { it !in keep }.forEach { deleteConv(it) }
     }
 
-    /** 全部对话拼成旧格式的一整个 JSON 数组，边读边写（备份用，备份文件的格式不变）。 */
-    fun exportConversations(out: java.io.OutputStream) = synchronized(LOCK) {
-        out.write('['.code)
-        loadConversations().forEachIndexed { i, c ->
-            if (i > 0) out.write(','.code)
-            out.write(json.encodeToString(Conversation.serializer(), c).toByteArray(Charsets.UTF_8))
-        }
-        out.write(']'.code)
-    }
+    /** 只读快照。不能让普通读取时的迁移、修复或忽略坏文件，把有缺口的备份报成成功。 */
+    internal fun <T> withArchiveSource(block: (File) -> T): T = synchronized(LOCK) { block(dir) }
 
     /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。读改写在同一存储锁内，进展与续做计数一起落盘。 */
     fun changeGoal(id: String, fallback: Conversation?, transform: (Goal?) -> Goal?): Conversation? = synchronized(LOCK) {
@@ -506,27 +547,113 @@ class Store(context: Context) {
         return obj.toString()
     }
 
-    fun importPrefs(text: String) {
-        val obj = Json.parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject ?: return
-        val ed = prefs.edit()
-        obj.forEach { (k, el) ->
-            val o = el as? kotlinx.serialization.json.JsonObject ?: return@forEach
-            val t = (o["t"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-            val v = o["v"] ?: return@forEach
+    // 只有已知类型的用户偏好才能恢复。本机授权、采集和远程开关从不从备份赋值。
+    private val restorablePrefs by lazy {
+        val groups = mapOf(
+        "b" to """
+            webSearch2 thinkSummary summaryCollapsed memoryEnabled chatReview bizStarts
+            linuxSandbox dsVoice tourAsked bubbleAccent richMotion updateWifiOnly linksInApp
+            localPrefer localLlm floatBall
+        """.trim().split(Regex("\\s+")).toSet(),
+        "s" to """
+            model thinking themeMode presets memorySpaces workTemplates chatModel chatThinking
+            workModel workThinking userName aboutMe replyStyle customSkills fontChoice dsVoiceId
+            voiceInput tabBar pinnedPages drawerOrder accent providers fallbackModels backgroundModel
+            subagentModel mails mcpServers appIcon localModel phonePace
+            mail
+        """.trim().split(Regex("\\s+")).toSet(),
+        "f" to """
+            temperature workCostLimit5 fontScale monthlyBudget
+        """.trim().split(Regex("\\s+")).toSet(),
+        "l" to """
+            quotaFiveHours quotaWeek
+        """.trim().split(Regex("\\s+")).toSet(),
+        "i" to """
+            compressTokens2 quietStart quietEnd
+        """.trim().split(Regex("\\s+")).toSet(),
+        "set" to """
+            disabledSkills
+        """.trim().split(Regex("\\s+")).toSet(),
+        )
+        groups.flatMap { (type, names) -> names.map { it to type } }.toMap()
+    }
+
+    internal fun preparePrefsImport(text: String): () -> Unit {
+        val obj = Json.parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject
+            ?: throw IllegalArgumentException("备份的设置格式不对")
+        val values = obj.mapNotNull { (k, element) ->
+            val type = restorablePrefs[k] ?: return@mapNotNull null
+            // 旧版有时用空字符串代替没有可导出的旧邮箱。
+            if (k == "mail" && "mails" in obj) return@mapNotNull null
+            val item = element as? kotlinx.serialization.json.JsonObject
+            val v = item?.get("v")
             val p = v as? kotlinx.serialization.json.JsonPrimitive
-            when (t) {
-                "b" -> p?.content?.toBooleanStrictOrNull()?.let { ed.putBoolean(k, it) }
-                "i" -> p?.content?.toIntOrNull()?.let { ed.putInt(k, it) }
-                "l" -> p?.content?.toLongOrNull()?.let { ed.putLong(k, it) }
-                "f" -> p?.content?.toFloatOrNull()?.let { ed.putFloat(k, it) }
-                "s" -> p?.content?.let { ed.putString(k, it) }
-                "set" -> (v as? kotlinx.serialization.json.JsonArray)?.let { a ->
-                    ed.putStringSet(k, a.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }.toSet())
+            val declared = (item?.get("t") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            // 不让错误类型破坏后续启动；已知类型变迁的旧偏好保留本机原值。
+            if (declared != type) return@mapNotNull null
+            val value: Any? = when (type) {
+                "b" -> p?.content?.toBooleanStrictOrNull()
+                "i" -> p?.content?.toIntOrNull()
+                "l" -> p?.content?.toLongOrNull()
+                "f" -> p?.content?.toFloatOrNull()?.takeIf { it.isFinite() }
+                "s" -> p?.takeIf { it.isString }?.content
+                "set" -> (v as? kotlinx.serialization.json.JsonArray)?.mapNotNull {
+                    (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { x -> x.isString }?.content
+                }?.toSet()
+                else -> null
+            }
+            value?.let { k to it }
+        }.toMap()
+        val providerSer = ListSerializer(Provider.serializer())
+        val mailSer = ListSerializer(MailAccount.serializer())
+        val mcpSer = ListSerializer(McpServer.serializer())
+        val providers = (values["providers"] as? String)?.let { json.decodeFromString(providerSer, it) }
+        val mails = (values["mails"] as? String)?.let { json.decodeFromString(mailSer, it) }
+            ?: (values["mail"] as? String)?.takeIf { it.isNotBlank() }?.let { listOf(json.decodeFromString(MailAccount.serializer(), it)) }
+        val mcp = (values["mcpServers"] as? String)?.let { json.decodeFromString(mcpSer, it) }
+        return {
+            synchronized(SETTINGS_LOCK) {
+                val old = loadSettings()
+                val ed = prefs.edit()
+                for ((k, v) in values) {
+                    if (k in setOf("providers", "mail", "mails", "mcpServers")) continue
+                    when (v) {
+                        is Boolean -> ed.putBoolean(k, v)
+                        is Int -> ed.putInt(k, v)
+                        is Long -> {
+                            val local = (prefs.all[k] as? Long) ?: 0L
+                            ed.putLong(k, if (k in setOf("quotaFiveHours", "quotaWeek") && local > 0)
+                                if (v > 0) minOf(local, v) else local else v)
+                        }
+                        is Float -> {
+                            val local = (prefs.all[k] as? Float) ?: 0f
+                            ed.putFloat(k, if (k in setOf("workCostLimit5", "monthlyBudget") && local > 0)
+                                if (v > 0) minOf(local, v) else local else v)
+                        }
+                        is String -> ed.putString(k, v)
+                        is Set<*> -> ed.putStringSet(k, v.filterIsInstance<String>().toSet())
+                    }
                 }
+                // 仅相同账号、地址和路线重用本机凭据；备份自带的密码、令牌一律不接收。
+                providers?.let { list -> ed.putString("providers", Secrets.seal(json.encodeToString(providerSer, list.map { p ->
+                    val own = old.providers.firstOrNull { it.id == p.id && it.baseUrl == p.baseUrl && it.workspaceId == p.workspaceId }
+                    p.copy(apiKey = own?.apiKey.orEmpty())
+                }))) }
+                mails?.let { list -> ed.putString("mails", Secrets.seal(json.encodeToString(mailSer, list.map { m ->
+                    val own = old.mails.firstOrNull { it.copy(password = "") == m.copy(password = "") }
+                    m.copy(password = own?.password.orEmpty())
+                }))).remove("mail") }
+                mcp?.let { list -> ed.putString("mcpServers", Secrets.seal(json.encodeToString(mcpSer, list.map { m ->
+                    val own = old.mcpServers.firstOrNull { it.id == m.id && it.url == m.url && it.route == m.route }
+                    m.copy(key = own?.key.orEmpty(), oauth = own?.oauth.orEmpty(),
+                        enabled = own?.enabled == true && m.enabled, askFirst = own?.askFirst != false || m.askFirst)
+                }))) }
+                if (!ed.commit()) throw java.io.IOException("本机设置未能写入")
             }
         }
-        ed.apply()
     }
+
+    fun importPrefs(text: String) = preparePrefsImport(text).invoke()
 
     var lastDreamAt: Long
         get() = prefs.getLong("lastDreamAt", 0L)

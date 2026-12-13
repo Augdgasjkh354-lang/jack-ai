@@ -78,6 +78,68 @@ class ConversationStoreTest {
         assertTrue("坏文件改名留着", app.filesDir.list().orEmpty().any { it.startsWith("conversations.json.corrupt-") })
     }
 
+    @Test fun unreadableLegacyIsNotAnEmptyRestore() {
+        val a = conv("原有对话", 1)
+        Store(app).saveConversations(listOf(a))
+        // 路径存在，但打开它会抛 FileNotFoundException。
+        assertTrue(legacy.mkdir())
+        try {
+            assertEquals(listOf(a), Store(app).loadConversations())
+        } finally {
+            legacy.delete()
+        }
+        writeLegacy(emptyList())
+        assertTrue(Store(app).loadConversations().isEmpty())
+    }
+
+    @Test fun failedRepairKeepsThePrimaryDiscoverableForRestart() {
+        val a = conv("保留", 1)
+        Store(app).saveConversations(listOf(a))
+        val primary = File(convDir, "${a.id}.json")
+        val prev = File(convDir, "${a.id}.json.prev")
+        primary.copyTo(prev)
+        primary.writeText("{")
+        val valid = prev.readText()
+        prev.setLastModified(1_600_000_000_000L)
+        // 副本读得出来，但修复时写不进临时文件；随后保存也不能拿坏主文件覆盖这份副本。
+        val blocked = File(convDir, "${a.id}.json.tmp")
+        assertTrue(blocked.mkdir())
+        File(blocked, "busy").writeText("占用")
+        try {
+            assertEquals(listOf(a), Store(app).loadConversations())
+            assertEquals("{", primary.readText())
+            val failure = runCatching { Store(app).saveConversations(listOf(a.copy(title = "后来改了标题"))) }
+            assertTrue(failure.exceptionOrNull() is java.io.IOException)
+            assertEquals(valid, prev.readText())
+        } finally {
+            blocked.deleteRecursively()
+        }
+        assertEquals(listOf(a), Store(app).loadConversations())
+        assertEquals(valid, primary.readText())
+    }
+
+    @Test fun interruptedRotationKeepsTheOlderCopyAndReadsLegacyBackup() {
+        val a = conv("先前", 1)
+        Store(app).saveConversations(listOf(a))
+        val primary = File(convDir, "${a.id}.json")
+        val prev = File(convDir, "${a.id}.json.prev")
+        prev.writeText("旧副本")
+        prev.setLastModified(1_600_000_000_000L)
+        assertTrue(primary.renameTo(File(convDir, "${a.id}.json.bak")))
+        val blocked = File(convDir, "${a.id}.json.prev.tmp")
+        assertTrue(blocked.mkdir())
+        File(blocked, "busy").writeText("占用")
+        try {
+            assertEquals(listOf(a), Store(app).loadConversations())
+            val b = a.copy(title = "已更新")
+            Store(app).saveConversations(listOf(b))
+            assertEquals("旧副本", prev.readText())
+            assertEquals(listOf(b), Store(app).loadConversations())
+        } finally {
+            blocked.deleteRecursively()
+        }
+    }
+
     @Test fun savingRewritesOnlyTheConversationThatChanged() {
         val a = conv("甲", 3); val b = conv("乙", 2); val c = conv("丙", 1)
         val store = Store(app)

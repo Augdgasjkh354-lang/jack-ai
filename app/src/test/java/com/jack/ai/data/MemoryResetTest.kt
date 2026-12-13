@@ -27,7 +27,11 @@ class MemoryResetTest {
         store.saveFlows(listOf(BrowserFlow(name = "1688 比价", site = "1688.com", steps = "1. 搜索")))
         store.saveSiteNotes(listOf(SiteNote(site = "1688.com", text = "要先关弹窗")))
 
+        val interrupted = listOf("memories.json.tmp", "dreams.json.prev.tmp", "deep_memories.json.tmp",
+            "dreams.json.bak", "memories.json.new")
+            .map { java.io.File(ctx.filesDir, it).apply { writeText("残留记忆") } }
         MemoryReset.reset(ctx, store, withChatFiles = false, now = 1_000_000L)
+        assertTrue(interrupted.none { it.exists() })
         assertTrue(store.loadMemories().isEmpty())
         assertTrue(MemoryOps.deep(ctx).isEmpty())
         assertTrue(Threads.load(ctx).isEmpty())

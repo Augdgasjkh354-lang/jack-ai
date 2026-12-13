@@ -122,10 +122,13 @@ internal class BenchChrome private constructor(
     }
 
     private var browser: CdpSession? = null
+    var browserVersion = "未知版本"
+        private set
 
     private suspend fun browserSession(): CdpSession {
         browser?.let { return it }
         val version = CdpDiscovery.version(transport, port.toString(), timeoutMs = 3_000)
+        browserVersion = version.browser
         val session = CdpSession.connect(transport, port.toString(),
             CdpDiscovery.webSocketPath(requireNotNull(version.webSocketDebuggerUrl)),
             handshakeTimeoutMs = 3_000)

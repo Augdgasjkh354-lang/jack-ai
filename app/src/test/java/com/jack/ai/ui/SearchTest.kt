@@ -25,4 +25,13 @@ class SearchTest {
         val r = searchConversations(listOf(conv("x", "Hello World"), Conversation(title = "hello")), "hello")
         assertEquals(1, r.size)
     }
+
+    @Test
+    fun olderTitleStillWinsAtTheLimitAndTiesStayStable() {
+        val body = List(101) { conv("记录$it", "旧目标", "新目标", at = 20) }
+        val older = conv("目标", "别的", at = 1)
+        val result = searchConversations(body + older, "目标")
+        assertEquals(listOf(older) + body.take(99), result.map { it.first })
+        assertEquals("新目标", result.last().second)
+    }
 }

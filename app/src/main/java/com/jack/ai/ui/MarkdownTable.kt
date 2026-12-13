@@ -38,7 +38,8 @@ import androidx.compose.ui.unit.sp
 /** 一张 Markdown 表格：表头、每列的对齐方式、数据行。 */
 internal data class Table(val header: List<String>, val align: List<TextAlign>, val rows: List<List<String>>)
 
-private val SEPARATOR = Regex("""^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$""")
+// 空白和完整分隔单元不必回退，避免长缩进重复扫描、超宽表格匹配递归过深。
+internal val MD_TABLE_SEPARATOR = Regex("""^\s*+\|?\s*+:?-{2,}:?\s*+(\|\s*+:?-{2,}:?\s*+)*+\|?\s*$""")
 
 private val CELL_BREAK = Regex("""(?<!\\)\|""")
 private val CELL_FORMAT = Regex("""\*\*|`|<br\s*/?>""")
@@ -55,7 +56,7 @@ private fun cells(line: String): List<String> {
 internal fun parseTable(block: String): Table? {
     if ('|' !in block) return null
     val lines = block.lines().filter { it.isNotBlank() }
-    if (lines.size < 2 || '|' !in lines[0] || !SEPARATOR.matches(lines[1])) return null
+    if (lines.size < 2 || '|' !in lines[0] || !MD_TABLE_SEPARATOR.matches(lines[1])) return null
     val header = cells(lines[0])
     val align = cells(lines[1]).map {
         when {
@@ -76,13 +77,13 @@ internal fun parseTable(block: String): Table? {
 internal fun splitTables(block: String): List<String> {
     if ('|' !in block || '\n' !in block) return listOf(block)
     val lines = block.split('\n')
-    if (lines.none { SEPARATOR.matches(it) }) return listOf(block)
+    if (lines.none { MD_TABLE_SEPARATOR.matches(it) }) return listOf(block)
     val out = mutableListOf<String>()
     val text = StringBuilder()
     var i = 0
     fun flush() { if (text.isNotBlank()) out += text.toString().trimEnd('\n'); text.clear() }
     while (i < lines.size) {
-        if ('|' in lines[i] && i + 1 < lines.size && SEPARATOR.matches(lines[i + 1])) {
+        if ('|' in lines[i] && i + 1 < lines.size && MD_TABLE_SEPARATOR.matches(lines[i + 1])) {
             flush()
             var j = i + 2
             while (j < lines.size && '|' in lines[j]) j++

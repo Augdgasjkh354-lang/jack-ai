@@ -79,9 +79,9 @@ class Agent(
         /** 每轮工具做完后重新算一次工具列表（use_skill 打开了新技能，它的工具下一轮就能用）。不给就一直用 tools。 */
         retool: (() -> JsonArray?)? = null,
         /** 每个工具做完、结果放进 messages 以后调（后台任务在这里存断点）。 */
-        onTools: () -> Unit = {},
+        onTools: suspend () -> Unit = {},
         /** 模型要调工具、还没开始做时调（后台任务在这里存一次断点：做到一半被杀，下次知道哪几步结果不明）。 */
-        beforeTools: () -> Unit = {},
+        beforeTools: suspend () -> Unit = {},
         /**
          * 模型这一轮没调工具、想直接收尾时问一声（Work 的收尾关卡，见 WorkGate）：返回 null 就收尾；
          * 返回一段话就把它当作一条消息塞回去，接着做。已经不给工具了（到了轮数上限）就不问。

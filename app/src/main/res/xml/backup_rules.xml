@@ -6,6 +6,11 @@
         <exclude domain="sharedpref" path="builtin_shell.xml" />
     <exclude domain="root" path="app_webview/" />
     <exclude domain="file" path="runlogs.json" />
+    <exclude domain="file" path=".kavi-restore-active/" />
+    <exclude domain="file" path=".kavi-restore-next/" />
+    <exclude domain="file" path=".kavi-restore-discard/" />
+    <exclude domain="file" path="last-restore-rollback/" />
+    <exclude domain="file" path="checkpoints/" />
         <!-- Linux 沙箱的系统（约 230 MB），要用时重新下载 -->
         <exclude domain="file" path="sandbox/" />
 </full-backup-content>

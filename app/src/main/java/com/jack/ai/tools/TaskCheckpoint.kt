@@ -1,5 +1,6 @@
 package com.jack.ai.tools
 
+import com.jack.ai.data.SafeFile
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -24,58 +25,133 @@ object TaskCheckpoint {
     const val UNKNOWN = "（任务在这一步做到一半时被系统打断，结果不明：可能已经做了，也可能没做。发送、提交、下单、删除、付款这类往外做的事，" +
         "先查清楚有没有做成（看已发送、订单、对话记录、网页上的状态），确认没做过才做；查不清就别做，在结果里写明这一步需要用户确认。只读的步骤重做就行。）"
 
-    data class Saved(val messages: List<JsonObject>, val spent: Double)
+    data class Saved(val messages: List<JsonObject>, val spent: Double) {
+        /** 断点里已有的外发、追加类操作，不因模型换了调用编号或 JSON 字段顺序就再做一次。 */
+        fun guardReplay(next: JsonObject) {
+            val requested = effects(next).toSet()
+            if (requested.isNotEmpty() && messages.any { msg -> effects(msg).any { it in requested } })
+                throw Blocked("这一步与上次的操作相同，已停止自动执行。请核对记录后手动处理。")
+        }
 
-    fun file(dir: File, id: String) = File(File(dir, "checkpoints"), "${id.replace(Regex("[^\\w-]"), "_")}.json")
-
-    /** 同一个任务、同样的指令才接着做（改过指令就从头来）。 */
-    fun keyOf(prompt: String) = prompt.hashCode().toString()
-
-    /**
-     * [run]：是哪一次执行（WorkManager 的任务编号，重试、进程重启都不变；目标用目标编号）。
-     * 同一次执行的断点不看新旧，隔几天也接着做；对不上的（别的一次、或没给）才按 [MAX_AGE_MS] 判断过没过期。
-     */
-    fun save(f: File, key: String, messages: List<JsonObject>, spent: Double, now: Long = System.currentTimeMillis(), run: String? = null) {
-        runCatching {
-            f.parentFile?.mkdirs()
-            val o = buildJsonObject {
-                put("key", key); put("at", now); put("spent", spent)
-                if (run != null) put("run", run)
-                put("messages", JsonArray(messages))
-            }
-            val tmp = File(f.path + ".tmp")
-            tmp.writeText(o.toString())
-            tmp.renameTo(f)
+        private fun effects(msg: JsonObject) = (msg["tool_calls"] as? JsonArray).orEmpty().mapNotNull {
+            val fn = (it as? JsonObject)?.get("function") as? JsonObject ?: return@mapNotNull null
+            val name = (fn["name"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+            if (name !in guarded) return@mapNotNull null
+            val args = (fn["arguments"] as? JsonPrimitive)?.content ?: return@mapNotNull null
+            name to runCatching { Json.parseToJsonElement(args) }.getOrElse { JsonPrimitive(args) }
         }
     }
 
-    /** 读断点：对不上、太旧、还没做过工具、最后一条是没执行完的工具调用，都不算。 */
-    fun load(f: File, key: String, now: Long = System.currentTimeMillis(), run: String? = null): Saved? {
-        if (!f.isFile) return null
-        val o = runCatching { Json.parseToJsonElement(f.readText()).jsonObject }.getOrNull() ?: return null
+    private val guarded = setOf("send_email", "add_calendar_event", "add_rows", "create_reminder", "create_task", "set_alarm")
+
+    class Blocked(message: String, cause: Exception? = null) : Exception(message, cause)
+    class Delivered : Exception()
+
+    private const val UNREADABLE = "无法确认上次的任务进度，已停止自动执行。请检查存储和操作记录后手动处理。"
+    private const val UNCERTAIN = "上次操作的结果不明，已停止自动执行。请先核对发送、提交等记录，再手动处理。"
+
+    fun file(dir: File, id: String): File {
+        // UUID 和旧版目标路径不变。其他编号不能简单替换成下划线，否则不同任务会串用进度。
+        val folder = File(dir, "checkpoints")
+        val name = id.replace(Regex("[^\\w-]"), "_")
+        if (name == id) return File(folder, "$id.json")
+        val distinct = File(folder, "special.${keyOf(id)}.json")
+        if (!distinct.exists() && File(folder, "$name.json").exists()) throw Blocked(UNREADABLE)
+        return distinct
+    }
+
+    fun keyOf(prompt: String) = java.security.MessageDigest.getInstance("SHA-256")
+        .digest(prompt.toByteArray()).joinToString("") { "%02x".format(it) }
+
+    /** 必须先落盘才准执行工具。写入失败保留原断点，不让上层把异常当成网络错误重试。 */
+    @Synchronized
+    private fun write(f: File, o: JsonObject) {
+        try {
+            SafeFile.writeText(f, o.toString())
+        } catch (e: Exception) {
+            throw Blocked("任务进度保存失败，已停止自动执行。请检查剩余空间并核对已完成的操作。", e)
+        }
+    }
+
+    fun save(f: File, key: String, messages: List<JsonObject>, spent: Double, now: Long = System.currentTimeMillis(), run: String? = null) {
+        write(f, buildJsonObject {
+            put("key", key); put("at", now); put("spent", spent)
+            if (run != null) put("run", run)
+            put("messages", JsonArray(messages))
+        })
+    }
+
+    /** 收件箱写完后只留本次执行的回执，避免系统在 Worker 返回之前杀进程导致从头重跑。 */
+    fun delivered(f: File, run: String) = write(f, buildJsonObject { put("delivered", run) })
+
+    /** 只读工具可重查。其余缺结果时，不靠模型自行判断是否重试。 */
+    private val repeatable = setOf("use_skill", "read_file", "get_goal", "web_search", "read_webpage")
+
+    fun resume(f: File, key: String, run: String?, legacyPrompt: String?, legacyRun: String?): Saved? {
+        val saved = load(f, key, run = run, legacyPrompt = legacyPrompt, legacyRun = legacyRun) ?: return null
+        val last = saved.messages.indexOfLast { it["role"] == JsonPrimitive("assistant") && it["tool_calls"] != null }
+        if (last < 0) return saved
+        val calls = saved.messages[last]["tool_calls"] as? JsonArray ?: throw Blocked(UNREADABLE)
+        val results = saved.messages.drop(last + 1).takeWhile { it["role"] == JsonPrimitive("tool") }
+        for ((i, item) in calls.withIndex()) {
+            val call = item as? JsonObject ?: throw Blocked(UNREADABLE)
+            val name = ((call["function"] as? JsonObject)?.get("name") as? JsonPrimitive)?.content
+            val result = results.getOrNull(i)
+            if (name !in repeatable && (call["id"] == null || result?.get("tool_call_id") != call["id"] ||
+                    result?.get("content") !is JsonPrimitive || result["content"] == JsonPrimitive(UNKNOWN))) throw Blocked(UNCERTAIN)
+        }
+        return saved
+    }
+
+    /** 有明确执行编号时不串用另一次任务。旧版定时任务的 run 误存成任务编号，迁移时同时核对原文。 */
+    fun load(f: File, key: String, now: Long = System.currentTimeMillis(), run: String? = null,
+             legacyPrompt: String? = null, legacyRun: String? = null): Saved? {
+        if (!f.exists()) return null
+        val o = try { Json.parseToJsonElement(f.readText()).jsonObject } catch (e: Exception) { throw Blocked(UNREADABLE, e) }
         fun s(k: String) = (o[k] as? JsonPrimitive)?.content
-        if (s("key") != key) return null
-        val at = s("at")?.toLongOrNull() ?: return null
-        // 同一次执行：关机一晚、断网几天后 WorkManager 才重跑，也接着做（从头做会把发过的邮件、提交过的表再做一遍）
-        val sameRun = run != null && s("run") == run
-        if (!sameRun && (now - at > MAX_AGE_MS || at > now)) return null
-        val msgs = runCatching { (o["messages"] as JsonArray).map { it.jsonObject } }.getOrNull() ?: return null
-        if (msgs.none { (it["role"] as? JsonPrimitive)?.content == "tool" }) return null
-        return Saved(repair(msgs), s("spent")?.toDoubleOrNull() ?: 0.0)
+        s("delivered")?.let { if (it == run) throw Delivered() else return null }
+        val storedKey = s("key") ?: throw Blocked(UNREADABLE)
+        val old = legacyPrompt != null && storedKey == legacyPrompt.hashCode().toString()
+        val savedRun = s("run")
+        val sameRun = run != null && (savedRun == run || (old && savedRun != null && savedRun == legacyRun))
+        if (run != null && savedRun != null && !sameRun) return null
+        if (storedKey != key && !old) {
+            if (sameRun) throw Blocked(UNREADABLE)
+            return null
+        }
+        val at = s("at")?.toLongOrNull() ?: throw Blocked(UNREADABLE)
+        // 旧的前台目标没有 run，但 key 本身就是目标编号。
+        if (!sameRun && run != key && (now - at > MAX_AGE_MS || at > now)) return null
+        val msgs = try { (o["messages"] as JsonArray).map { it.jsonObject } } catch (e: Exception) { throw Blocked(UNREADABLE, e) }
+        if (old && ((msgs.getOrNull(1)?.get("content") as? JsonPrimitive)?.content?.endsWith(legacyPrompt!!) != true))
+            throw Blocked(UNREADABLE)
+        val repaired = repair(msgs)
+        if (repaired.none { (it["role"] as? JsonPrimitive)?.content == "tool" }) {
+            if (msgs.any { it["tool_calls"] != null }) throw Blocked(UNREADABLE)
+            return null
+        }
+        return Saved(repaired, s("spent")?.toDoubleOrNull() ?: throw Blocked(UNREADABLE))
     }
 
     fun clear(f: File) { f.delete() }
 
     /** 上次用 use_skill 打开过的技能名。 */
-    fun skillsUsed(msgs: List<JsonObject>): List<String> = msgs.flatMap { m ->
+    fun skillsUsed(msgs: List<JsonObject>): List<String> = msgs.flatMapIndexed { i, m ->
         (m["tool_calls"] as? JsonArray).orEmpty().mapNotNull { c ->
-            val fn = (c as? JsonObject)?.get("function") as? JsonObject ?: return@mapNotNull null
+            val call = c as? JsonObject ?: return@mapNotNull null
+            val fn = call["function"] as? JsonObject ?: return@mapNotNull null
             if ((fn["name"] as? JsonPrimitive)?.content != "use_skill") return@mapNotNull null
+            // 同一编号可能在下一轮复用，只看紧跟这次调用的结果。未知的不算已打开。
+            val id = call["id"] as? JsonPrimitive ?: return@mapNotNull null
+            val result = msgs.listIterator(i + 1).asSequence()
+                .takeWhile { (it["role"] as? JsonPrimitive)?.content == "tool" }
+                .firstOrNull { it["tool_call_id"] == id }?.get("content") as? JsonPrimitive
+            if (result?.isString != true || result.content == UNKNOWN) return@mapNotNull null
             runCatching { (Json.parseToJsonElement((fn["arguments"] as JsonPrimitive).content).jsonObject["name"] as JsonPrimitive).content }.getOrNull()
         }
     }.distinct()
 
-    /** 一轮里好几个工具、做到一半断了：没做的那几个补一条「被打断，没做」，不然接口不收。 */
+    /** 中断时缺结果的调用补「结果不明」，不能推断操作一定成功或一定没做。 */
     internal fun repair(msgs: List<JsonObject>): List<JsonObject> {
         val i = msgs.indexOfLast { (it["role"] as? JsonPrimitive)?.content == "assistant" && it["tool_calls"] != null }
         if (i < 0) return msgs

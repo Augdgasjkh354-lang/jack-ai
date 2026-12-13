@@ -36,8 +36,9 @@ object LibraryVectors {
     private const val KICK_LOCAL = 400
     private const val KICK_REMOTE = 3000
 
+    @OptIn(ExperimentalStdlibApi::class)
     fun key(text: String): String =
-        MessageDigest.getInstance("SHA-1").digest(text.toByteArray()).take(10).joinToString("") { "%02x".format(it) }
+        MessageDigest.getInstance("SHA-1").digest(text.toByteArray()).toHexString(0, 10)
 
     private fun dir(ctx: Context) = File(ctx.filesDir, "library_vectors").apply { mkdirs() }
     private fun file(ctx: Context, space: String, engine: String) = File(dir(ctx), "$space-${engine.replace(Regex("[^A-Za-z0-9_.-]"), "_")}.bin")

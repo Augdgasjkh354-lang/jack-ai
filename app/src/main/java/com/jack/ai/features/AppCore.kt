@@ -2,16 +2,20 @@ package com.jack.ai.features
 
 import android.app.Application
 import com.jack.ai.AskWidget
+import com.jack.ai.KaviApp
+import com.jack.ai.RemoteService
 import com.jack.ai.UiState
 import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Endpoint
 import com.jack.ai.data.Store
+import com.jack.ai.data.integrations.RemoteLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 各功能块共用的东西：界面状态、存储、协程，以及改对话、保存的几个基本操作。
@@ -23,8 +27,29 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
     val ioSerial = Dispatchers.IO.limitedParallelism(1)
     /** 停下某个对话正在进行的回答（由 ChatViewModel 设置）。 */
     var stopConv: (String) -> Unit = {}
-    /** 停下所有回答并等它们收尾完（恢复备份前用，免得旧回答收尾时的保存盖掉刚恢复的数据）。 */
-    var stopAndWait: suspend () -> Unit = {}
+
+    private val engine get() = (app as KaviApp).replyEngine
+    internal val restoring get() = engine.restoring
+    internal val restorationNeedsRestart get() = engine.restartRequired.value
+    internal fun requireRestartAfterRestore() = engine.requireRestartAfterRestore()
+
+    /** 旧状态的保存、导入、重新加载排在同一条队列，中间不挂起，避免已恢复的文件被旧数据盖回。 */
+    internal suspend fun <T> withRestore(block: () -> T): T {
+        val current = state.value
+        if (current.pending.isNotEmpty()) throw java.io.IOException("请先处理输入框里还没发出的附件")
+        if (com.jack.ai.data.workflow.Workflows.running.value.isNotEmpty())
+            throw java.io.IOException("请等工作流结束后再恢复")
+        if (current.compressingId != null || current.dreaming) throw java.io.IOException("请等对话压缩或记忆整理结束后再恢复")
+        if (current.settings.remoteOn || RemoteService.activity.value.link != RemoteLink.OFF)
+            throw java.io.IOException("请先在设置里关闭远程连接，等连接停止后再恢复")
+        return engine.withRestore {
+            if (pendingSpend.get() != 0) throw java.io.IOException("正在保存用量，请稍后再恢复")
+            withContext(ioSerial) {
+                flushConversations()
+                block()
+            }
+        }
+    }
 
     fun toast(msg: String) = state.update { it.copy(toast = msg) }
 
@@ -89,23 +114,48 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
         if (!saveQueued.compareAndSet(false, true)) return
         scope.launch(ioSerial) {
             kotlinx.coroutines.delay(300)
-            saveQueued.set(false)
-            // 空对话不保存
+            try {
+                flushConversations()
+            } catch (_: java.io.IOException) {
+                toast("对话未能完整保存，请检查剩余空间，暂时不要关闭应用")
+            }
+        }
+    }
+
+    private val failedConversationSave = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    internal fun flushConversations() {
+        if (restorationNeedsRestart) throw java.io.IOException("请重新打开 Kavi 后再备份")
+        if (!saveQueued.getAndSet(false) && !failedConversationSave.get()) return
+        try {
             store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() })
+            failedConversationSave.set(false)
+        } catch (e: java.io.IOException) {
+            // 保留内存中的版本，下一次显式保存、备份或恢复时仍会先尝试写入。
+            failedConversationSave.set(true)
+            throw e
         }
     }
 
     fun persistProjects() {
-        val snapshot = state.value.projects
-        scope.launch(ioSerial) { store.saveProjects(snapshot) }
+        scope.launch(ioSerial) {
+            try {
+                if (!restorationNeedsRestart) store.saveProjects(state.value.projects)
+            } catch (_: java.io.IOException) {
+                toast("项目未能保存，请检查剩余空间，暂时不要关闭应用")
+            }
+        }
     }
 
     fun refreshWidget() {
         AskWidget.refresh(app)
     }
 
+    private val pendingSpend = java.util.concurrent.atomic.AtomicInteger()
+
     /** 记一笔用量：写进每日统计（当场算钱），再累加到对话上。 */
     fun recordSpend(convId: String, ep: Endpoint, prompt: Int, hit: Int?, completion: Int, prefix: String? = null, tag: String = "", exact: Double? = null) {
+        pendingSpend.incrementAndGet()
         scope.launch(Dispatchers.IO) {
             val title = state.value.conversations.firstOrNull { it.id == convId }?.title.orEmpty()
             val cost = store.addUsage(ep, prompt, hit, completion, label = "对话「${title.take(12)}」" + (if (tag.isNotEmpty()) " · $tag" else ""), prefix = prefix.orEmpty(), exact = exact)
@@ -121,7 +171,7 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
                 )
             }
             persist()
-        }
+        }.invokeOnCompletion { pendingSpend.decrementAndGet() }
     }
 }
 

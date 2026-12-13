@@ -11,17 +11,26 @@ object ProjectTree {
         val dir get() = file.isDirectory
     }
 
+    // 每个条目只查一次排序键，避免在比较器里重复访问磁盘、转换文件名。
+    private class Child(val file: File) {
+        val folder = file.isDirectory
+        val name = file.name.lowercase()
+    }
+
     /** 文件夹在前、按名字排；[open] 里的（相对路径）才展开。最多列 [max] 项，免得 node_modules 这类把界面撑爆。 */
     fun list(root: File, open: Set<String>, max: Int = 2000): List<Entry> {
         val out = ArrayList<Entry>()
         fun walk(dir: File, depth: Int, prefix: String) {
-            val kids = dir.listFiles()?.filter { !it.name.startsWith(".") }
-                ?.sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase() })).orEmpty()
-            for (f in kids) {
+            if (out.size >= max) return
+            val files = dir.listFiles() ?: return
+            val kids = files.mapNotNullTo(ArrayList(files.size)) { if (it.name.startsWith(".")) null else Child(it) }
+            kids.sortWith(compareBy<Child>({ !it.folder }, { it.name }))
+            for (child in kids) {
+                val f = child.file
                 if (out.size >= max) return
                 val rel = if (prefix.isEmpty()) f.name else "$prefix/${f.name}"
                 out += Entry(f, depth, rel)
-                if (f.isDirectory && rel in open) walk(f, depth + 1, rel)
+                if (rel in open && f.isDirectory) walk(f, depth + 1, rel)
             }
         }
         walk(root, 0, "")

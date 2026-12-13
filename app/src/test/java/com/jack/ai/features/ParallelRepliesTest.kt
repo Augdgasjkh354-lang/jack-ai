@@ -14,6 +14,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
@@ -31,6 +32,37 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ParallelRepliesTest {
+    @Test fun restoreFlushesQueuedConversationSaveBeforeReplacingFiles() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as KaviApp
+        val core = AppCore(app, Store(app), this)
+        val old = Conversation(id = "old", messages = listOf(ChatMessage(role = "user", content = "刚发")))
+        val next = old.copy(id = "new")
+        core.state.value = UiState(conversations = listOf(old))
+        core.persist()
+        core.withRestore {
+            assertEquals(listOf("old"), core.store.loadConversations().map { it.id })
+            core.store.saveConversations(listOf(next))
+            core.state.value = UiState(conversations = listOf(next))
+        }
+        assertEquals(listOf("new"), core.store.loadConversations().map { it.id })
+    }
+
+    @Test fun failedReloadKeepsOldStateOffDiskUntilRestart() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as KaviApp
+        val next = Conversation(id = "restored", messages = listOf(ChatMessage(role = "user", content = "恢复")))
+        coroutineScope {
+            val core = AppCore(app, Store(app), this)
+            core.withRestore {
+                core.store.saveConversations(listOf(next))
+                core.requireRestartAfterRestore()
+            }
+            core.persist()
+            assertTrue(core.restoring.value)
+            assertFalse(app.replyEngine.launchReply("new") { error("不能再用旧状态回答") })
+        }
+        assertEquals(listOf("restored"), Store(app).loadConversations().map { it.id })
+    }
+
     @Test fun streamingPatchOnlyChangesTheLiveMessageInItsConversation() {
         val app = RuntimeEnvironment.getApplication() as Application
         val core = AppCore(app, Store(app), CoroutineScope(Dispatchers.Unconfined))

@@ -354,6 +354,6 @@ class KnowledgeFeature(core: AppCore) : Feature(core) {
     }
 
     fun deleteChatMemory(conv: Conversation) {
-        scope.launch(Dispatchers.IO) { runCatching { ChatMemory.chatFile(app, conv).delete() } }
+        scope.launch(ioSerial) { runCatching { ChatMemory.chatFile(app, conv).delete() } }
     }
 }

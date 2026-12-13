@@ -27,11 +27,18 @@ class WorkService : Service() {
                 this, ID, summary(this),
                 if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0,
             )
+            resumeWakeAfterForeground(this)
         } catch (e: Exception) {
             // 某些情况下（比如 App 不在前台时）系统不让开前台服务：不开也能照常干活，只是可能被停掉
             stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // Android 15 用完后台时限。停服务而不是停回答：不伪报完成，也不重跑已发出去的请求。
+        pauseWakeAfterTimeout()
+        stopSelf()
     }
 
     companion object {
@@ -51,10 +58,12 @@ class WorkService : Service() {
          */
         private var wake: android.os.PowerManager.WakeLock? = null
         private var wakeAt = 0L
+        @Volatile private var timedOut = false
         private const val WAKE_MS = 30 * 60_000L
 
         @Synchronized
         private fun keepAwake(ctx: Context) {
+            if (timedOut || runs.isEmpty()) return
             val now = android.os.SystemClock.elapsedRealtime()
             if (wake?.isHeld == true && now - wakeAt < WAKE_MS / 6) return
             runCatching {
@@ -68,6 +77,19 @@ class WorkService : Service() {
 
         @Synchronized
         private fun letSleep() { runCatching { wake?.takeIf { it.isHeld }?.release() } }
+
+        @Synchronized
+        private fun pauseWakeAfterTimeout() {
+            timedOut = true
+            letSleep()
+        }
+
+        @Synchronized
+        private fun resumeWakeAfterForeground(ctx: Context) {
+            if (!timedOut) return
+            timedOut = false
+            keepAwake(ctx)
+        }
 
         private fun channel(ctx: Context) {
             val nm = ctx.getSystemService(NotificationManager::class.java)
@@ -117,7 +139,7 @@ class WorkService : Service() {
         }
 
         private fun post(ctx: Context) {
-            if (!Routines.canNotify(ctx)) return
+            if (timedOut || !Routines.canNotify(ctx)) return
             try {
                 NotificationManagerCompat.from(ctx).notify(ID, summary(ctx))
             } catch (_: SecurityException) {

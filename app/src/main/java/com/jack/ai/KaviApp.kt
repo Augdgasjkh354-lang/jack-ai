@@ -36,6 +36,8 @@ class KaviApp : Application(), ViewModelStoreOwner {
             override fun onActivityDestroyed(activity: Activity) = Unit
         })
         CrashLog.install(this)
+        val main = android.os.Build.VERSION.SDK_INT < 28 || getProcessName() == packageName
+        if (main) com.jack.ai.data.Backup.recover(this)
         // 离线语音识别要知道模型放在哪
         com.jack.ai.api.LocalAsr.init(this)
         // ChatGPT 登录的令牌单独存，前台、后台任务发请求前都要现取
@@ -46,7 +48,6 @@ class KaviApp : Application(), ViewModelStoreOwner {
             com.jack.ai.data.Store(this).updateSettings { cur -> cur.copy(mcpServers = cur.mcpServers.map { if (it.id == s.id) it.copy(oauth = s.oauth) else it }) }
         }
         // 上次攒下的闪退报告：后台发到 GitHub Issues。只在主进程发（别的进程也会走到这里，免得重复发）；单元测试里不发
-        val main = android.os.Build.VERSION.SDK_INT < 28 || getProcessName() == packageName
         if (!main || android.os.Build.FINGERPRINT == "robolectric") return
         // 上次是在底层崩掉或卡死被系统杀的（网页组件常这样）：补记下来，主界面打开时弹框、稍后上报
         runCatching { CrashLog.collectExits(this) }

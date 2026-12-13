@@ -148,7 +148,10 @@ $logSkill"""
 
 /** 到点把攒着的微信消息整批交给后台 Kavi。没处理成就放回去，稍后再试。 */
 class WeChatWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result =
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+
+    private suspend fun runAdmitted(): Result {
         val ctx = applicationContext
         val store = Store(ctx)
         val s = store.loadSettings()

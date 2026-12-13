@@ -2,11 +2,7 @@ package com.jack.ai.features
 
 import android.app.Application
 import android.net.Uri
-import com.jack.ai.AskWidget
 import com.jack.ai.UiState
-import com.jack.ai.api.ApiException
-import com.jack.ai.api.DeepSeekClient
-import com.jack.ai.chat.PromptBuilder
 import com.jack.ai.data.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -16,6 +12,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
+import java.security.MessageDigest
 
 /** 导出单个对话，备份和恢复全部数据。 */
 class BackupFeature(core: AppCore, private val knowledge: KnowledgeFeature) : Feature(core) {
@@ -43,64 +41,102 @@ class BackupFeature(core: AppCore, private val knowledge: KnowledgeFeature) : Fe
 
 
     fun exportBackup(uri: Uri) {
+        if (exporting.value || core.restoring.value) return
+        exporting.value = true
         scope.launch {
-            val msg = try {
-                withContext(Dispatchers.IO) {
-                    app.contentResolver.openOutputStream(uri)?.use {
-                        Backup.export(app, it)
-                    } ?: throw IOException("没法写入这个位置")
+            try {
+                val msg = withContext(Dispatchers.IO) {
+                    // 先在本机完整生成，归档失败时连目标流都不打开。
+                    val backup = File.createTempFile("kavi-backup-", ".zip", app.cacheDir)
+                    try {
+                        withContext(ioSerial) {
+                            core.flushConversations()
+                            backup.outputStream().use { Backup.export(app, it) }
+                        }
+                        val expected = backup.inputStream().use(::digest)
+                        app.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                            backup.inputStream().use { it.copyTo(out) }
+                        } ?: throw IOException("没法写入这个位置")
+                        val verified = runCatching {
+                            app.contentResolver.openInputStream(uri)?.use(::digest)?.contentEquals(expected) == true
+                        }.getOrDefault(false)
+                        if (verified) "备份已写入并通过读回校验"
+                        else "备份已写入，但无法读回确认完整性，请保留你原有的备份"
+                    } finally {
+                        backup.delete()
+                    }
                 }
-                "备份好了"
+                state.update { it.copy(toast = msg) }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                "备份失败：${e.message}"
+                state.update { it.copy(toast = "备份失败：${e.message}") }
+            } finally {
+                exporting.value = false
             }
-            state.update { it.copy(toast = msg) }
+        }
+    }
+
+    private fun digest(input: InputStream): ByteArray {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) return md.digest()
+            md.update(buffer, 0, n)
         }
     }
 
     fun importBackup(uri: Uri) {
+        if (exporting.value) {
+            core.toast("请等备份导出结束，再恢复备份")
+            return
+        }
         scope.launch {
-            // 先等正在进行的回答停下、收尾保存完，再覆盖数据
-            core.stopAndWait()
             val msg = try {
-                withContext(ioSerial) {
-                    app.contentResolver.openInputStream(uri)?.use {
-                        Backup.import(app, it)
-                    } ?: throw IOException("打不开这个文件")
+                core.withRestore {
+                    val input = app.contentResolver.openInputStream(uri) ?: throw IOException("打不开这个文件")
+                    val result = try {
+                        Backup.import(app, input)
+                    } catch (e: Exception) {
+                        if (e is RestoreJournal.OutcomeUncertain || Backup.recoveryPending(app)) core.requireRestartAfterRestore()
+                        throw e
+                    } finally {
+                        // 文档已完整读入；只读流关闭失败不能掩盖已提交的恢复。
+                        runCatching { input.close() }
+                    }
+                    try {
+                        val settings = store.loadSettings()
+                        state.value = UiState(
+                            conversations = store.loadConversations(),
+                            projects = store.loadProjects().sortedByDescending { it.updatedAt },
+                            settings = settings,
+                            memories = store.loadMemories(),
+                            dreams = store.loadDreams(),
+                            routines = store.loadRoutines(),
+                            library = store.loadLibrary(),
+                            cards = store.loadCards(),
+                        )
+                        knowledge.resetIndex()
+                        com.jack.ai.data.workflow.Workflows.reloadAfterRestore(app)
+                        if (result.settingsSaved) "已恢复备份；导入的自动任务已暂停，请检查后手动开启"
+                        else "数据已恢复，但本机设置没能保存；导入的自动任务保持暂停"
+                    } catch (_: Exception) {
+                        core.requireRestartAfterRestore()
+                        "数据已写入，但未能重新载入；请先退出 Kavi 并重新打开"
+                    }
                 }
-                val old = state.value.settings
-                val loaded = store.loadSettings()
-                // 备份里没有 Key，沿用手机上现有的
-                val s = loaded.copy(apiKey = old.apiKey, tavilyKey = old.tavilyKey, exaKey = old.exaKey, providers = loaded.providers.map { p ->
-                    p.copy(apiKey = old.providers.firstOrNull { it.id == p.id }?.apiKey.orEmpty())
-                }, mails = loaded.mails.map { m -> m.copy(password = old.mails.firstOrNull { it.address == m.address }?.password.orEmpty()) },
-                    mcpServers = loaded.mcpServers.map { m -> old.mcpServers.firstOrNull { it.id == m.id }.let { o -> m.copy(key = o?.key.orEmpty(), oauth = o?.oauth.orEmpty()) } },
-                    // 代理的订阅和节点不在备份里，沿用手机上现有的
-                    proxySub = old.proxySub, proxyNodes = old.proxyNodes, notionToken = old.notionToken, githubToken = old.githubToken,
-                    // 完全授权不跟着备份走，沿用手机上现在的
-                    fullAuthUntil = old.fullAuthUntil,
-                    // 安全相关的设置也不跟着备份走：模型地址、远程通道、应用锁、隐私采集开关，备份里带了也一律还原
-                    baseUrl = old.baseUrl, remoteOn = old.remoteOn, remoteUrl = old.remoteUrl, remoteKey = old.remoteKey,
-                    appLock = old.appLock, contactsOn = old.contactsOn, locationOn = old.locationOn, usageOn = old.usageOn,
-                    wechatWatch = old.wechatWatch, noticeWatch = old.noticeWatch)
-                store.saveSettings(s)
-                // 备份里的桌面图标选择：恢复后马上换过去，不用等下次启动
-                runCatching { com.jack.ai.ui.AppIcon.ensure(app, s.appIcon) }
-                state.value = UiState(
-                    conversations = store.loadConversations().sortedByDescending { it.updatedAt },
-                    projects = store.loadProjects().sortedByDescending { it.updatedAt },
-                    settings = s,
-                    memories = store.loadMemories(),
-                    dreams = store.loadDreams(),
-                    routines = store.loadRoutines(),
-                    library = store.loadLibrary(),
-                    cards = store.loadCards(),
-                )
-                knowledge.resetIndex()
-                Routines.scheduleAll(app)
-                "已恢复备份"
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 "恢复失败：${e.message}"
+            }
+            // 图标刷新不参与文件提交。
+            if (msg.startsWith("已恢复") || msg.startsWith("数据已恢复")) {
+                val settings = state.value.settings
+                runCatching { com.jack.ai.api.Net.apply(settings) }
+                runCatching { com.jack.ai.a11y.KaviAccessibility.apply(settings) }
+                runCatching { com.jack.ai.ui.AppIcon.ensure(app, settings.appIcon) }
             }
             state.update { it.copy(toast = msg) }
         }

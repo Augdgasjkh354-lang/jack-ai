@@ -20,12 +20,12 @@ import java.io.IOException
 /** 提醒和定时任务，以及后台任务结果并回对话。 */
 class RoutinesFeature(core: AppCore) : Feature(core) {
     fun saveRoutine(r: Routine) {
-        val list = store.loadRoutines().let { l -> if (l.any { it.id == r.id }) l.map { if (it.id == r.id) r else it } else l + r }
+        val list = Routines.edited(store.loadRoutines(), r)
         store.saveRoutines(list)
         if (!r.enabled) {
             androidx.work.WorkManager.getInstance(app).cancelAllWorkByTag("routine:${r.id}")
         }
-        Routines.schedule(app, r)
+        Routines.schedule(app, list.first { it.id == r.id })
         state.update { it.copy(routines = list) }
         refreshWidget()
     }
@@ -43,6 +43,7 @@ class RoutinesFeature(core: AppCore) : Feature(core) {
     /** 把后台任务的结果并进对话。openId 不为空时，合并后打开那个对话。 */
     fun mergeInbox(openId: String? = null, open: (String) -> Unit = {}) {
         scope.launch(ioSerial) {
+            if (core.restorationNeedsRestart) return@launch
             try {
                 store.takeInbox { items ->
                     val version = appVersion(app)
