@@ -6,7 +6,6 @@ import android.os.Build
 import com.wangzan101.mika.core.cap.sandbox.RootfsExtractor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -352,26 +351,24 @@ object LinuxSandbox {
         val cmd = argv(lib(ctx, "libmikarun.so").path, lib(ctx, "libproot.so").path, rootfs(ctx).path, workspace.canonicalPath, stand,
             timeoutSec, network, command, DEVICES.filter { File(it).exists() })
         val env = env(lib(ctx, "libproot_loader.so").path, tmp(ctx).path, timezone())
-        val p = withContext(Dispatchers.IO + NonCancellable) {
+        return withOwnedSandboxProcess(start = {
             ProcessBuilder(cmd).redirectErrorStream(true).directory(workspace).apply { environment().clear(); environment().putAll(env) }.start()
-        }
-        // 读输出是阻塞的、取消打断不了：放到单独的协程里读，这边等它；被取消时先杀进程，流断了那边自然结束
-        return kotlinx.coroutines.coroutineScope {
-            val job = async(Dispatchers.IO) {
-                val (out, dropped) = collect(p.inputStream)
-                // 启动器自己会在 timeout 秒时收场；这里多等一会儿兜底
-                if (!p.waitFor(timeoutSec + 15L, TimeUnit.SECONDS)) p.destroyForcibly()
-                val code = runCatching { p.exitValue() }.getOrDefault(EXIT_TIMEOUT)
-                Result(code, String(out, Charsets.UTF_8), dropped, code == EXIT_TIMEOUT)
-            }
-            try {
-                job.await()
-            } catch (e: CancellationException) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    p.destroy()
-                    if (!p.waitFor(2, TimeUnit.SECONDS)) p.destroyForcibly()
+        }) { p ->
+            // 读输出是阻塞的、取消打断不了：放到单独的协程里读，这边等它；被取消时先杀进程，流断了那边自然结束
+            kotlinx.coroutines.coroutineScope {
+                val job = async(Dispatchers.IO) {
+                    val (out, dropped) = collect(p.inputStream)
+                    // 启动器自己会在 timeout 秒时收场；这里多等一会儿兜底
+                    if (!p.waitFor(timeoutSec + 15L, TimeUnit.SECONDS)) p.destroyForcibly()
+                    val code = runCatching { p.exitValue() }.getOrDefault(EXIT_TIMEOUT)
+                    Result(code, String(out, Charsets.UTF_8), dropped, code == EXIT_TIMEOUT)
                 }
-                throw e
+                try {
+                    job.await()
+                } catch (e: CancellationException) {
+                    stopSandboxProcess(p)
+                    throw e
+                }
             }
         }
     }

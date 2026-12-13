@@ -62,6 +62,7 @@ internal suspend fun ToolSession.addRows(args: JsonObject): String {
                 val (t2, row) = o.toRow(t)
                 t = t2.copy(rows = t2.rows + listOf(row))
             }
+            ToolTimeout.dispatchMarker().invoke()
             Tables.save(app, t)
             // 存完重新读，行数对得上才算写进去了
             val back = Tables.get(app, t.name)?.rows?.size

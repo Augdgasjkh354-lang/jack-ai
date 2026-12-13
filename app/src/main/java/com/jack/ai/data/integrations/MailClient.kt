@@ -245,6 +245,7 @@ object MailClient {
         body: String,
         attachments: List<File>,
         replyTo: Pair<String, Long>? = null,
+        beforeDispatch: () -> Unit = {},
     ): String = translate {
         val session = Session.getInstance(Properties().apply {
             put("mail.smtp.host", acc.smtpHost)
@@ -289,6 +290,7 @@ object MailClient {
             }
             msg.setContent(mp)
         }
+        beforeDispatch()
         Transport.send(msg, acc.address, acc.password)
         "已发送给 ${addresses(toList)}"
     }
@@ -383,7 +385,7 @@ object MailClient {
             "UnknownHost" in msg || e.cause is java.net.UnknownHostException -> "连不上邮箱服务器，检查网络或服务器地址"
             "timed out" in msg || "Timeout" in msg -> "连接邮箱服务器超时"
             else -> "邮箱出错：$msg"
-        })
+        }).apply { initCause(e) }
     }
 }
 

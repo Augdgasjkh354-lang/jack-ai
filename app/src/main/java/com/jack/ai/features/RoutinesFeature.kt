@@ -20,20 +20,13 @@ import java.io.IOException
 /** 提醒和定时任务，以及后台任务结果并回对话。 */
 class RoutinesFeature(core: AppCore) : Feature(core) {
     fun saveRoutine(r: Routine) {
-        val list = Routines.edited(store.loadRoutines(), r)
-        store.saveRoutines(list)
-        if (!r.enabled) {
-            androidx.work.WorkManager.getInstance(app).cancelAllWorkByTag("routine:${r.id}")
-        }
-        Routines.schedule(app, list.first { it.id == r.id })
+        val list = Routines.saveEdited(app, r)
         state.update { it.copy(routines = list) }
         refreshWidget()
     }
 
     fun deleteRoutine(id: String) {
-        Routines.cancel(app, id)
-        val list = store.loadRoutines().filterNot { it.id == id }
-        store.saveRoutines(list)
+        val list = Routines.delete(app, id)
         state.update { it.copy(routines = list) }
         refreshWidget()
     }

@@ -3,6 +3,8 @@ package com.jack.ai.data
 import android.content.Context
 import androidx.work.*
 import kotlinx.coroutines.Job
+import java.util.UUID
+import com.jack.ai.data.background.BackgroundPolicy
 import kotlinx.coroutines.flow.MutableSharedFlow
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -15,6 +17,19 @@ object Goals {
     val changes = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val foreground: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val workers = ConcurrentHashMap<String, Job>()
+    internal val workerIds = ConcurrentHashMap<String, UUID>()
+
+    /** 旧通知永远不能暂停同一对话里后来新开的目标或新一轮 Worker。 */
+    suspend fun pause(ctx: Context, id: String, expectedGoalId: String, expectedWorkerId: UUID) {
+        val worker = workers[id] ?: return
+        if (workerIds[id] != expectedWorkerId) return
+        val changed = change(ctx, id) { g ->
+            if (workers[id] === worker && workerIds[id] == expectedWorkerId && g?.id == expectedGoalId && g.status == "active")
+                g.update("paused", "用户暂停了目标。") else g
+        }
+        if (changed?.id == expectedGoalId && changed.status == "paused") worker.cancel()
+    }
+
     fun workId(convId: String) = "goal-$convId"
     fun current(ctx: Context, id: String) = Store(ctx).loadConversation(id)?.goal
     fun prompt(g: Goal) = "目标：${g.objective}\n验收标准：\n" + g.criteria.joinToString("\n") { "- $it" }
@@ -32,16 +47,20 @@ object Goals {
         if (goal?.status in setOf("complete", "blocked") && goal?.status != before?.status) {
             Routines.notify(ctx, workId(id), "目标${goal!!.label}：${goal.objective}", goal.progress.lastOrNull() ?: goal.objective, openChat = id)
         }
-        if (goal?.status == "active") schedule(ctx, id)
-        else if (!workers.containsKey(id)) WorkManager.getInstance(ctx).cancelUniqueWork(workId(id))
+        if (goal?.status == "active") {
+            if (!workers.containsKey(id)) schedule(ctx, id, goalId = goal.id)
+        } else if (!workers.containsKey(id)) WorkManager.getInstance(ctx).cancelUniqueWork(workId(id))
         return goal
     }
 
     /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。WorkManager 负责杀进程、重启与网络恢复后的调度。 */
-    fun schedule(ctx: Context, id: String, replace: Boolean = false) {
+    fun schedule(ctx: Context, id: String, replace: Boolean = false, goalId: String? = null) {
+        val prefs = BackgroundPolicy.read(ctx)
         val request = OneTimeWorkRequestBuilder<GoalWorker>()
-            .setInputData(workDataOf("convId" to id))
-            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .setInputData(workDataOf("convId" to id, "goalId" to goalId))
+            .setConstraints(Constraints.Builder()
+                .setRequiredNetworkType(if (prefs.allowMetered) NetworkType.CONNECTED else NetworkType.UNMETERED)
+                .setRequiresBatteryNotLow(true).build())
             .setInitialDelay(15, TimeUnit.SECONDS)
             .setBackoffCriteria(BackoffPolicy.LINEAR, 10, TimeUnit.SECONDS)
             .build()
@@ -49,7 +68,7 @@ object Goals {
     }
 
     fun recover(ctx: Context) {
-        Store(ctx).activeGoalConversations().forEach { schedule(ctx, it.id) }
+        Store(ctx).activeGoalConversations().forEach { schedule(ctx, it.id, goalId = it.goal?.id) }
     }
 
     fun pauseForBudget(ctx: Context, id: String): Boolean {

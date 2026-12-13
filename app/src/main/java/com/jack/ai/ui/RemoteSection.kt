@@ -69,6 +69,7 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
     val colors = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     val status by RemoteService.status.collectAsState()
+    val standby by RemoteService.standby.collectAsState()
     var url by remember { mutableStateOf(settings.remoteUrl) }
     var showKey by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf<String?>(null) }
@@ -86,11 +87,6 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
         (ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(ctx, "已复制$label", Toast.LENGTH_SHORT).show()
     }
-    fun update(transform: (Settings) -> Settings) {
-        vm.updateSettings(transform)
-        // 设置存好以后再按新设置开关服务
-        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ RemoteService.sync(ctx) }, 300)
-    }
     fun client(key: String = settings.remoteKey) = RemoteClient(settings.remoteUrl, key, sharedHttp)
     /** 在后台线程跑一件站点上的事，出错写进提示。 */
     fun site(label: String, work: suspend () -> String?) {
@@ -105,22 +101,35 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
     fun loadMembers() = site("读成员列表") { members = client().members(); null }
     val ready = settings.remoteUrl.isNotBlank() && settings.remoteKey.isNotBlank()
     // 连着站点时看一下自己是不是站长（站长才有「邀请朋友」「站点成员」）
-    LaunchedEffect(settings.remoteUrl, settings.remoteKey) {
-        info = if (ready) withContext(Dispatchers.IO) { runCatching { client().info() }.getOrNull() } else null
+    LaunchedEffect(settings.remoteUrl, settings.remoteKey, settings.remoteOn) {
+        info = if (ready && settings.remoteOn) withContext(Dispatchers.IO) { runCatching { client().info() }.getOrNull() } else null
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("远程连接")
-                Text(if (settings.remoteOn) status else if (ready) "关着" else "先填站点地址，点「连接站点」",
+                Text(if (settings.remoteOn || ready) status else "先填站点地址，点「连接站点」",
                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             }
-            Switch(checked = settings.remoteOn, enabled = ready || settings.remoteOn, onCheckedChange = { on -> update { it.copy(remoteOn = on) } })
+            Switch(checked = settings.remoteOn, enabled = settings.remoteOn || (ready && url == settings.remoteUrl),
+                onCheckedChange = { on -> RemoteService.configure(ctx, on) })
+        }
+        if (settings.remoteOn && android.os.Build.VERSION.SDK_INT >= 30) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("长期远程待命")
+                    Text("适合插电、连 Wi-Fi 时从 iPhone 使用。开启后，若系统回收进程，可由系统尝试恢复取件，不重做旧任务。断开即取消，仍受休眠和厂商限制。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                Switch(checked = standby, onCheckedChange = { RemoteService.configure(ctx, on = true, prolonged = it) })
+            }
         }
         OutlinedTextField(
             value = url,
-            onValueChange = { url = it.trim(); vm.updateSettings { s -> s.copy(remoteUrl = url) } },
+            // 输入中的半截地址不能接走已有连接的密钥、取件和回答。
+            onValueChange = { url = it.trim() },
+            enabled = !busy,
             label = { Text("站点地址") }, placeholder = { Text("https://….chatgpt.site") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
@@ -132,8 +141,10 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
                 // 没有密钥就先生成一把存好，再拿它去认领
                 val key = settings.remoteKey.ifBlank { RemoteClient.newKey().also { k -> vm.updateSettings { it.copy(remoteKey = k) } } }
                 val name = settings.userName.trim().ifBlank { android.os.Build.MODEL.orEmpty() }
+                val request = RemoteService.revision
+                val target = url
                 site("连接站点") {
-                    val c = RemoteClient(url, key, sharedHttp)
+                    val c = RemoteClient(target, key, sharedHttp)
                     when (c.claim(inviteIn, name)) {
                         ClaimResult.NEED_INVITE -> "这个站点已经有站长了：要加入，请站长在他的 Kavi 里点「邀请朋友」，把邀请码填在上面再连"
                         ClaimResult.BAD_INVITE -> "邀请码不对、用过了或过期了，请站长再发一个"
@@ -141,8 +152,15 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
                         else -> {
                             val me = runCatching { c.info() }.getOrNull()
                             info = me
-                            withContext(Dispatchers.Main) { inviteIn = ""; update { it.copy(remoteUrl = url, remoteKey = key, remoteOn = true) } }
-                            (if (me?.admin == false) "加入了：你的对话和设备跟站长的分开，互相看不到。" else "连上了：你是这个站点的站长。") +
+                            val connected = withContext(Dispatchers.Main) {
+                                if (RemoteService.revision != request) return@withContext false
+                                inviteIn = ""
+                                vm.updateSettings { it.copy(remoteUrl = target, remoteKey = key) }
+                                RemoteService.configure(ctx, on = true, prolonged = standby && target == settings.remoteUrl)
+                                com.jack.ai.data.Store(ctx).loadSettings().remoteOn
+                            }
+                            if (!connected) return@site "连接设置已改变，请按需重新连接"
+                            (if (me?.admin == false) "加入了：你的对话和设备跟站长的分开，互相看不到。" else "你是这个站点的站长。") +
                                 "下一步点「配对新设备」"
                         }
                     }
@@ -204,7 +222,7 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
                 "② 把站点地址填到上面，点「连接站点」：Kavi 自动生成密钥、认领站点，你就是站长（部署好就马上连，免得被别人抢先）；" +
                 "朋友要用：你点「邀请朋友」把邀请码发给他，他在自己的 Kavi 里填站点地址和邀请码再连，各用各的、互相看不到（消息会经过你的站点）；" +
                 "③ 点「配对新设备」，在 iPhone 或电脑上扫二维码，或打开站点输 6 位码，然后「添加到主屏幕」。\n" +
-                "开着时手机常驻一条通知、保持联网，比平时耗电；国外站点会自动走 Kavi 专用代理。别的设备上要确认的事就在那边网页上问。密钥不进备份。",
+                "连接时会显示通知。锁屏空闲时减少取件，不阻止手机休眠，系统省电期间可能延迟收到消息。国外站点会自动走 Kavi 专用代理。别的设备上的操作仍在那边确认；密钥不进备份。",
             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
         )
     }
@@ -264,7 +282,10 @@ fun RemoteSection(vm: ChatViewModel, settings: Settings) {
             val fresh = RemoteClient.newKey()
             site("换密钥") {
                 client().rekey(fresh)
-                withContext(Dispatchers.Main) { update { it.copy(remoteKey = fresh) } }
+                withContext(Dispatchers.Main) {
+                    vm.updateSettings { it.copy(remoteKey = fresh) }
+                    if (vm.state.value.settings.remoteOn) RemoteService.configure(ctx, on = true, prolonged = standby)
+                }
                 devices = emptyList()
                 "换好了，配过的设备要重新配对"
             }

@@ -266,6 +266,19 @@ class Store(context: Context) {
         return out
     }
 
+    /** 步骤边界只刷这一个对话。与普通保存走同一把锁、同一条串行队列，不覆盖 Worker 的新目标。 */
+    internal fun saveReplySnapshot(c: Conversation) = synchronized(LOCK) {
+        val old = loadConversation(c.id)
+        if (old == null) {
+            val f = convFile(c.id)
+            if (f.exists() || File(convDir, "${f.name}.bak").exists())
+                throw java.io.IOException("无法核对原对话编号，已停止写入")
+        }
+        val next = if (old != null && old.goalChangedAt > c.goalChangedAt)
+            c.copy(goal = old.goal, goalChangedAt = old.goalChangedAt) else c
+        if (old != next) writeConv(next)
+    }
+
     /** 全部对话，最近更新的在前。 */
     fun loadConversations(): List<Conversation> = synchronized(LOCK) {
         loadConversationFiles().apply { sortByDescending { it.updatedAt } }
@@ -362,7 +375,9 @@ class Store(context: Context) {
     fun saveRoutines(list: List<Routine>) = save("routines.json", Routine.serializer(), list)
 
     fun addInbox(item: InboxItem) = synchronized(LOCK) {
-        val list = loadUnlocked("inbox.json", InboxItem.serializer()) + item
+        val current = loadUnlocked("inbox.json", InboxItem.serializer())
+        if (current.any { it.convId == item.convId && it.answerId == item.answerId }) return@synchronized
+        val list = current + item
         atomicWrite("inbox.json", json.encodeToString(ListSerializer(InboxItem.serializer()), list))
         Unit
     }
@@ -664,6 +679,13 @@ class Store(context: Context) {
 
     /** 读设置；正式版把它没有的功能一律当成关着（从开发版的备份恢复过来也一样）。 */
     fun loadSettings(): Settings = com.jack.ai.Edition.limit(loadSettingsRaw())
+
+    /** 只有远程开关和断开动作需要同步落盘；不用等整份设置的异步写入。 */
+    internal fun commitRemoteOn(on: Boolean): Boolean = synchronized(SETTINGS_LOCK) {
+        val saved = prefs.edit().putBoolean("remoteOn", on).commit()
+        settingsChanged.tryEmit(loadSettings())
+        saved && prefs.getBoolean("remoteOn", !on) == on
+    }
 
     /** 远程取件返回时只复核连接，避免再把所有模型、预设和技能解码一遍。 */
     internal fun stillConnected(s: Settings) = prefs.getBoolean("remoteOn", false) &&

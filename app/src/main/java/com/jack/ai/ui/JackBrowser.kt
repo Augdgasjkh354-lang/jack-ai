@@ -89,6 +89,7 @@ object JackBrowser {
         }
         var saved by mutableStateOf<Downloads.Saved?>(null)
         var pending by mutableStateOf<BrowserDownload.Pending?>(null)
+        internal var upload: AgentUpload? = null
         val ordinary get() = !incognito && account == 0
         val mediaFrames = mutableMapOf<String, Pair<Boolean, Long>>()
         val audible get() = mediaFrames.values.any { it.first && System.currentTimeMillis() - it.second < 5000 }
@@ -1227,8 +1228,15 @@ try{Object.defineProperty(window,n,{value:W,writable:true,configurable:true});}c
         override fun onHideCustomView() { fullscreen = null }
         // 网页要选文件上传：只有用户开着浏览器页时才弹选择器（Kavi 操作时不替用户选文件）
         override fun onShowFileChooser(view: WebView, callback: android.webkit.ValueCallback<Array<android.net.Uri>>, params: FileChooserParams): Boolean {
-            // Kavi 正在上传：直接把准备好的文件交给网页
-            agentUpload?.let { uri -> agentUpload = null; uploadTaken = true; callback.onReceiveValue(arrayOf(uri)); return true }
+            // 不把一个任务授权的文件交给另一个标签页、跳转后的页面或已经锁住的窗口。
+            t.upload?.let { pending ->
+                t.upload = null
+                val allowed = t.web === view && t.navigation == pending.navigation &&
+                    view.url == pending.url && BrowserCdp.allowed(pending.visit)
+                pending.taken = allowed
+                callback.onReceiveValue(if (allowed) arrayOf(pending.uri) else null)
+                return true
+            }
             val c = chooser
             return if (userViewing && c != null) c(callback, params) else false
         }
@@ -1299,9 +1307,9 @@ document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&
                     /** 读不到里面的嵌入框（别的网站的登录、支付框）有几个。 */
                     val frames: Int = 0)
 
-    /** Kavi 要上传的文件：网页弹出选文件时直接交给它（不弹选择器）。uploadTaken 表示网页已经拿走了。 */
-    @Volatile var agentUpload: android.net.Uri? = null
-    @Volatile var uploadTaken = false
+    internal class AgentUpload(val uri: android.net.Uri, val visit: BrowserVisit, val navigation: Long, val url: String) {
+        @Volatile var taken = false
+    }
 
     /**
      * 把一段操作钉在某个标签页上（并行抓取、几个回答同时用浏览器时各干各的）：这段协程跑着的时候，

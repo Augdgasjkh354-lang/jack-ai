@@ -20,6 +20,13 @@ object ToolTimeout {
         private var remaining = ms * 1_000_000
         private var at = System.nanoTime()
         private var paused = 0
+        @Volatile var dispatched = false
+        private var closed = false
+        @Synchronized fun beginWrite() {
+            if (closed) throw Expired()
+            dispatched = true
+        }
+        @Synchronized fun close() { closed = true }
         @Synchronized fun left(): Long {
             val now = System.nanoTime()
             if (paused == 0) remaining -= now - at
@@ -28,6 +35,22 @@ object ToolTimeout {
         }
         @Synchronized fun pause() { left(); paused++; parent?.pause() }
         @Synchronized fun resume() { left(); paused--; parent?.resume() }
+    }
+
+    /** 放在已通过校验和确认、即将实际提交的那一行。超时前已取消的后台线程不能迟到提交。 */
+    internal suspend fun dispatchMarker(): () -> Unit {
+        val context = currentCoroutineContext()
+        return {
+            context.ensureActive()
+            context[Clock]?.beginWrite()
+        }
+    }
+
+    /** 捕获工具层转成普通错误文本之前的断流。参数错误、权限拒绝及连接未建立不属于已提交。 */
+    internal suspend fun checkWriteFailure(error: Exception) {
+        if (currentCoroutineContext()[Clock]?.dispatched != true) return
+        val cause = generateSequence<Throwable>(error) { it.cause }.take(12).filterIsInstance<java.io.IOException>().firstOrNull()
+        if (cause != null && !com.jack.ai.api.safeToResend(cause)) throw TaskCheckpoint.Blocked(TaskCheckpoint.UNCERTAIN, error)
     }
 
     /** 思路来自 deepseek-ai/deepseek-harness packages/guard/timeout-policy/，MIT。确认弹窗不消耗工具执行时限。 */
@@ -55,6 +78,7 @@ object ToolTimeout {
         val scope = CoroutineScope(ctx.minusKey(Job) + SupervisorJob() + clock + calls)
         val task = scope.async { action() }
         suspend fun stop(cause: CancellationException?) {
+            clock.close()
             task.cancel(cause)
             calls.cancelAll()
             withContext(NonCancellable) { withTimeoutOrNull(graceMs) { task.join() } }
@@ -64,6 +88,7 @@ object ToolTimeout {
                 val left = clock.left()
                 if (left <= 0) {
                     stop(Expired())
+                    if (clock.dispatched) throw TaskCheckpoint.Blocked(TaskCheckpoint.UNCERTAIN)
                     return "$name 工具超过 ${limitMs / 1000} 秒没返回，已取消，换个办法或告诉用户。" +
                         if (task.isCompleted) "" else "（它还没完全停下来，先不要马上再调 $name。）"
                 }

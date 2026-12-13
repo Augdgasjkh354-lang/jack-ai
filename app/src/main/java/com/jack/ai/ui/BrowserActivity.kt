@@ -362,6 +362,7 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
 
     // ---------- 应用锁：从桌面的浏览器图标直接进来也要解锁（和聊天页共用一个锁） ----------
     private var locked by mutableStateOf(false)
+    internal val browserInputAllowed: Boolean get() = !locked
     private var prompting = false
 
     override fun onStart() {

@@ -54,6 +54,10 @@ import com.jack.ai.data.backgroundModelKey
 import com.jack.ai.data.visionModelKey
 import com.jack.ai.data.Provider
 import com.jack.ai.tools.SpendGate
+import com.jack.ai.tools.TaskCheckpoint
+import com.jack.ai.data.Goals
+import com.jack.ai.data.background.BackgroundPolicy
+import kotlinx.coroutines.job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -108,13 +112,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val snapshots = com.jack.ai.chat.MemorySnapshots()
 
     init {
+        val loaded = store.loadConversations()
+        val recovered = recoverReplies(app, loaded)
         _state.value = UiState(
-            conversations = store.loadConversations(),
+            conversations = recovered,
             projects = store.loadProjects().sortedByDescending { it.updatedAt },
             settings = store.loadSettings(),
             memories = store.loadMemories(),
             dreams = store.loadDreams(),
         )
+        if (recovered != loaded) persist()
         // 转到后台的下载做完了：告诉对应对话里的 Kavi（界面被回收期间攒下的，这里一并取走）
         com.jack.ai.data.BackgroundReports.listener = { deliverReports() }
         // 排到主线程稍后再取：这时下面的成员还没初始化完
@@ -162,13 +169,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { com.jack.ai.vpn.KaviVpnService.consent(app) == null }.getOrDefault(false)) com.jack.ai.vpn.KaviVpnService.start(app)
         _state.update { it.copy(routines = store.loadRoutines(), library = store.loadLibrary(), kbs = store.loadKbs(), cards = store.loadCards()) }
         knowledge.startup()
-        Routines.scheduleAll(app)
-        runCatching { com.jack.ai.data.workflow.Workflows.scheduleAll(app) }
+        viewModelScope.launch(Dispatchers.IO) {
+            Routines.scheduleAll(app)
+            runCatching { com.jack.ai.data.workflow.Workflows.scheduleAll(app) }
+        }
         runCatching { com.jack.ai.data.Updater.schedule(app, _state.value.settings) }
         // 选了本地模型：开 App 后稍等一会在后台加载好，聊天时不用现等
         com.jack.ai.chat.LocalBrain.warmUp(app, _state.value.settings, delayMs = 5_000)
-        // 开着远程连接：进程被收掉过的话重新连上
-        RemoteService.sync(app)
         mergeInbox()
         core.refreshWidget()
         // 数据文件坏了被自动恢复过，告诉用户一声
@@ -531,16 +538,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。人类发言先接回执行权，持久保留一个后续调度。
                 com.jack.ai.data.Goals.foreground.add(convId)
-                if (goalOf(convId)?.status == "active")
-                    com.jack.ai.data.Goals.schedule(getApplication(), convId, replace = true)
+                goalOf(convId)?.takeIf { it.status == "active" }?.let {
+                    Goals.schedule(getApplication(), convId, replace = true, goalId = it.id)
+                }
                 com.jack.ai.data.Goals.workers[convId]?.cancelAndJoin()
-                if (goalOf(convId)?.status == "active")
-                    withContext(Dispatchers.IO) { com.jack.ai.data.Goals.change(getApplication(), convId) { it?.copy(autoRounds = 0) } }
+                if (goalOf(convId)?.status == "active") withContext(Dispatchers.IO) {
+                    Goals.change(getApplication(), convId) { g ->
+                        if (g?.inRound == true && g.status == "active") g.update("paused", "已由你接管，自动续做暂停。")
+                        else g?.copy(autoRounds = 0)
+                    }
+                }
                 block(done)
             } finally {
                 done()
                 com.jack.ai.data.Goals.foreground.remove(convId)
-                if (goalOf(convId)?.status == "active") com.jack.ai.data.Goals.schedule(getApplication(), convId)
+                goalOf(convId)?.takeIf { it.status == "active" }?.let {
+                    Goals.schedule(getApplication(), convId, goalId = it.id)
+                }
             }
         }
     }
@@ -569,18 +583,66 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。顶部操作只改本地状态，不调用模型。 */
     fun goalAction(convId: String, action: String) {
+        val expected = goalOf(convId)?.id ?: return
         viewModelScope.launch(core.ioSerial) {
-            com.jack.ai.data.Goals.change(getApplication(), convId) { g -> when (action) {
-                "clear" -> null
-                "resume" -> g?.copy(status = "active", autoRounds = 0, spent = 0.0, inRound = false)
-                else -> g?.update("paused", "用户暂停了目标。")
-            } }
-            if (action != "resume") {
+            val app = getApplication<Application>()
+            if (action == "resume") {
+                val goal = Goals.current(app, convId)?.takeIf { it.id == expected && it.status != "complete" } ?: return@launch
+                if (Goals.workers.containsKey(convId)) {
+                    core.toast("上次任务还在收尾，请稍后继续。")
+                    return@launch
+                }
+                val pending = try {
+                    val f = TaskCheckpoint.file(app.filesDir, Goals.workId(convId))
+                    val saved = TaskCheckpoint.load(f, goal.id, run = goal.id)
+                    if (saved?.requesting == true) {
+                        if (!core.confirm("已核对上次的请求？", "上次中断时模型可能已计费。请先核对用量及已有文件，继续可能产生新费用。",
+                                "已核对，继续", convId = convId)) return@launch
+                        if (Goals.current(app, convId) != goal || Goals.workers.containsKey(convId)) return@launch
+                        TaskCheckpoint.save(f, goal.id, saved.messages, saved.spent, run = goal.id, files = saved.files, roundId = saved.roundId)
+                    }
+                    // 不可逆工具缺回执时，即使用户点继续，也不能把结果不明的步骤重新交给模型。
+                    TaskCheckpoint.resume(f, goal.id, goal.id, null, null)
+                        ?.takeIf { it.roundId == goal.roundId || it.roundId == null }?.spent ?: 0.0
+                } catch (e: TaskCheckpoint.Blocked) {
+                    core.toast(e.message ?: "请先核对上次的操作记录。")
+                    return@launch
+                }
+                Goals.change(app, convId) { g ->
+                    if (g == goal) g.manualContinue(pending) else g
+                }
+            } else {
+                Goals.change(app, convId) { g ->
+                    if (g?.id != expected) g else if (action == "clear") null else g.update("paused", "用户暂停了目标。")
+                }
                 stop(convId)
-                com.jack.ai.data.Goals.workers[convId]?.cancelAndJoin()
-                androidx.work.WorkManager.getInstance(getApplication()).cancelUniqueWork(com.jack.ai.data.Goals.workId(convId))
+                Goals.workers[convId]?.cancelAndJoin()
             }
         }
+    }
+
+    private val backgroundLoss = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    internal fun clearReplyBackgroundLoss(convId: String) {
+        backgroundLoss.remove(convId)
+    }
+
+    /** 后台额度被收回或用户禁止新请求时，只阻止下一次外发，不猜测已发请求是否完成。 */
+    internal suspend fun guardReplyBackground(convId: String) = guardReplyBackground(convId, null)
+
+    private suspend fun guardReplyBackground(convId: String, tool: String?) {
+        if (MainActivity.visible) return
+        backgroundLoss[convId]?.let { throw TaskCheckpoint.Blocked(it) }
+        val policy = withContext(Dispatchers.IO) { BackgroundPolicy.evaluate(getApplication()) }
+        if (!TaskCheckpoint.permitted(policy, tool)) throw TaskCheckpoint.Blocked(policy.reason ?: "后台条件不满足，请稍后继续。")
+    }
+
+    /** 系统不再允许长时间前台服务。只记录限制，不替用户重发或对正在执行的操作作成功判断。 */
+    internal fun backgroundLost(id: String, reason: String) {
+        backgroundLoss[id] = reason
+        val replyId = running[id] ?: return
+        patchMessage(id, replyId) { it.copy(notices = (it.notices + reason).distinct()) }
+        persist()
     }
 
     /**
@@ -589,7 +651,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
      */
     fun stop(convId: String? = _state.value.currentId) {
         convId?.let { id -> jobs[id]?.takeIf { it.isActive }?.let {
-            stopping.add(id); it.cancel()
+            stopping.add(id)
+            goalOf(id)?.takeIf { g -> g.status == "active" }?.let { goal ->
+                viewModelScope.launch(core.ioSerial) {
+                    Goals.change(getApplication(), id) { g ->
+                        if (g?.id == goal.id && g.status == "active") g.update("paused", "用户已停止回答。") else g
+                    }
+                }
+            }
+            it.cancel()
             // 通知栏马上撤掉「正在回答」：卡在下载、出图这类一时停不下的步骤里时，收尾要等好一会儿
             WorkService.finish(getApplication(), id, "", "", false, notifyResult = false)
         } }
@@ -614,6 +684,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val conv = _state.value.conversations.firstOrNull { it.id == convId } ?: return
         if (busy(conv.id) || tooMany(conv.id)) return
         val last = conv.messages.lastOrNull { it.role == "assistant" } ?: return
+        if (last.replyStage == "review") {
+            if (!preparing.add(conv.id)) return
+            viewModelScope.launch {
+                try {
+                    if (!core.confirm("已核对上一步？", "上次操作或计费结果不明。请先核对记录和已有文件，避免重复执行或扣费。", "已核对，继续", convId = conv.id)) return@launch
+                    if (busy(conv.id) || _state.value.conversations.firstOrNull { it.id == conv.id }?.messages?.lastOrNull()?.id != last.id) return@launch
+                    resumeReply(conv, last)
+                } finally { preparing.remove(conv.id) }
+            }
+            return
+        }
+        resumeReply(conv, last)
+    }
+
+    private fun resumeReply(conv: Conversation, last: ChatMessage) {
         val extra = buildString {
             append("刚才的任务被打断了，请接着做完。已经做完的不要重做，文件夹里已有的文件先看一眼再决定。")
             last.error?.let { append("\n上次停下的原因：$it") }
@@ -687,6 +772,26 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
         // 这个对话上一次回答（被停止的）先收尾，免得它的收尾把这次的状态改乱；别的对话的回答照常进行
         launchReply(convId) { done ->
+            // Chat 和 Work 分开了（见 docs/Chat与Work拆分方案.md）：断了自动接着做只有 Work 有；
+            // 花费到上限先问一声、压掉旧的大段工具结果、交付清单两边都有（工具调用次数不设上限，靠花费兜底）。
+            val work = !conv.isChat()
+            val workTitle = conv.title
+            // 趁发送操作仍来自可见页面先申请前台服务，不等文件快照、图片上传和检索。
+            clearReplyBackgroundLoss(convId)
+            val serviceToken = WorkService.start(getApplication(), convId, workTitle, work, canPause = true, ownerJob = currentCoroutineContext()[Job])
+            // 工具会话初始化、目录快照等都有可能在主循环之前被取消。使用本次令牌，不影响后来的回答。
+            currentCoroutineContext().job.invokeOnCompletion {
+                WorkService.finish(getApplication(), convId, "", "", work, notifyResult = false, token = serviceToken)
+            }
+            try {
+                checkpointReply(convId, reply.id, "preparing")
+                guardReplyBackground(convId)
+            } catch (e: TaskCheckpoint.Blocked) {
+                patchMessage(convId, reply.id) { it.copy(error = e.message, replyStage = "interrupted") }
+                core.toast(e.message.orEmpty())
+                persist()
+                return@launchReply
+            }
             // 新的一轮开始前记下对话文件夹的样子：之后改这条消息重发、重新回答时，文件能退回这一刻（见 Checkpoints）
             if (lastUser != null && conv.messages.lastOrNull()?.id == lastUser.id) withContext(Dispatchers.IO) {
                 val app = getApplication<Application>()
@@ -715,21 +820,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 persist()
             }
             var filesDropped = false
-            // Chat 和 Work 分开了（见 docs/Chat与Work拆分方案.md）：断了自动接着做只有 Work 有；
-            // 花费到上限先问一声、压掉旧的大段工具结果、交付清单两边都有（工具调用次数不设上限，靠花费兜底）。
-            val work = !conv.isChat()
-            val workTitle = conv.title
-            // 回答期间开前台服务，切到后台也接着跑
-            WorkService.start(getApplication(), convId, workTitle, false)
             /** 几个对话同时在答时，弹窗上写明是哪个对话在问。 */
-            suspend fun ask(title: String, body: String, action: String, always: com.jack.ai.data.AllowRule? = null): Boolean =
-                confirmDuringReply(convId, workTitle, title, body, action, always)
+            suspend fun ask(title: String, body: String, action: String, always: com.jack.ai.data.AllowRule? = null) =
+                confirmDuringReply(convId, title, body, action, always)
             val limit = settings.workCostLimit
             // 接着做（自动或手动）沿用这件事已经花的钱；新消息、重新回答、复核从 0 算
-            val carried = if (extraUser != null && extraUser != REVIEW_PROMPT) taskSpend[convId] else null
+            val carried = if (extraUser != null && extraUser != REVIEW_PROMPT) taskSpend[convId]
+                ?: conv.messages.lastOrNull { it.role == "assistant" }?.cost?.takeIf { it > 0 }?.let { SpendGate.Progress(it, limit) }
+            else null
             val gate = SpendGate(limit, carried) { spent, over ->
-                if (!MainActivity.visible) com.jack.ai.data.Routines.notify(getApplication(), "work-ask-$convId",
-                    "需要你确认：$workTitle", "这次任务已经花了 ¥%.2f，打开看看要不要继续".format(spent), openChat = convId)
                 ask(
                     "这次任务已经花了 ¥%.2f".format(spent),
                     "超过了设定的 ¥%.2f。继续的话，再多花 ¥%.2f 会再问你。".format(over, limit),
@@ -742,15 +841,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             session.modelName = com.jack.ai.data.modelLabel(model)
             session.unlocked.addAll(unlockedStart)
             val level = thinking
-            val agent = Agent({ msgs, t -> client.stream(ep, msgs, level, settings.temperature, t) }, sendReasoning = thinkingOn, splitNotes = true)
+            val agent = Agent({ msgs, t -> client.stream(ep, msgs, level, settings.temperature, t, avoidUncertainReplay = true) }, sendReasoning = thinkingOn, splitNotes = true)
             // 插话队列就是这条活队列本身：上一条回答收尾时还没读到的插话，由这一条接着处理（回答结束时没用上的还会重发成新消息）。
             // 这里不能 clear()：上一条回答在收尾、新回答还没开始跑的窗口里，用户发的话会被 send() 当成插话塞进队列，clear 会把它静默丢掉
             val myInterjections = interjectionsOf(convId)
             val myReports = reportsOf(convId)
             running[convId] = reply.id
+            currentCoroutineContext().job.invokeOnCompletion { running.remove(convId, reply.id) }
             val reasoning = agent.reasoning
             val content = agent.content
             var lastFlush = 0L
+            var savedAt = android.os.SystemClock.elapsedRealtime()
+            var saving: Job? = null
             // 思考摘要：后台模型把一段段思考压成小标题（见 ThinkSummary）
             val summaries = java.util.concurrent.CopyOnWriteArrayList<com.jack.ai.data.ThinkStep>()
             fun steps() = (agent.notes + summaries).sortedBy { it.at }
@@ -766,10 +868,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val st = steps()
                 patchMessage(convId, reply.id) { it.copy(reasoning = r, content = c, trail = t, steps = st) }
             }
-            val summarizer = launchThinkSummarizer(settings, convId, reply.id, summaries, seenReasoning, answering, ::steps)
-            // 交付清单：先记下对话文件夹现在的样子，答完一比就知道交了哪些文件
+            // 先做可能挂起、取消的快照，再启用独立摘要任务，避免首次快照被取消后无人收尾。
             val wsDir = com.jack.ai.data.Workspace.dir(getApplication(), com.jack.ai.data.Workspace.key(conv))
             val before = withContext(Dispatchers.IO) { runCatching { com.jack.ai.data.Deliverables.snapshot(wsDir) }.getOrNull() }
+            val summarizer = launchThinkSummarizer(settings, convId, reply.id, summaries, seenReasoning, answering, ::steps)
             // 出错停下时记下是哪种错，能自动接着做的（网络断了、服务一时忙）就接着做
             var failure: Exception? = null
             var cancelled = false
@@ -777,13 +879,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 // 拼历史要读图、转码，放到后台线程，免得界面卡
                 // 按上一条回答当初一轮轮瘦身的样子重放一遍，追问时前面那一大段和上次发的一样，缓存照样命中（见 ContextSlim.replay）
                 val history = withContext(Dispatchers.Default) { buildHistory(toolSet != null).also { h -> ContextSlim.replay(h) { com.jack.ai.data.Spill.save(wsDir, it) } } }
-                // 工具执行前后都保存，前台被杀后目标续做才能区分已完成和结果不明。
+                suspend fun boundary(stage: String, tool: String? = null) {
+                    val app = getApplication<Application>()
+                    WorkService.awaitTurn(app, convId) { checkpointReply(convId, reply.id, "paused") }
+                    guardReplyBackground(convId, tool)
+                    checkpointReply(convId, reply.id, stage)
+                    guardReplyBackground(convId, tool)
+                }
+                // 创建目标的工具可能刚写盘，不能使用还没来得及更新的 UI 快照。
                 suspend fun checkpointGoal() {
-                    val g = goalOf(convId)?.takeIf { it.status == "active" } ?: return
                     withContext(Dispatchers.IO) {
-                        com.jack.ai.tools.TaskCheckpoint.save(
-                            com.jack.ai.tools.TaskCheckpoint.file(getApplication<Application>().filesDir, com.jack.ai.data.Goals.workId(convId)),
-                            g.id, history, gate.spent, run = g.id)
+                        val app = getApplication<Application>()
+                        val g = Goals.current(app, convId)?.takeIf { it.status == "active" } ?: return@withContext
+                        TaskCheckpoint.save(TaskCheckpoint.file(app.filesDir, Goals.workId(convId)), g.id, history, gate.spent, run = g.id)
                     }
                 }
                 agent.run(
@@ -791,12 +899,27 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     tools = toolSet,
                     maxRounds = { session.maxRounds },
                     maxToolCalls = { session.maxRounds },
+                    avoidUncertainReplay = true,
+                    beforeRequest = { _, _ -> boundary("request") },
                     execute = { name, args ->
+                        boundary("tool", name)
                         replyEngine.execute(getApplication(), settings, session, gate, name, args)
                     },
                     onText = {
                         val now = System.currentTimeMillis()
-                        if (now - lastFlush > 60) { lastFlush = now; flush() }
+                        if (now - lastFlush > 60) {
+                            lastFlush = now
+                            flush()
+                            WorkService.stream(getApplication(), convId)
+                            val tick = android.os.SystemClock.elapsedRealtime()
+                            if (tick - savedAt >= 20_000 && saving?.isActive != true) {
+                                savedAt = tick
+                                saving = viewModelScope.launch {
+                                    try { checkpointReply(convId, reply.id, null) }
+                                    catch (e: TaskCheckpoint.Blocked) { core.toast(e.message.orEmpty()) }
+                                }
+                            }
+                        }
                     },
                     onUsage = { ev ->
                         val total = ev.promptTokens + ev.completionTokens
@@ -812,7 +935,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             patchMessage(convId, reply.id) { it.copy(cost = total) }
                         }
                     },
-                    onTools = ::checkpointGoal,
+                    onTools = { flush(); checkpointGoal(); checkpointReply(convId, reply.id, "ready") },
                     onRound = { flush() },
                     // 调工具前那句话挪进了进度：马上刷一下界面，不然工具跑得久（下载）时回答里一直挂着这句
                     beforeTools = { flush(); checkpointGoal() },
@@ -866,6 +989,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     StopReport.build(m).takeIf { it.isNotEmpty() }?.let { m.copy(content = m.content.trimEnd() + it) } ?: m
                 }
                 throw e
+            } catch (e: TaskCheckpoint.Blocked) {
+                flush()
+                failure = e
+                patchMessage(convId, reply.id) { it.copy(error = e.message, replyStage = "review") }
             } catch (e: ApiException) {
                 flush()
                 failure = e
@@ -879,12 +1006,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 patchMessage(convId, reply.id) { it.copy(error = "出错了：${e.message}") }
             } finally {
                 stopping.remove(convId)
+                clearReplyBackgroundLoss(convId)
+                saving?.cancel()
                 summarizer?.cancel()
                 // 停止或出错时，把还在“搜索中”的标记清掉
                 // 顺便记下这条回答用了多久（回答底下那行总账用）
                 val ended = System.currentTimeMillis()
                 patchMessage(convId, reply.id) { m ->
+                    val interrupted = cancelled && m.replyStage in setOf("request", "tool")
                     m.copy(content = m.content.trimEnd(), searches = m.searches.map { if (it.pending) it.copy(pending = false) else it },
+                        replyStage = if (m.replyStage == "review" || interrupted) "review" else "",
+                        error = if (interrupted) "已停止。上一步可能已执行或计费，请核对后再继续。" else m.error,
                         durationMs = (ended - m.createdAt).coerceAtLeast(0))
                 }
                 running.remove(convId, reply.id)
@@ -899,6 +1031,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     val opened = session.unlocked.toSet()
                     updateConvQuiet(convId) { it.copy(skillTools = it.skillTools + opened) }
                 }
+                withContext(NonCancellable) {
+                    try { checkpointReply(convId, reply.id, null) }
+                    catch (e: TaskCheckpoint.Blocked) { core.toast(e.message.orEmpty()); persist() }
+                }
                 done()
                 persist()
                 // 这段聊天停下一阵后，在后台写进 Kavi 的经历流
@@ -908,11 +1044,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (extraUser != REVIEW_PROMPT) taskSpend[convId] = gate.progress
                 // 已经花到上限的不自动接着做：接了也是马上停下问，不如等用户看了再说
                 replyFollowUps(convId, reply.id, currentCoroutineContext()[Job], myInterjections, myReports, work, extraUser,
-                    toolsStopped = session.maxRounds == 0, underLimit = gate.underLimit, failure = failure)
+                    toolsStopped = session.maxRounds == 0, underLimit = gate.underLimit, failure = failure,
+                    paused = cancelled || failure is TaskCheckpoint.Blocked)
                 run {
                     val m = _state.value.conversations.firstOrNull { it.id == convId }?.messages?.firstOrNull { it.id == reply.id }
                     val result = m?.error ?: m?.content?.takeLast(200)?.trim().orEmpty().ifBlank { "已停止" }
-                    WorkService.finish(getApplication(), convId, workTitle, result, ui.tasked)
+                    WorkService.finish(getApplication(), convId, workTitle, result, work || ui.tasked,
+                        notifyResult = !cancelled, token = serviceToken)
                 }
                 compression.maybeAutoCompress(convId)
                 if (failure == null) maybeReviewMemory(convId)

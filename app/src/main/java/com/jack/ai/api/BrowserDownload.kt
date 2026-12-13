@@ -148,6 +148,8 @@ object BrowserDownload {
     interface Sink {
         /** append=true：断点续传，接着已经写的往后写；false 从头写。 */
         fun open(append: Boolean): OutputStream
+        /** 续传时，能检查本地长度的去处必须确认还在原来的位置。 */
+        fun openAt(offset: Long): OutputStream = open(offset > 0)
         /** 没下成：删掉写了一半的。 */
         fun discard()
     }
@@ -165,9 +167,35 @@ object BrowserDownload {
         var total = -1L
         var validator: String? = null
         var restart: () -> Unit = {}
+        internal var pausedSink: Sink? = null
+        internal var resource: okio.ByteString? = null
         fun interrupt() { interrupted = true; call?.cancel() }
     }
     class Interrupted : Exception()
+
+    /** 不能把磁盘满、目标失效等本地错误当作断网续传。写入失败时文件可能只接收了部分字节。 */
+    private inline fun <T> store(block: () -> T): T = try {
+        block()
+    } catch (e: IOException) {
+        throw DownloadException("无法写入下载文件，请检查存储空间和文件权限").also { it.initCause(e) }
+    }
+
+    private val contentRange = Regex("""bytes (\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+
+    /** 不把不同版本、错误位置或长度不明的分段拼成一个看似成功的文件。 */
+    private fun resumeEnd(resp: okhttp3.Response, offset: Long, total: Long, validator: String?): Pair<Long, Long> {
+        val parts = resp.header("Content-Range")?.let { contentRange.matchEntire(it.trim()) }?.groupValues
+        val start = parts?.get(1)?.toLongOrNull()
+        val end = parts?.get(2)?.toLongOrNull()
+        val size = parts?.get(3)?.toLongOrNull()
+        val length = resp.body?.contentLength() ?: -1
+        if (offset <= 0 || start != offset || end == null || size == null || end < offset || end >= size ||
+            (total >= 0 && total != size) || (length >= 0 && length != end - offset + 1) ||
+            validator == null || validator != resp.header("ETag")) {
+            throw DownloadException("续传的文件版本或位置不一致，请重新下载")
+        }
+        return (end + 1) to size
+    }
 
     /**
      * 下载一个文件，断了从断的地方接着下（网站支持的话，最多接 3 次；不支持就从头再来一次）。
@@ -195,6 +223,7 @@ object BrowserDownload {
         var total = control?.total ?: -1L
         // 续传时用来确认文件没变（网站给了才有）
         var validator: String? = control?.validator
+        var resource = control?.resource
         var resumes = 0
         var restarted = false
         while (true) {
@@ -204,7 +233,7 @@ object BrowserDownload {
                 .apply {
                     if (!cookie.isNullOrBlank()) header("Cookie", cookie)
                     if (req.referer.startsWith("http")) header("Referer", req.referer)
-                    if (got > 0) { header("Range", "bytes=$got-"); validator?.let { header("If-Range", it) } }
+                    if (got > 0) validator?.let { header("Range", "bytes=$got-"); header("If-Range", it) }
                 }.build()
             try {
                 if (control?.interrupted == true) throw Interrupted()
@@ -214,58 +243,70 @@ object BrowserDownload {
                 call.execute().use { resp ->
                     if (!resp.isSuccessful) throw DownloadException("网站拒绝了下载（${resp.code}）" + if (resp.code == 403 || resp.code == 401) "，可能要先在浏览器里登录" else "")
                     val body = resp.body ?: throw IOException("没有内容")
-                    val partial = got > 0 && resp.code == 206
+                    val type = resp.header("Content-Type").orEmpty()
+                    if (rejectPage && isPage(type)) throw PageException(resp.request.url.toString())
+                    // 强 ETag 只在同一个资源内标识版本。跳转目标不同不能拼接；不保存含签名的地址。
+                    val current = Buffer().writeUtf8(resp.request.url.toString()).sha256()
+                    if (resp.code == 206 && current != resource) throw DownloadException("续传目标已变化，请重新下载")
+                    val partial = if (resp.code == 206) resumeEnd(resp, got, total, validator) else null
+                    resource = current
                     if (out == null) {
-                        val type = resp.header("Content-Type").orEmpty()
-                        if (rejectPage && isPage(type)) throw PageException(resp.request.url.toString())
                         mime = type.substringBefore(';').trim().lowercase().ifBlank { req.mime }.ifBlank { "application/octet-stream" }
                         name = req.name.ifBlank { nameFor(resp.request.url.toString(), resp.header("Content-Disposition"), mime) }
                             .let { n -> if ('.' !in n) EXT[mime]?.let { "$n.$it" } ?: n else n }
-                        out = sink(name, mime)
+                        out = store { sink(name, mime) }
                     }
-                    validator = resp.header("ETag")?.takeUnless { it.startsWith("W/") } ?: resp.header("Last-Modified")
-                    if (!partial) {
+                    // 无强校验标识时只允许从头下载；同一秒内内容可能更新多次。
+                    validator = resp.header("ETag")?.takeIf { it.length >= 2 && it.first() == '"' && it.last() == '"' }
+                    if (partial == null) {
                         if (got > 0) control?.restart?.invoke()
                         got = 0
                         total = body.contentLength()
-                    } else if (total < 0) {
-                        total = resp.header("Content-Range")?.substringAfter('/')?.toLongOrNull() ?: -1
-                    }
-                    control?.let { it.offset = got; it.total = total; it.validator = validator }
+                    } else total = partial.second
+                    control?.let { it.offset = got; it.total = total; it.validator = validator; it.resource = current }
                     if (total > limit) throw DownloadException("文件有 ${sizeText(total)}，超过了 ${sizeText(limit)} 的上限")
                     var lastReport = got
                     body.byteStream().use { input ->
-                        out!!.open(partial).use { o ->
+                        val o = store { out!!.openAt(got) }
+                        try {
                             val buf = ByteArray(64 * 1024)
                             while (true) {
                                 if (control?.interrupted == true) throw Interrupted()
                                 val n = input.read(buf)
                                 if (n < 0) break
+                                if (n > limit - got) throw DownloadException("下载超过了 ${sizeText(limit)} 的上限，已停下")
+                                if (partial != null && got + n > partial.first) throw DownloadException("续传内容超出声明范围")
+                                store { o.write(buf, 0, n) }
                                 got += n
-                                if (got > limit) throw DownloadException("下载超过了 ${sizeText(limit)} 的上限，已停下")
-                                o.write(buf, 0, n)
                                 control?.offset = got
                                 if (got - lastReport > 256 * 1024) { lastReport = got; progress(got, total) }
                             }
+                        } finally {
+                            // 网络读取和本地关闭都出错时，以本地失败为准，不续写未知长度的文件。
+                            store { o.close() }
                         }
                     }
                     // 网站说了多大却没给够：当成断了
                     if (total > 0 && got < total) throw IOException("下载到一半断了（${sizeText(got)} / ${sizeText(total)}）")
                     progress(got, total)
+                    control?.pausedSink = null
+                    control?.resource = null
                     return Result(name, mime, got)
                 }
-            } catch (e: Interrupted) {
-                throw e
-            } catch (e: IOException) {
-                if (control?.interrupted == true) throw Interrupted()
-                // 还没开始写就断了，或者已经接过 3 次：从头再来一次，再不行就算了
-                if (got > 0 && resumes < 3) { resumes++; continue }
-                if (!restarted) { restarted = true; got = 0; continue }
-                out?.discard()
-                throw e
             } catch (e: Exception) {
-                out?.discard()
+                if (e is Interrupted || (e is IOException && control?.interrupted == true)) {
+                    if (out != null) control?.pausedSink = out
+                    throw Interrupted()
+                }
+                if (e is IOException) {
+                    if (got > 0 && validator != null && resumes < 3) { resumes++; continue }
+                    if (!restarted) { restarted = true; validator = null; continue }
+                }
+                (out ?: control?.pausedSink)?.discard()
+                control?.let { it.pausedSink = null; it.offset = 0; it.total = -1; it.validator = null; it.resource = null }
                 throw e
+            } finally {
+                control?.call = null
             }
         }
     }

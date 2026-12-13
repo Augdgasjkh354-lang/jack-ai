@@ -1,6 +1,8 @@
 package com.jack.ai.data.workflow
 
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -131,6 +133,13 @@ class WfStepError(message: String) : Exception(message)
 
 /** 工作流做事要用的本事，App 里接上真的工具、模型、通知；测试里换成假的。出错就抛异常。 */
 interface WfHost {
+    /** 后台实例每步核对原始授权；编辑器试跑没有对应的持久化实例。 */
+    suspend fun blocked(): String? = null
+
+    /** 付款、外发、模型计费等结果不明时，用户设置的通用重试也不能直接重放。 */
+    fun canRepeat(step: WfStep): Boolean = step.type !in setOf("ai", "message", "notify") &&
+        (step.type != "tool" || !WfGrants.asks(step.tool))
+
     /** [step] 是正在跑的那一步（看有没有保存时的授权）。 */
     suspend fun tool(name: String, args: JsonObject, step: WfStep): String
     /** 返回模型的回答和花了多少钱（元）。 */
@@ -174,7 +183,12 @@ class WorkflowEngine(private val host: WfHost, private val clock: () -> Long = S
         var count = 0
         var last: JsonElement = JsonPrimitive("")
 
-        fun log(l: WfStepLog) { logs += l; onStep(l) }
+        fun log(l: WfStepLog) {
+            logs += l
+            try { onStep(l) } catch (e: java.io.IOException) {
+                throw Failed("无法保存步骤进度，已停止。请检查剩余空间并核对操作记录。")
+            }
+        }
 
         suspend fun exec(s: WfStep, at: String): JsonElement? = when (s.type) {
             "tool" -> {
@@ -211,8 +225,16 @@ class WorkflowEngine(private val host: WfHost, private val clock: () -> Long = S
 
         suspend fun runList(list: List<WfStep>, at: String) {
             for (s in list) {
+                currentCoroutineContext().ensureActive()
                 if (++count > MAX_STEPS) throw Limit("一共跑了 $MAX_STEPS 步还没完，停了（是不是循环太多了）")
                 val t0 = clock()
+                suspend fun checkLive() {
+                    val reason = host.blocked() ?: return
+                    log(WfStepLog(s.id, s.name.ifBlank { label(s) }, s.type, at, t0, clock() - t0, ok = false, error = reason))
+                    // 授权改变不能由“跳过”或“重试”绕过。
+                    throw Failed(reason)
+                }
+                checkLive()
                 when (s.type) {
                     "if" -> {
                         val yes = try { WfTemplate.test(s.cond ?: WfCond(), vars) } catch (e: WfStepError) {
@@ -241,6 +263,7 @@ class WorkflowEngine(private val host: WfHost, private val clock: () -> Long = S
                     else -> {
                         var tries = 0
                         while (true) {
+                            if (tries > 0) checkLive()
                             val before = cost
                             val input = describeInput(s, vars)
                             try {
@@ -255,12 +278,15 @@ class WorkflowEngine(private val host: WfHost, private val clock: () -> Long = S
                                 log(WfStepLog(s.id, s.name.ifBlank { label(s) }, s.type, at, t0, clock() - t0, ok = false, error = e.why)); throw e
                             } catch (e: kotlinx.coroutines.CancellationException) {
                                 throw e
+                            } catch (e: Failed) {
+                                throw e
                             } catch (e: Exception) {
-                                val why = e.message ?: e.javaClass.simpleName
-                                if (s.onError == "retry" && tries < s.retries) { tries++; delay(1000L * tries); continue }
-                                log(WfStepLog(s.id, s.name.ifBlank { label(s) }, s.type, at, t0, clock() - t0, ok = false, skipped = s.onError == "skip",
+                                val safe = host.canRepeat(s)
+                                val why = (e.message ?: e.javaClass.simpleName) + if (safe) "" else "。请先核对此步骤的结果或用量，未自动重试。"
+                                if (safe && s.onError == "retry" && tries < s.retries) { tries++; delay(1000L * tries); continue }
+                                log(WfStepLog(s.id, s.name.ifBlank { label(s) }, s.type, at, t0, clock() - t0, ok = false, skipped = safe && s.onError == "skip",
                                     input = input, error = why.take(SHOW), costYuan = cost - before))
-                                if (s.onError == "skip") { vars[s.varName] = JsonPrimitive(""); break }
+                                if (safe && s.onError == "skip") { vars[s.varName] = JsonPrimitive(""); break }
                                 throw Failed("「${s.name.ifBlank { label(s) }}」出错：$why")
                             }
                         }

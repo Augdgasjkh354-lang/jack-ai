@@ -50,7 +50,10 @@ data class RemoteInvite(val code: String, val expires: Long)
 data class RemoteMember(val id: String, val name: String, val admin: Boolean, val me: Boolean, val created: Long, val lastSeen: Long)
 
 /** 来取一次的结果：新消息、用户回了的确认（id → 同不同意）、要停的回答（用户消息的 id）。 */
-data class RemotePoll(val messages: List<RemoteMessage>, val answers: Map<String, Boolean>, val stops: List<Long>)
+data class RemotePoll(val messages: List<RemoteMessage>, val answers: Map<String, Boolean>, val stops: List<Long>,
+                      val presenceSeq: Long? = null, val presenceAccepted: Boolean? = null)
+
+internal enum class RemoteSignal(val wire: String) { PAUSED("paused"), RESTRICTED("restricted"), STOPPED("stopped") }
 
 /**
  * 和「Kavi 远程」站点说话（站点代码在仓库的 remote-site/）：手机主动去取，不用公网地址。
@@ -60,6 +63,8 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     internal var outbox: RemoteOutbox? = null
     private val base = base.trim().trimEnd('/')
     private val client = http.newBuilder().callTimeout(60, TimeUnit.SECONDS).build()
+    // 老站点取件即标已领。沿用 60 秒总预算，不为刷新绿点提前打断，也不让网络库自动重发取件。
+    private val singleAttempt by lazy { client.newBuilder().retryOnConnectionFailure(false).followRedirects(false).build() }
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -71,7 +76,10 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
     private fun call(path: String, body: RequestBody? = null, vararg query: Pair<String, String>): String {
         val req = Request.Builder().url(url(path, *query)).header("Authorization", "Bearer $key")
             .apply { if (body != null) post(body) }.build()
-        client.newCall(req).execute().use { r ->
+        val transport = if (path == "/api/device/poll" || path == "/api/device/presence") singleAttempt else client
+        val request = transport.newCall(req)
+        if (path == "/api/device/presence") request.timeout().timeout(3, TimeUnit.SECONDS)
+        request.execute().use { r ->
             val text = r.body?.string().orEmpty()
             if (r.code == 401) throw IOException(if ("尚未认领" in text) "站点还没被认领：点「连接站点」" else "站点不认这把密钥：可能站点重新部署过、被站长移出了，或者还没加入")
             if (path == "/api/device/reply" && r.code in listOf(400, 404, 410, 413, 422)) throw RemoteOutbox.Rejected(r.code)
@@ -150,8 +158,24 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
             (result["features"] as? JsonArray)?.contains(JsonPrimitive("conversationModes")) == true
     }
 
-    fun poll(modes: Boolean = false): RemotePoll {
-        val o = json.parseToJsonElement(call("/api/device/poll", null, "protocol" to (if (modes) "5" else "4"))).jsonObject
+    internal fun signal(seq: Long, state: RemoteSignal) {
+        post("/api/device/presence", buildJsonObject { put("seq", seq); put("state", state.wire) })
+    }
+
+    fun poll(modes: Boolean = false, presenceSeq: Long? = null): RemotePoll {
+        val query = buildList {
+            add("protocol" to if (modes) "5" else "4")
+            if (presenceSeq != null) add("presenceSeq" to presenceSeq.toString())
+        }
+        val o = json.parseToJsonElement(call("/api/device/poll", null, *query.toTypedArray())).jsonObject
+        if ("error" in o || o["messages"] !is JsonArray) throw IOException("未收到有效的取件回执")
+        val v1 = presenceSeq != null && o["presenceV1"] == JsonPrimitive(true)
+        val high = if (v1) o.str("presenceSeq").toLongOrNull()?.takeIf { it in 1..RemoteSequence.MAX } else null
+        if (v1) {
+            if (high == null) throw IOException("站点未确认心跳序号")
+            if (o["presenceAccepted"] == JsonPrimitive(false)) return RemotePoll(emptyList(), emptyMap(), emptyList(), high, false)
+            if (high != presenceSeq || o["presenceAccepted"] != JsonPrimitive(true)) throw IOException("站点未确认本次心跳")
+        }
         val msgs = (o["messages"] as? JsonArray).orEmpty().map { it.jsonObject }.map { m ->
             RemoteMessage(
                 id = m.str("id").toLong(), conv = m.str("conv"), text = m.str("text"),
@@ -162,11 +186,12 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
         }
         val answers = (o["answers"] as? JsonArray).orEmpty().map { it.jsonObject }.associate { a -> a.str("id") to (a.str("ok") == "true") }
         val stops = (o["stops"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.content?.toLongOrNull() }
-        return RemotePoll(msgs, answers, stops)
+        return RemotePoll(msgs, answers, stops, high, if (v1) true else null)
     }
 
     /** 写回答（同一条消息反复写，网页上实时更新）。state：running / done / error。 */
-    fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String, actualModel: Pair<String, String>? = null) {
+    fun reply(replyTo: Long, text: String, steps: List<String>, files: List<RemoteFile>, state: String,
+              actualModel: Pair<String, String>? = null, deferDelivery: Boolean = false) {
         val payload = buildJsonObject {
             put("reply_to", replyTo); put("text", text); put("state", state)
             actualModel?.let { (ref, label) -> put("actualModelRef", ref); put("actualModelLabel", label) }
@@ -174,6 +199,10 @@ class RemoteClient(base: String, private val key: String, http: OkHttpClient) {
             put("files", buildJsonArray { files.forEach { add(json.encodeToJsonElement(RemoteFile.serializer(), it)) } })
         }
         val queue = outbox
+        if (deferDelivery) {
+            if (state == "done" || state == "error") queue?.defer(replyTo, payload)
+            return
+        }
         if (queue != null && (state == "done" || state == "error")) queue.finish(replyTo, payload, ::postReply)
         else postReply(payload)
     }

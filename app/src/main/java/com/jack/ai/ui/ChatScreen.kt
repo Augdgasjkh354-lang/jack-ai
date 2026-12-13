@@ -231,15 +231,23 @@ internal fun ChatScreen(
     var showFiles by remember { mutableStateOf(false) }
     var showTasks by remember { mutableStateOf(false) }
     val goalRuns by com.jack.ai.data.GoalWorker.runningIds.collectAsStateWithLifecycle()
+    val manuallyPaused by com.jack.ai.WorkService.pausedIds.collectAsStateWithLifecycle()
     val remote by com.jack.ai.RemoteService.activity.collectAsStateWithLifecycle()
     val downloads by remember { androidx.compose.runtime.derivedStateOf {
         DownloadCounts.from(com.jack.ai.data.browser.BrowserDownloads.tasks)
     } }
-    val tasks = state.taskOverview(goalRuns, remote, downloads)
+    val tasks = state.taskOverview(goalRuns, remote, downloads, manuallyPaused)
     val keyboard = LocalSoftwareKeyboardController.current
     fun openTasks() {
         keyboard?.hide()
         showTasks = true
+    }
+    val openTasksFromNotice by TaskCenterEntry.open.collectAsStateWithLifecycle()
+    LaunchedEffect(openTasksFromNotice) {
+        if (openTasksFromNotice) {
+            openTasks()
+            TaskCenterEntry.open.value = false
+        }
     }
     var memoryOf by remember { mutableStateOf<Conversation?>(null) }
     val bg = MaterialTheme.colorScheme.background

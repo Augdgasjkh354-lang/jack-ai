@@ -71,9 +71,28 @@ object BackgroundRun {
         Vendor.OTHER -> emptyList()
     }
 
-    /** 系统省电限制放行了没有。 */
-    fun unrestricted(ctx: Context): Boolean =
-        runCatching { (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).isIgnoringBatteryOptimizations(ctx.packageName) }.getOrDefault(true)
+    /** 系统只报告电池优化名单，不代表后台一定不受限。 */
+    fun batteryExemption(ctx: Context): Boolean? =
+        runCatching { ctx.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(ctx.packageName) }.getOrNull()
+
+    fun unrestricted(ctx: Context): Boolean = batteryExemption(ctx) == true
+
+    fun openBatterySettings(ctx: Context) {
+        if (!start(ctx, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) openAppDetails(ctx)
+    }
+
+    fun openNotificationSettings(ctx: Context, channel: String?) {
+        if (channel != null && start(ctx, Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName).putExtra(Settings.EXTRA_CHANNEL_ID, channel))) return
+        if (!start(ctx, Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                .putExtra(Settings.EXTRA_APP_PACKAGE, ctx.packageName))) openAppDetails(ctx)
+    }
+
+    fun openAlarmSettings(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= 31 && start(ctx, Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                Uri.fromParts("package", ctx.packageName, null)))) return
+        openAppDetails(ctx)
+    }
 
     /** 申请放行省电限制：先弹系统的「允许在后台运行」窗口，弹不出来就打开省电设置的列表。 */
     fun askUnrestricted(ctx: Context) {
@@ -95,7 +114,7 @@ object BackgroundRun {
         return false
     }
 
-    private fun openAppDetails(ctx: Context) {
+    fun openAppDetails(ctx: Context) {
         start(ctx, Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null)))
     }
 

@@ -53,6 +53,26 @@ class WorkflowTriggersTest {
         assertFalse(File(Workflows.filesDir(ctx, "g1"), "旧.txt").exists())
     }
 
+    @Test fun revokedBetweenStepsMustPreventLaterDeletion() = runBlocking {
+        // 只创建并操作 Robolectric 测试目录里的合成文件。撤销时这条任务已经在执行。
+        val w = Workflows.save(ctx, WfGrants.apply(Workflow(id = "fixture", name = "撤销测试", steps = listOf(
+            WfStep(id = "new", type = "file", file = "synthetic.txt", text = "test-only"),
+            WfStep(id = "delete", type = "tool", tool = "delete_file", onError = "skip",
+                args = buildJsonObject { put("name", "synthetic.txt") }))), approved = true))
+        val target = File(Workflows.filesDir(ctx, w.id), "synthetic.txt")
+        val result = Workflows.run(ctx, w, "schedule", executionId = "fixture") { step ->
+            if (step.stepId == "new") {
+                assertEquals("test-only", target.readText())
+                Workflows.update(ctx, w.id) { it.copy(grants = emptyList()) }
+                assertTrue(Workflows.get(ctx, w.id)!!.grants.isEmpty())
+            }
+        }
+        assertEquals("failed", result.status)
+        assertTrue(result.error, result.error.contains("授权已撤销"))
+        assertEquals("test-only", target.readText())
+        assertFalse(result.steps.last().skipped)
+    }
+
     @Test fun notificationTriggerMatches() {
         val t = WfTrigger("notify", app = "淘宝", keyword = "快递, 取件")
         assertTrue(Workflows.matches(t, "com.taobao.taobao", "淘宝", "物流", "您的快递已到驿站"))

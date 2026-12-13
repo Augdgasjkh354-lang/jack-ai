@@ -39,6 +39,8 @@ class RoutineSchedulingTest {
         assertFalse(ranYesterday.copy(lastRunAt = at(2026, 11, 26, 8, 0)).missedRepeat(now))
         // 刚建的、从没跑过：不把今天已经过去的那次补出来
         assertFalse(daily.missedRepeat(now))
+        assertTrue(daily.copy(scheduledAt = at(2026, 11, 26, 7, 59)).missedRepeat(now))
+        assertFalse(ranYesterday.copy(scheduledAt = at(2026, 11, 26, 8, 1)).missedRepeat(now))
         // 过了 12 小时就不补了，等下一次
         assertFalse(ranYesterday.missedRepeat(at(2026, 11, 26, 21, 0)))
         // 关着的不补
@@ -101,5 +103,47 @@ class RoutineSchedulingTest {
         assertEquals("¥279", o.value)
         assertFalse(Routines.KEEP_MARK in o.text)
         assertTrue(o.text.startsWith("现在 ¥279"))
+    }
+
+    @Test fun twoTriggersCannotReclaimTheSameClockSlotOrAnEditedSchedule() {
+        val slot = at(2026, 11, 26, 8, 0)
+        val now = slot + 90_000
+        assertEquals(slot, Routines.dueAt(daily, now, slot))
+        assertEquals(null, Routines.dueAt(daily.copy(lastRunAt = now), now, slot))
+        assertEquals(null, Routines.dueAt(daily.copy(minute = 1), now, slot))
+        assertEquals(null, Routines.dueAt(daily.copy(enabled = false), now))
+        assertEquals(null, Routines.dueAt(watch, now))
+    }
+
+    @Test fun replayFenceSurvivesProcessLossAndCompetingWorkers() {
+        val dir = java.nio.file.Files.createTempDirectory("kavi-schedule").toFile()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(10)
+        try {
+            fun disk(epoch: String = "local") = ScheduleJournal(dir, "routine", "同一条安排", epoch)
+            val tickets = List(10) { n -> pool.submit<ScheduledTicket?> { disk().begin("job-$n", 100, null) } }
+            val winner = tickets.mapNotNull { it.get() }.single()
+            disk().progress(winner, 3, 0.45)
+            val recovered = disk().read()!!
+            assertEquals(3, recovered.steps)
+            assertEquals(0.45, recovered.cost, 0.0)
+            assertEquals(ScheduledTicket.State.RECHECK, recovered.state(winner.worker, 120))
+            assertEquals(null, disk().begin(winner.worker, 120, recovered))
+            disk().finish(winner)
+            val done = disk().read()!!
+            assertEquals(ScheduledTicket.State.FINISHED, done.state(winner.worker, 121))
+            assertEquals(ScheduledTicket.State.NEW, done.state(winner.worker, 1_000_100, 900_000))
+            val next = disk().begin(winner.worker, 1_000_100, done, periodic = true)!!
+            assertTrue(winner.run != next.run)
+            disk().finish(winner)
+            assertFalse(disk().read()!!.done)
+            assertEquals(null, disk("restored").read())
+            val file = dir.resolve("schedule").listFiles()!!.single()
+            file.writeText("{")
+            assertTrue(runCatching { disk().begin("unsafe", 1_000_101, null) }.isFailure)
+            assertEquals("{", file.readText())
+        } finally {
+            pool.shutdownNow()
+            dir.deleteRecursively()
+        }
     }
 }

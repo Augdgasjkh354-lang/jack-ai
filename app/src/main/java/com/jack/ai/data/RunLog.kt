@@ -42,11 +42,13 @@ data class RunRecord(
     val retry: Boolean = false,
 ) {
     /** 「running」超过 30 分钟还没结束：多半是进程被系统杀了。 */
-    fun interrupted(now: Long = System.currentTimeMillis()) = status == "running" && now - startedAt > 30 * 60_000L
+    fun interrupted(now: Long = System.currentTimeMillis()) = status == "running" && now - startedAt > 30 * 60_000L && id !in RunLog.active
 
     fun statusText(now: Long = System.currentTimeMillis()): String = when {
         interrupted(now) -> "中途被打断（App 可能被系统关掉了）"
         status == "running" -> "正在跑"
+        status == "waiting" -> note.ifBlank { "等后台条件满足再开始" }
+        status == "review" -> "等待核对，未自动重跑"
         status == "ok" -> if (kind == "watch") "条件满足了" else "完成"
         status == "not_met" -> "查过了，条件还没满足"
         status == "paused" -> "连着几次没做成，已经暂停"
@@ -60,6 +62,7 @@ data class RunRecord(
 }
 
 object RunLog {
+    internal val active = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private const val PER_ROUTINE = 20
     private const val TOTAL = 300
     private val json = Json { ignoreUnknownKeys = true }
@@ -83,9 +86,7 @@ object RunLog {
         val perRoutine = newestFirst(list).groupBy { it.routineId }.values.flatMap { it.take(PER_ROUTINE) }.map { it.id }.toSet()
         val kept = list.filter { it.id in perRoutine }.takeLast(TOTAL)
         val f = file(ctx)
-        val tmp = File(f.parentFile, f.name + ".tmp")
-        tmp.writeText(json.encodeToString(ListSerializer(RunRecord.serializer()), kept))
-        tmp.renameTo(f)
+        SafeFile.writeText(f, json.encodeToString(ListSerializer(RunRecord.serializer()), kept))
     }
 
     fun start(ctx: Context, r: Routine): String {

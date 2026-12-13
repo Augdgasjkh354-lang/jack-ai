@@ -8,16 +8,15 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
-import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
-import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.jack.ai.MainActivity
 import com.jack.ai.R
+import com.jack.ai.data.background.BackgroundPolicy
 import com.jack.ai.api.DeepSeekClient
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -94,11 +93,9 @@ object Proactive {
         return (x intersect y).size >= minOf(x.size, y.size) * 0.8
     }
 
-    private fun dayOf(t: Long) = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(t))
+    internal fun dayOf(t: Long) = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(t))
 
     // ---------- 调度 ----------
-
-    private val constraints = Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()
 
     fun schedule(ctx: Context, enabled: Boolean) {
         val wm = WorkManager.getInstance(ctx)
@@ -106,7 +103,7 @@ object Proactive {
             if (!enabled) { wm.cancelUniqueWork("nudge-$name"); return@forEach }
             val req = PeriodicWorkRequestBuilder<NudgeWorker>(24, TimeUnit.HOURS)
                 .setInitialDelay(delayTo(hm.first, hm.second), TimeUnit.MILLISECONDS)
-                .setConstraints(constraints)
+                .setConstraints(scheduledConstraints(ctx))
                 .setInputData(workDataOf("slot" to name))
                 .build()
             wm.enqueueUniquePeriodicWork("nudge-$name", ExistingPeriodicWorkPolicy.UPDATE, req)
@@ -216,11 +213,15 @@ Output only one JSON object: {"send": true or false, "kind": "a two-or-three-wor
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         fun fb(v: String, code: Int) = PendingIntent.getBroadcast(ctx, id * 4 + code, Intent(ctx, NudgeFeedback::class.java)
             .putExtra("at", n.at).putExtra("v", v).putExtra("nid", id), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val preview = !Store(ctx).loadSettings().appLock &&
+            ctx.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == false
+        val body = if (preview) n.text else "打开 Kavi 查看详情"
         val notification = NotificationCompat.Builder(ctx, CHANNEL)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setSmallIcon(R.drawable.ic_widget_chat)
             .setContentTitle("Kavi")
-            .setContentText(n.text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(n.text))
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setAutoCancel(true)
             .setContentIntent(open)
             .addAction(0, "有用", fb("useful", 1))
@@ -239,11 +240,27 @@ class NudgeWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
     override suspend fun doWork(): Result =
         (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
 
-    private suspend fun runAdmitted(): Result = try {
-        Proactive.check(applicationContext, inputData.getString("slot").orEmpty())
-        Result.success()
-    } catch (e: Exception) {
-        if (runAttemptCount < 1) Result.retry() else Result.failure()
+    private suspend fun runAdmitted(): Result {
+        val ctx = applicationContext
+        val slot = inputData.getString("slot") ?: return Result.failure()
+        if (runAttemptCount > 0 || !BackgroundPolicy.evaluate(ctx).allowNetwork) return Result.success()
+        return try {
+            // 可选回看不追补。一次请求是否计费未知时，等下一个正常时段，不能把重投当作新任务。
+            val journal = ScheduleJournal(ctx.noBackupFilesDir, "nudge", slot, "1")
+            val now = System.currentTimeMillis()
+            val day = Proactive.dayOf(now)
+            val old = journal.read()
+            if (old != null && (old.worker == day || old.started >= now)) return Result.success()
+            if (old?.done == false) journal.finish(old)
+            val ticket = journal.begin(day, now, old?.copy(done = true)) ?: return Result.success()
+            Proactive.check(ctx, slot)
+            journal.finish(ticket)
+            Result.success()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.failure()
+        }
     }
 }
 

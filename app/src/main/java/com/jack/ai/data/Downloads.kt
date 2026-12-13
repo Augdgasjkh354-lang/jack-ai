@@ -11,6 +11,9 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 import kotlinx.serialization.Serializable
 
 /** 下载记录里的一条：下载记录页列出来，能打开、分享、重下。uri 是 content:// 或 file://；path 是存在对话文件夹里时的路径。 */
@@ -32,15 +35,52 @@ object Downloads {
     const val PHONE_FOLDER = "Kavi"
     const val PHONE_WHERE = "手机的「下载/$PHONE_FOLDER」文件夹"
 
+    /** 没写完的文件不出现在对话、项目或备份中，取消也不能删到同名的其他成果。 */
+    internal class PendingFile(private val dir: File, private val name: String, scratch: File) : BrowserDownload.Sink {
+        private val part = File.createTempFile(".tmp-download-", ".part", scratch.apply { mkdirs() })
+
+        override fun open(append: Boolean): OutputStream = FileOutputStream(part, append)
+        override fun openAt(offset: Long): OutputStream {
+            val stream = FileOutputStream(part, offset > 0)
+            try {
+                if (stream.channel.size() != offset) throw IOException("下载暂存文件已变化")
+                return stream
+            } catch (failure: Throwable) {
+                stream.close()
+                throw failure
+            }
+        }
+        override fun discard() { part.delete() }
+
+        fun <T> publish(prepare: (File) -> T): T {
+            try {
+                FileChannel.open(part.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+                return synchronized(Downloads) {
+                    val target = Workspace.uniqueFile(dir, name)
+                    val result = prepare(target)
+                    // 同一卷新建目录项不能覆盖已有文件。部分旧版外部存储不支持硬链接，退回无覆盖移动。
+                    try {
+                        Files.createLink(target.toPath(), part.toPath())
+                    } catch (e: Exception) {
+                        if (e !is IOException && e !is UnsupportedOperationException) throw e
+                        Files.move(part.toPath(), target.toPath())
+                    }
+                    result
+                }
+            } finally {
+                discard()
+            }
+        }
+    }
+
     /** 存进某个文件夹（同名加编号）。 */
     fun toDir(ctx: Context, dir: File, name: String, mime: String): Target {
-        val f = Workspace.uniqueFile(dir, name)
-        val sink = object : BrowserDownload.Sink {
-            override fun open(append: Boolean): OutputStream = FileOutputStream(f, append)
-            override fun discard() { f.delete() }
-        }
+        val stage = if (dir.absolutePath.startsWith(ctx.filesDir.absolutePath + File.separator)) ctx.cacheDir else dir
+        val sink = PendingFile(dir, name, stage)
         return Target(sink) {
-            Saved(f.name, androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f), mime, "对话文件夹", f)
+            sink.publish { f ->
+                Saved(f.name, androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f), mime, "对话文件夹", f)
+            }
         }
     }
 
@@ -68,13 +108,29 @@ object Downloads {
         val sink = object : BrowserDownload.Sink {
             override fun open(append: Boolean): OutputStream =
                 resolver.openOutputStream(uri, if (append) "wa" else "wt") ?: throw IOException("打不开要写的文件")
-            override fun discard() { runCatching { resolver.delete(uri, null, null) } }
+            override fun openAt(offset: Long): OutputStream {
+                if (offset > 0 && resolver.openFileDescriptor(uri, "r")?.use { it.statSize } != offset)
+                    throw IOException("下载暂存文件已变化")
+                return open(offset > 0)
+            }
+            private var publishing = false
+            @Synchronized override fun discard() {
+                if (!publishing) runCatching { resolver.delete(uri, null, null) }
+            }
+            @Synchronized fun publish() {
+                // 一旦发出发布请求，取消或回执丢失都不能删除可能已经交给用户的文件。
+                publishing = true
+                if (resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null) != 1)
+                    throw IOException("未确认文件已保存，请先检查下载目录")
+            }
         }
         return Target(sink) {
-            resolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-            // 重名时系统会自动改名，以系统里的为准
-            val shown = resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
-                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: name
+            sink.publish()
+            // 成功发布后再查显示名失败，不能把已写好的文件报为失败。
+            val shown = runCatching {
+                resolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
+                    ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull() ?: name
             Saved(shown, uri, mime, "手机的「下载/$folder」文件夹")
         }
     }

@@ -275,6 +275,8 @@ class ToolSession(
         } catch (e: Exception) {
             val err = errorText(e)
             ui.finished(label, SearchRecord(label, error = err))
+            if (e is TaskCheckpoint.Blocked) throw e
+            ToolTimeout.checkWriteFailure(e)
             "工具调用失败：$err"
         }
     }

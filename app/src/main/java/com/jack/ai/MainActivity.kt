@@ -130,6 +130,7 @@ class MainActivity : FragmentActivity() {
 
     /** 开了应用锁时，是否需要解锁。 */
     private var locked by mutableStateOf(false)
+    internal val browserInputAllowed: Boolean get() = !locked && !waitingConsent
     private val stack = mutableStateListOf<Screen>()
     private val reading = com.jack.ai.ui.ChatPositions()
     /** 下一次换页是点底栏换的：淡入淡出，不是「进一页」的滑动。 */
@@ -170,7 +171,12 @@ class MainActivity : FragmentActivity() {
         vm.reloadLibrary()
         vm.reloadRoutines()
         vm.mergeInbox()
-        if (locked) unlock()
+        if (locked) unlock() else syncRemote()
+    }
+
+    /** 只有真正打开、解锁主界面才恢复普通连接；后台任务创建 ViewModel 不算用户打开应用。 */
+    private fun syncRemote() {
+        if (visible && !locked && vm.state.value.settings.remoteOn) RemoteService.sync(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -236,6 +242,7 @@ class MainActivity : FragmentActivity() {
                 stack.clear(); (sub?.let { screenOf(it) } ?: screenOf(t))?.let { stack.add(it) }
             }
             ACTION_OPEN_CHAT -> { stack.clear(); vm.mergeInbox(intent.getStringExtra("convId")) }
+            "$packageName.OPEN_RUNNING_TASKS" -> { stack.clear(); com.jack.ai.ui.TaskCenterEntry.open.value = true }
             // 工作流的通知：直接打开那个工作流，看是哪一步出的事
             ACTION_OPEN_WORKFLOW -> {
                 stack.clear(); stack.add(Screen.Routines); stack.add(Screen.Workflows)
@@ -297,13 +304,14 @@ class MainActivity : FragmentActivity() {
 
     fun unlock() {
         if (prompting) return
-        if (!canLock()) { locked = false; return }
+        if (!canLock()) { locked = false; syncRemote(); return }
         prompting = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 prompting = false
                 locked = false
                 lastActive = SystemClock.elapsedRealtime()
+                syncRemote()
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -588,7 +596,11 @@ class MainActivity : FragmentActivity() {
         /** 上次用 Kavi 的时间（聊天页和浏览器共用）：离开超过 30 秒再回来才上锁，两边来回切不锁。 */
         var lastActive = 0L
         /** App 现在是否在眼前（Work 任务做完时据此决定要不要发通知）。 */
-        @Volatile var visible = false
+        private val visibleState = kotlinx.coroutines.flow.MutableStateFlow(false)
+        internal val visibility: kotlinx.coroutines.flow.StateFlow<Boolean> = visibleState
+        var visible: Boolean
+            get() = visibleState.value
+            set(value) { visibleState.value = value }
 
         const val ACTION_NEW_CHAT = "com.jack.ai.NEW_CHAT"
         const val ACTION_VOICE = "com.jack.ai.VOICE"

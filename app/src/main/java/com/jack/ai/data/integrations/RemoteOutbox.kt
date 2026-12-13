@@ -37,11 +37,16 @@ internal class RemoteOutbox(
             post(payload)
         } catch (e: IOException) {
             if (e is Rejected || !connected()) return
-            val f = File(dir, "$prefix$id.json")
-            val saved = runCatching { SafeFile.writeText(f, payload.toString()) }.isSuccess
-            synchronized(waiting) { waiting[f] = Pending(System.currentTimeMillis(), if (saved) null else payload) }
-            changed()
+            defer(id, payload)
         }
+    }
+
+    internal fun defer(id: Long, payload: JsonObject) {
+        if (!connected()) return
+        val f = File(dir, "$prefix$id.json")
+        val saved = runCatching { SafeFile.writeText(f, payload.toString()) }.isSuccess
+        synchronized(waiting) { waiting[f] = Pending(System.currentTimeMillis(), if (saved) null else payload) }
+        changed()
     }
 
     /** 用原消息编号更新同一条回答。只有同一连接取件成功后才补发，断网就等下一次。 */
