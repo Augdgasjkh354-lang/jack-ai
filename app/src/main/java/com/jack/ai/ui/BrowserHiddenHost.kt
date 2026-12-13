@@ -37,6 +37,8 @@ fun BrowserHiddenHost(modifier: Modifier = Modifier, working: Boolean = true, co
     if (b.inlineHosts > 0) return
     val last = b.agentAt
     if (last == 0L) return
+    // 网页窗口不是 Compose 状态。先订阅代次，异步唤醒或重建之后也能重新挂载。
+    val generation = b.hostGen
     var now by remember(last) { mutableLongStateOf(System.currentTimeMillis()) }
     if (!b.agentActive(now)) return
     LaunchedEffect(last) {
@@ -45,8 +47,8 @@ fun BrowserHiddenHost(modifier: Modifier = Modifier, working: Boolean = true, co
     val ctx = LocalContext.current
     // 从实时画面切回来时先取对话自己的标签页，别先把别人的网页搬过来一帧。
     fun ownTab() = com.jack.ai.tools.BrowserLock.tabForConv(convId)?.takeIf { it.web != null }
-    var agentTab by remember(convId) { mutableStateOf(ownTab()) }
-    LaunchedEffect(convId) {
+    var agentTab by remember(convId, generation) { mutableStateOf(ownTab()) }
+    LaunchedEffect(convId, generation) {
         while (true) { delay(500); agentTab = ownTab() }
     }
     // 用户正开着浏览器页看这一页：不从它那里拿走（拿走的话浏览器页只剩一块空底），等用户离开浏览器页再来要
@@ -57,7 +59,7 @@ fun BrowserHiddenHost(modifier: Modifier = Modifier, working: Boolean = true, co
     val fullH = with(density) { dm.heightPixels.toDp() }
     Box(modifier.size(1.dp).clipToBounds()) {
         val own = agentTab
-        key(b.hostGen, own) {
+        key(generation, own) {
             AndroidView(
                 factory = { own?.web?.let { w -> (w.parent as? android.view.ViewGroup)?.removeView(w); w } ?: b.claim(ctx) },
                 modifier = Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).requiredSize(fullW, fullH),
