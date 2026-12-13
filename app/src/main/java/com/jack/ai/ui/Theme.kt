@@ -174,7 +174,7 @@ fun JackTheme(mode: ThemeMode, accent: String = "mono", fontScale: Float = 1f, a
             colorScheme = colors,
             shapes = AppShapes,
             typography = typography,
-            content = content,
+            content = { SystemMotion(content) },
         )
     }
 }

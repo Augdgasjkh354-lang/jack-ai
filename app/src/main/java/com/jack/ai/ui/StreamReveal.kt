@@ -4,7 +4,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -22,11 +23,12 @@ import androidx.compose.ui.text.buildAnnotatedString
  */
 object StreamReveal {
     /** 每条消息已经放出来多少字。消息滑出屏幕再滑回来时接着放，不会从头重放。 */
-    internal val shown = HashMap<String, Int>()
+    internal val shown: MutableMap<String, Int> = object : LinkedHashMap<String, Int>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?) = size > 256
+    }
 
     /** 还有字没放完（回答已经收完了也可能还在放）：聊天列表据此继续跟着往下走。 */
-    var pending by mutableStateOf(false)
-        internal set
+    internal val pending = mutableStateMapOf<String, Int>()
 
     /** 这一帧放多少字。backlog 是还没放出来的字数，dt 是距上一帧的秒数，live 是模型是否还在输出。 */
     internal const val LIVE_RATE = 100.0
@@ -59,7 +61,18 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
     val grewAt = remember(id) { longArrayOf(0L) }
     val latest by rememberUpdatedState(full)
     val live by rememberUpdatedState(streaming)
-    LaunchedEffect(id, streaming) {
+    // 列表换页时同一条消息可能短暂显示两次，按显示实例计数。
+    if (len < full.length) DisposableEffect(id) {
+        StreamReveal.pending[id] = (StreamReveal.pending[id] ?: 0) + 1
+        onDispose {
+            val left = (StreamReveal.pending[id] ?: 1) - 1
+            if (left == 0) StreamReveal.pending.remove(id) else StreamReveal.pending[id] = left
+        }
+    }
+    // 追上正文、墨迹干透就停止取帧。下一段到达时从原来的字数继续。
+    val moving = len != full.length || tail > 0f
+    LaunchedEffect(id, streaming, ink, moving) {
+        if (!moving && !streaming) return@LaunchedEffect
         var acc = 0.0
         var last = 0L
         while (true) {
@@ -74,11 +87,10 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
             val backlog = target - len
             if (backlog <= 0) {
                 StreamReveal.shown[id] = len
-                if (!live && tail <= 0f) { StreamReveal.pending = false; break }
+                if (tail <= 0f) break
                 acc = 0.0
                 continue
             }
-            StreamReveal.pending = true
             acc += StreamReveal.charsPerSecond(backlog, live) * dt
             val step = acc.toInt()
             if (step > 0) {
@@ -89,6 +101,7 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
                 len = next
                 StreamReveal.shown[id] = len
                 grewAt[0] = now
+                if (ink) tail = INK_TAIL
             }
         }
         tail = 0f

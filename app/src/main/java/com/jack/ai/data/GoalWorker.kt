@@ -7,9 +7,18 @@ import com.jack.ai.WorkService
 import com.jack.ai.tools.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。连续续做最多五轮，每轮开始前持久计数。 */
 class GoalWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
+    companion object {
+        // 仅已经过预算、轮数检查的续做在这里。等待网络和调度的目标不算正在执行。
+        private val running = MutableStateFlow<Set<String>>(emptySet())
+        internal val runningIds = running.asStateFlow()
+    }
+
     override suspend fun doWork(): Result {
         val id = inputData.getString("convId") ?: return Result.failure()
         val ctx = applicationContext
@@ -36,6 +45,7 @@ class GoalWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 fun endRound() = Goals.change(ctx, id) { g -> if (g?.id == goal.id) g.copy(inRound = false) else g }
                 if (admitted.id != goal.id || admitted.status != "active") return Result.success()
                 title = goal.objective
+                running.update { it + id }
                 WorkService.start(ctx, id, title, true)
                 runCatching { setForeground(WorkService.foregroundInfo(ctx)) }
                 val result = try {
@@ -91,6 +101,7 @@ class GoalWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 }
             }
         } finally {
+            running.update { it - id }
             Goals.workers.remove(id, owner)
             WorkService.finish(ctx, id, title, "目标续做已停止", true, notifyResult = false)
         }

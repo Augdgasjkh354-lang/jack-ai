@@ -54,6 +54,62 @@ class SmoothStreamTest {
     }
 
     @Test
+    fun idleStreamResumesAndPendingBelongsToVisibleMessage() {
+        var full by mutableStateOf("")
+        var visible by mutableStateOf(true)
+        var shown = ""
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            if (visible) shown = rememberRevealedText("active", full, true)
+            rememberRevealedText("history", "旧回答", false)
+        }
+        rule.mainClock.advanceTimeBy(500)
+        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { full = "第一段" }
+        rule.mainClock.advanceTimeBy(600)
+        assertEquals(full, shown)
+        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { full += "后".repeat(300) }
+        rule.mainClock.advanceTimeBy(100)
+        assertTrue(shown.length in 4..30)
+        assertTrue(StreamReveal.pending.containsKey("active"))
+        assertFalse(StreamReveal.pending.containsKey("history"))
+        visible = false
+        rule.mainClock.advanceTimeBy(100)
+        assertFalse(StreamReveal.pending.containsKey("active"))
+    }
+
+    @Test
+    fun motionChangesDuringAnswerPreserveText() {
+        var saving by mutableStateOf(false)
+        var reduced by mutableStateOf(false)
+        var effects by mutableStateOf(true)
+        lateinit var shown: RevealedInk
+        rule.mainClock.autoAdvance = false
+        rule.setContent {
+            androidx.compose.runtime.CompositionLocalProvider(
+                LocalPowerSave provides saving, LocalReducedMotion provides reduced, LocalRichFx provides effects,
+            ) { shown = rememberRevealedInk("motion", "字".repeat(300), true) }
+        }
+        rule.mainClock.advanceTimeBy(200)
+        assertTrue(shown.tail > 0f)
+        val length = shown.text.length
+        saving = true
+        rule.mainClock.advanceTimeBy(100)
+        assertEquals(0f, shown.tail)
+        assertTrue(shown.text.length > length)
+        saving = false
+        reduced = true
+        rule.mainClock.advanceTimeBy(100)
+        assertEquals(0f, shown.tail)
+        reduced = false
+        effects = false
+        rule.mainClock.advanceTimeBy(100)
+        assertEquals(0f, shown.tail)
+        effects = true
+        rule.mainClock.advanceTimeBy(100)
+        assertTrue(shown.tail > 0f)
+    }
+
+    @Test
     fun oldMessagesShowAtOnce() {
         var shown = ""
         rule.setContent { shown = rememberRevealedText("old", "以前的回答", false) }
@@ -84,7 +140,10 @@ class SmoothStreamTest {
         var text by mutableStateOf("开始")
         val (ls, _) = chat { text }
         frames()
-        repeat(10) { text += "新的一行字。".repeat(20) + "\n"; frames(50) }
+        repeat(10) {
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { text += "新的一行字。".repeat(20) + "\n" }
+            frames(50)
+        }
         frames()
         assertFalse("在底部时没跟上", ls().canScrollForward)
     }
@@ -99,7 +158,10 @@ class SmoothStreamTest {
         assertFalse(fb().on)
         val index = ls().firstVisibleItemIndex
         val offset = ls().firstVisibleItemScrollOffset
-        repeat(10) { text += "新的一行字。".repeat(20) + "\n"; frames(50) }
+        repeat(10) {
+            androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { text += "新的一行字。".repeat(20) + "\n" }
+            frames(50)
+        }
         frames()
         // 正在看的那段不动：不被拽到底，也不跳
         assertEquals(index, ls().firstVisibleItemIndex)

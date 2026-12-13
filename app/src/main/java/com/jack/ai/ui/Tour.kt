@@ -1,11 +1,6 @@
 package com.jack.ai.ui
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.animation.core.VectorConverter
@@ -192,9 +187,7 @@ fun TourOverlay(tour: String = Tour.CHAT, onTry: () -> Unit = {}) {
         val goal = target ?: Rect(Offset(w / 2, h / 2), Size.Zero)
         val box = remember { Animatable(goal, Rect.VectorConverter) }
         LaunchedEffect(goal) { box.animateTo(goal, Springs.defaultSpatial()) }
-        val glow by rememberInfiniteTransition(label = "tour").animateFloat(0.35f, 0.85f,
-            infiniteRepeatable(tween(1100), RepeatMode.Reverse), label = "glow")
-        val still = reduceMotion()
+        val glow by statusPulse(1100, peak = 0.85f, fixed = 0.6f)
         // 暗层 + 挖空：画一个「整屏减去那个圆角框」的形状（奇偶填充），不用擦除，哪种绘制方式下面的按钮都透得出来
         Canvas(
             Modifier.fillMaxSize()
@@ -210,7 +203,7 @@ fun TourOverlay(tour: String = Tour.CHAT, onTry: () -> Unit = {}) {
                 if (r.width > 1f) addRoundRect(androidx.compose.ui.geometry.RoundRect(r, corner))
             }
             drawPath(shade, Color.Black.copy(alpha = 0.62f))
-            if (r.width > 1f) drawRoundRect(Color.White.copy(alpha = if (still) 0.6f else glow), r.topLeft, r.size, corner, style = Stroke(2.dp.toPx()))
+            if (r.width > 1f) drawRoundRect(Color.White.copy(alpha = glow), r.topLeft, r.size, corner, style = Stroke(2.dp.toPx()))
         }
         // 说明气泡：目标在下半屏就放在它上面，在上半屏就放在下面；没有目标就放中间
         val bubbleW = minOf(maxWidth - 32.dp, 380.dp)

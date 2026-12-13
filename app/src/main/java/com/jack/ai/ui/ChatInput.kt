@@ -99,7 +99,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.togetherWith
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -816,14 +815,13 @@ private fun VoiceBar(modifier: Modifier) {
     val secs by androidx.compose.runtime.produceState(0L, VoiceInput.startedAt) {
         while (true) { value = (System.currentTimeMillis() - VoiceInput.startedAt) / 1000; kotlinx.coroutines.delay(250) }
     }
-    val pulse by androidx.compose.animation.core.rememberInfiniteTransition(label = "rec").animateFloat(0.35f, 1f,
-        androidx.compose.animation.core.infiniteRepeatable(androidx.compose.animation.core.tween(700), androidx.compose.animation.core.RepeatMode.Reverse), label = "dot")
     Row(modifier.heightIn(min = 44.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(32.dp).clip(CircleShape).clickable(onClickLabel = "不要了") { VoiceInput.cancel() }, contentAlignment = Alignment.Center) {
             Icon(Icons.Default.Close, "取消", Modifier.size(18.dp), tint = colors.onSurfaceVariant)
         }
         Spacer(Modifier.width(6.dp))
         if (listening) {
+            val pulse by statusPulse(700)
             Box(Modifier.size(8.dp).graphicsLayer { alpha = pulse }.clip(CircleShape).background(Color(0xFFE5484D)))
             Spacer(Modifier.width(8.dp))
             // 五根竖条，中间高两边低，跟着音量一起动

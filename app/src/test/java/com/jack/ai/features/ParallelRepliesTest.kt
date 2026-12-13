@@ -2,6 +2,11 @@ package com.jack.ai.features
 
 import android.app.Application
 import com.jack.ai.WorkService
+import com.jack.ai.KaviApp
+import com.jack.ai.UiState
+import com.jack.ai.data.Conversation
+import com.jack.ai.data.Project
+import com.jack.ai.data.Routines
 import com.jack.ai.data.Store
 import com.jack.ai.tools.BrowserLock
 import kotlinx.coroutines.CoroutineScope
@@ -29,16 +34,18 @@ class ParallelRepliesTest {
     fun confirmsQueueUpOneAtATime() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Application
         val core = AppCore(app, Store(app), CoroutineScope(Dispatchers.Unconfined))
-        val a = async { core.confirm("发邮件？", "A", "发送") }
-        val b = async { core.confirm("删文件？", "B", "删除") }
+        val a = async { core.confirm("发邮件？", "A", "发送", convId = "a") }
+        val b = async { core.confirm("删文件？", "B", "删除", convId = "b") }
         yield()
         // 先问先到的那个，后来的排在后面，不把前一个挤掉
         val first = core.state.value.confirm!!
         assertEquals("A", first.body)
+        assertEquals(listOf("a", "b"), core.state.value.confirmations.map { it.convId })
         core.answerConfirm(first.id, true)
         assertTrue(withTimeout(1000) { a.await() })
         val second = core.state.value.confirm!!
         assertEquals("B", second.body)
+        assertEquals("b", second.convId)
         core.answerConfirm(second.id, false)
         assertFalse(withTimeout(1000) { b.await() })
         assertNull(core.state.value.confirm)
@@ -74,5 +81,28 @@ class ParallelRepliesTest {
         val two = WorkService.summaryText(listOf("c1" to Triple("写周报", "联网搜索", false), "c2" to Triple("比价", "", true)))
         assertEquals("2 个在同时进行", two.first)
         assertEquals("写周报：联网搜索\n比价：进行中…", two.second)
+        val state = UiState(conversations = listOf(Conversation(id = "a"), Conversation(id = "b", projectId = "x")),
+            projects = listOf(Project("x", "隐私", isolated = true)))
+        val rows = listOf("a" to Triple("周报", "保存", false), "b" to Triple("合同", "秘密查询", true))
+        assertEquals("周报：保存\nWork：打开 Kavi 查看进度", WorkService.summaryText(rows, state::canPreviewTask).second)
+        val locked = state.copy(settings = state.settings.copy(appLock = true))
+        assertFalse(WorkService.summaryText(rows, locked::canPreviewTask).second.contains("周报"))
+    }
+
+    @Test fun confirmationNotificationKeepsTheDestinationAndHidesBothPreviews() {
+        val app = RuntimeEnvironment.getApplication() as KaviApp
+        runCatching { androidx.work.WorkManager.initialize(app, androidx.work.Configuration.Builder().build()) }
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
+        val vm = app.chatViewModel
+        vm._state.value = UiState(conversations = listOf(Conversation(id = "c", projectId = "p")),
+            projects = listOf(Project(id = "p", name = "隐私", isolated = true)))
+        Routines.notify(app, "confirm-c", "私密文件名", "私密正文", openChat = "c")
+        val n = app.getSystemService(android.app.NotificationManager::class.java).activeNotifications
+            .single { it.id == "confirm-c".hashCode() }.notification
+        for (v in listOf(n, n.publicVersion)) {
+            assertEquals("Kavi 等你确认", v.extras.getCharSequence(android.app.Notification.EXTRA_TITLE))
+            assertEquals("打开 Kavi 查看详情", v.extras.getCharSequence(android.app.Notification.EXTRA_TEXT))
+        }
+        assertEquals("c", org.robolectric.Shadows.shadowOf(n.contentIntent).savedIntent.getStringExtra("convId"))
     }
 }

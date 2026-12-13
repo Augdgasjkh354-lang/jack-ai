@@ -40,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.update
 import com.jack.ai.data.Project
 import com.jack.ai.data.hasAnyKey
 import com.jack.ai.ui.ChatScreen
@@ -130,6 +131,7 @@ class MainActivity : FragmentActivity() {
     /** 开了应用锁时，是否需要解锁。 */
     private var locked by mutableStateOf(false)
     private val stack = mutableStateListOf<Screen>()
+    private val reading = com.jack.ai.ui.ChatPositions()
     /** 下一次换页是点底栏换的：淡入淡出，不是「进一页」的滑动。 */
     private val tabJump = booleanArrayOf(false)
     /** 从分享菜单「交给 Kavi 工作流」进来的文字：等用户挑一个工作流。 */
@@ -215,8 +217,8 @@ class MainActivity : FragmentActivity() {
                 stack.clear(); vm.newChat()
                 intent.getStringExtra("prefill")?.let { vm.receiveText(it) }
             }
-            // Chat 和 Work 合并了：以前钉在桌面上的「新 Work」也开新对话
-            ACTION_NEW_WORK -> { stack.clear(); vm.newChat() }
+            // 兼容以前钉到桌面的「新 Work」，只切换新草稿，不启动任务。
+            ACTION_NEW_WORK -> { stack.clear(); vm.newChat(); vm.setDraftWork(true) }
             // 悬浮球或长按电源键叫出来：带上当前屏幕开个新对话
             com.jack.ai.a11y.ScreenAsk.ACTION -> {
                 stack.clear()
@@ -316,6 +318,20 @@ class MainActivity : FragmentActivity() {
         )
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        if (!waitingConsent) {
+            val current = vm.state.value
+            outState.putStringArrayList("kavi.routes", stack.savedRoutes())
+            outState.putString("kavi.chat", current.currentId)
+            reading.save(current.currentId, outState)
+            if (current.currentId == null) {
+                outState.putString("kavi.project", current.draftProjectId)
+                outState.putBoolean("kavi.work", current.draftWork)
+            }
+        }
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         CrashLog.install(this)
         super.onCreate(savedInstanceState)
@@ -335,7 +351,14 @@ class MainActivity : FragmentActivity() {
         val lastCrash = CrashLog.take(this)
         PDFBoxResourceLoader.init(applicationContext)
         enableEdgeToEdge()
-        if (!vm.state.value.settings.hasAnyKey() && savedInstanceState == null) stack.add(Screen.Settings())
+        val routes = savedInstanceState?.getStringArrayList("kavi.routes")
+        if (routes != null) {
+            vm._state.update { it.restoreChat(savedInstanceState.getString("kavi.chat"),
+                savedInstanceState.getString("kavi.project"), savedInstanceState.getBoolean("kavi.work")) }
+            stack.addAll(vm.state.value.restoreRoutes(routes))
+            reading.restore(savedInstanceState.getString("kavi.chat"), savedInstanceState)
+        } else if (!vm.state.value.settings.hasAnyKey()) stack.add(Screen.Settings())
+        // 重建时 intent 仍可能是上一次分享、录音或发送的请求。
         if (savedInstanceState == null) handleIntent(intent)
         setContent {
             val state by vm.state.collectAsStateWithLifecycle()
@@ -396,7 +419,7 @@ class MainActivity : FragmentActivity() {
                 val page: @Composable (Screen?) -> Unit = { screen ->
                     when (screen) {
                         null -> ChatScreen(
-                            vm = vm,
+                            vm = vm, reading = reading,
                             state = state,
                             onOpenSettings = { stack.add(Screen.Settings()) },
                             onOpenSettingsPage = { if (it == "USAGE") stack.add(Screen.Usage) else stack.add(Screen.Settings(it)) },
@@ -428,16 +451,17 @@ class MainActivity : FragmentActivity() {
                             }
                         }
                         Screen.Routines -> RoutinesScreen(vm = vm, state = state, onBack = back, onOpenWorkflows = { stack.add(Screen.Workflows) },
-                            onOpenChat = { id -> vm.select(id); stack.clear() })
+                            onOpenChat = { id -> vm.openSavedConversation(id).also { if (it) stack.clear() } },
+                            onOpenReview = { stack.add(Screen.Review) })
                         Screen.Workflows -> com.jack.ai.ui.WorkflowsScreen(onBack = back)
                         Screen.Library -> LibraryScreen(vm = vm, state = state, onBack = back)
                         Screen.Tables -> TablesScreen(onBack = back)
                         Screen.Review -> ReviewScreen(vm = vm, state = state, onBack = back)
-                        Screen.Apps -> com.jack.ai.ui.AppsScreen(state = state, onBack = back, onOpenChat = { id -> vm.select(id); stack.clear() }, onTogglePage = vm::togglePage, onDevelop = { vm.openStudio(it); stack.clear() })
+                        Screen.Apps -> com.jack.ai.ui.AppsScreen(state = state, onBack = back, onOpenChat = { id -> if (vm.openSavedConversation(id)) stack.clear() }, onTogglePage = vm::togglePage, onDevelop = { vm.openStudio(it); stack.clear() })
                         Screen.Downloads -> com.jack.ai.ui.DownloadsScreen(onBack = back)
                         Screen.Games -> com.jack.ai.ui.GamesScreen(vm = vm, state = state, onBack = back, onOpenChat = { stack.clear() })
                         is Screen.Page -> com.jack.ai.ui.PageScreen(vm = vm, state = state, rel = screen.rel, onBack = back, onOpenChat = { stack.clear() })
-                        Screen.Files -> com.jack.ai.ui.FileLibraryScreen(state = state, onBack = back, onOpenChat = { id -> vm.select(id); stack.clear() })
+                        Screen.Files -> com.jack.ai.ui.FileLibraryScreen(state = state, onBack = back, onOpenChat = { id -> if (vm.openSavedConversation(id)) stack.clear() })
                         Screen.Memory -> MemoryScreen(vm = vm, state = state, onBack = back)
                         Screen.Skills -> SkillsScreen(vm = vm, settings = state.settings, onBack = back)
                         Screen.Usage -> UsageScreen(vm = vm, state = state, onBack = back)
@@ -496,14 +520,26 @@ class MainActivity : FragmentActivity() {
                 }
                 // 工具执行前的确认（发邮件之类），在哪个页面都能弹出来
                 state.confirm?.let { req ->
+                    val source = state.conversations.firstOrNull { it.id == req.convId }
+                    val origin = source?.takeIf { it.id != state.currentId || state.streamingIds.size > 1 }?.let {
+                        if (it.projectId != null && state.project(it.projectId)?.isolated != false && it.projectId != state.currentProjectId) "隐私项目对话"
+                        else "对话「${it.title.take(40)}」"
+                    }
                     AlertDialog(
                         onDismissRequest = { vm.answerConfirm(req.id, false) },
                         // 点外面不算「取消」：手指碰一下空白处，Kavi 就当被拒了、白干一场。返回键和「取消」照常拒绝
                         properties = androidx.compose.ui.window.DialogProperties(dismissOnClickOutside = false),
                         title = { Text(req.title) },
                         text = {
-                            Text(req.body, Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState()),
-                                style = MaterialTheme.typography.bodyMedium)
+                            androidx.compose.runtime.key(req.id) {
+                                androidx.compose.foundation.layout.Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                                    val remaining = state.confirmations.size - 1
+                                    val caption = listOfNotNull(origin, "另有 $remaining 项待确认".takeIf { remaining > 0 }).joinToString(" · ")
+                                    if (caption.isNotEmpty()) Text(caption, Modifier.padding(bottom = 8.dp),
+                                        style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                                    Text(req.body, style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
                         },
                         confirmButton = {
                             androidx.compose.foundation.layout.Row {

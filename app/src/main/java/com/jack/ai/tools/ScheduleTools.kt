@@ -103,8 +103,8 @@ internal suspend fun ToolSession.makeRoutine(kind: String, args: JsonObject): St
         if (asked !in REPEAT_LABELS) throw IllegalArgumentException(
             "提醒和任务的 repeat 只支持 none、daily、weekdays、weekly。每月、每年重复的事用日历（add_calendar_event 的 repeat），或者告诉用户这里设不了")
         val repeat = asked
-        val r = if (kind == "reminder") Routine(kind = "reminder", title = args["text"].text(), hour = h, minute = m, repeat = repeat, date = date)
-        else Routine(kind = "task", title = args["title"].text(), prompt = args["prompt"].text(), hour = h, minute = m, repeat = repeat, date = date,
+        val r = if (kind == "reminder") Routine(kind = "reminder", sourceProjects = setOfNotNull(conv.projectId), title = args["text"].text(), hour = h, minute = m, repeat = repeat, date = date)
+        else Routine(kind = "task", sourceProjects = setOfNotNull(conv.projectId), title = args["title"].text(), prompt = args["prompt"].text(), hour = h, minute = m, repeat = repeat, date = date,
             offPeak = args["off_peak"].text() == "true", work = args["work"].text() == "true")
         if (r.nextAt() == null) throw IllegalArgumentException("这个时间已经过去了")
         withContext(Dispatchers.Main) { host.saveRoutine(r) }
@@ -259,6 +259,7 @@ private suspend fun ToolSession.updateRoutine(old: Routine, args: JsonObject): S
     val name = when (old.kind) { "reminder" -> "提醒"; "watch" -> "监控"; else -> "任务" }
     return runTool("修改$name：${old.title}") {
         val r = editedRoutine(old, args, System.currentTimeMillis())
+            .copy(sourceProjects = old.sourceProjects?.plus(setOfNotNull(conv.projectId)))
         if (r == old.copy(enabled = true) && old.enabled) return@runTool "没有要改的地方（给的内容和原来一样）。" to SearchRecord("修改$name：没变")
         withContext(Dispatchers.Main) { host.saveRoutine(r) }
         "已改好$name「${r.title}」：${r.describe()}。编号还是 ${r.id.take(8)}。" + verifySaved(r.id) to SearchRecord("修改$name：${r.title}")
@@ -364,7 +365,7 @@ private suspend fun ToolSession.makeWatch(args: JsonObject, name: String): Strin
         val untilText = args["until"].text().trim()
         val until = if (untilText.isEmpty()) now + 3 * 86_400_000L else parseUntil(untilText, now, every)
         val r = Routine(
-            kind = "watch", title = name.ifBlank { prompt.take(20) }, prompt = prompt, hour = 0, minute = 0,
+            kind = "watch", sourceProjects = setOfNotNull(conv.projectId), title = name.ifBlank { prompt.take(20) }, prompt = prompt, hour = 0, minute = 0,
             everyMin = every, until = until.coerceAtMost(now + 30 * 86_400_000L),
             then = args["then"].text().trim(),
             keep = args["keep_watching"].text() == "true",

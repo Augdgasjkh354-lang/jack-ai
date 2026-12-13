@@ -15,6 +15,7 @@ import com.jack.ai.data.Conversation
 import com.jack.ai.data.GeneratedFile
 import com.jack.ai.data.InboxItem
 import com.jack.ai.data.Spill
+import com.jack.ai.data.integrations.RemoteApprovals
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteFile
 import com.jack.ai.data.integrations.RemoteMessage
@@ -29,7 +30,6 @@ import com.jack.ai.data.activeSkills
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.globalAllowed
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
@@ -37,9 +37,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 回一条从站点来的消息（用户在 iPhone、电脑上问的）：和手机上的 Chat 一样，记忆、文件、邮件、浏览器、技能都能用。
@@ -48,13 +46,8 @@ import java.util.concurrent.ConcurrentHashMap
  * 「操作其他 App」要用户在设置里单独允许远程用。
  */
 object RemoteChat {
-    /** 等用户在网页上回答的确认：id → 结果。RemoteService 取到答案时填上。 */
-    val pending = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
-    private const val CONFIRM_WAIT_MS = 10 * 60_000L
-
-    fun answered(id: String, ok: Boolean) { pending.remove(id)?.complete(ok) }
-
-    suspend fun reply(ctx: Context, client: RemoteClient, m: RemoteMessage) = coroutineScope {
+    internal suspend fun reply(ctx: Context, client: RemoteClient, m: RemoteMessage, approvals: RemoteApprovals,
+                               waiting: (Boolean) -> Unit) = coroutineScope {
         val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
@@ -86,6 +79,16 @@ object RemoteChat {
             return@coroutineScope
         }
         var conv: Conversation = resolved
+        // 站点消息编号在同一对话内固定。已落盘的轮次即使重连后再收到，也不能再次调用工具。
+        fun turnId(role: String) = java.util.UUID.nameUUIDFromBytes("$convId/${m.id}/$role".toByteArray()).toString()
+        val userId = turnId("user")
+        val answerId = turnId("assistant")
+        if (conv.messages.any { it.id == userId }) {
+            if (conv.messages.none { it.id == answerId }) {
+                client.reply(m.id, "上次执行中断，请核对已有结果后再决定是否重新发送。", emptyList(), emptyList(), "error")
+            }
+            return@coroutineScope
+        }
         val chat = conv.isChat()
         val wsDir = com.jack.ai.data.Workspace.dir(ctx, com.jack.ai.data.Workspace.key(conv))
 
@@ -97,7 +100,7 @@ object RemoteChat {
                 if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
             }.onFailure { notices += "文件「${f.name}」没取到：${it.message}" }.getOrNull()
         }
-        val user = ChatMessage(role = "user", content = m.text, attachments = atts)
+        val user = ChatMessage(id = userId, role = "user", content = m.text, attachments = atts)
         conv = conv.copy(messages = conv.messages + user, updatedAt = System.currentTimeMillis())
         saveConv(store, conv)
 
@@ -132,12 +135,10 @@ object RemoteChat {
             override fun notice(text: String) { notices += text }
             override fun progress(text: String) { steps += text }
             override suspend fun confirm(title: String, body: String, action: String): Boolean {
-                val id = withContext(Dispatchers.IO) { client.ask(m.id, title, body, action) }
-                val wait = CompletableDeferred<Boolean>().also { pending[id] = it }
                 steps += "等你在这边确认：$title"
-                val ok = withTimeoutOrNull(CONFIRM_WAIT_MS) { wait.await() }
-                if (ok == null) { pending.remove(id); runCatching { withContext(Dispatchers.IO) { client.cancelAsk(id) } } }
-                return ok == true
+                return withContext(Dispatchers.IO) {
+                    approvals.confirm({ client.ask(m.id, title, body, action) }, client::cancelAsk, waiting) && store.stillConnected(s)
+                }
             }
         })
         session.remote = true
@@ -205,21 +206,32 @@ object RemoteChat {
         }
         // 收尾：存对话、传文件、写最后一版回答（被停下也要写完）
         withContext(NonCancellable + Dispatchers.IO) {
-            val uploaded = made.mapNotNull { f -> runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull() }
-            val body = agent.content.toString().ifBlank { agent.lastRound } +
+            // 旧站点也能工作：等最后一次进度写完，不能让迟到的进度盖住最终回复。
+            pusher.join()
+            val uploaded = made.mapNotNull { f ->
+                if (!store.stillConnected(s)) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
+            }
+            if (uploaded.size < made.size) notices += "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。"
+            val content = agent.content.toString().ifBlank { agent.lastRound } +
                 (if (stopped) "\n\n（已停止）" else "") +
-                (error?.let { "\n\n出错了：$it" } ?: "") +
                 (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
+            // 网页只有一块正文。手机端单独显示错误，今日回顾也能识别未完成的回答。
+            val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
             runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
                 actualKey?.let(catalog::receipt)) }
             val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
-            val answer = ChatMessage(role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = actualKey ?: model,
+            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = actualKey ?: model,
                 trail = agent.trail.toList(), files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
                 appVersion = com.jack.ai.data.appVersion(ctx))
             val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
             saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()))
             // App 里也能看到这一轮
-            store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text, result = body, files = files, remote = true))
+            store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
+                result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
+                work = conv.work, remoteMode = conv.remoteMode))
+            withContext(Dispatchers.Main) {
+                if (com.jack.ai.MainActivity.visible) (ctx.applicationContext as KaviApp).chatViewModel.mergeInbox()
+            }
         }
     }
 

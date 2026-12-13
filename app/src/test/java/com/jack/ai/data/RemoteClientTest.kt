@@ -12,6 +12,11 @@ import java.io.File
 import java.io.IOException
 import com.jack.ai.data.integrations.ClaimResult
 import com.jack.ai.data.integrations.RemoteClient
+import com.jack.ai.data.integrations.RemoteOutbox
+import com.jack.ai.data.integrations.RemoteFile
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import java.nio.file.Files
 
 /**
  * 和真的站点（remote-site/，本地用 `npx wrangler dev` 跑起来、不设 KAVI_KEY）走一遍：Kavi 认领站点 → 网页扫码配对 → 网页发消息带文件 → Kavi 取到、下载文件 → 问确认、网页回答 →
@@ -20,6 +25,56 @@ import com.jack.ai.data.integrations.RemoteClient
 class RemoteClientTest {
     private val base = System.getenv("REMOTE_SITE_URL").orEmpty()
     private val key = System.getenv("REMOTE_SITE_KEY").orEmpty()
+
+    @Test fun onlyTheFinalPacketIsResentAfterReconnectingWithTheSameIdentity() {
+        val root = Files.createTempDirectory("outbox").toFile()
+        try {
+            MockWebServer().use { site ->
+                val url = site.url("/").toString()
+                var connected = true
+                fun queue() = RemoteOutbox(root, url, "local-key", { connected }) {}
+                val client = RemoteClient(url, "local-key", OkHttpClient()).apply { outbox = queue() }
+                site.enqueue(MockResponse().setResponseCode(503))
+                runCatching { client.reply(7, "进度", emptyList(), emptyList(), "running") }
+                assertEquals(0, client.outbox!!.count)
+                site.takeRequest()
+                site.enqueue(MockResponse().setResponseCode(503))
+                client.reply(7, "最后的回答", listOf("步骤"), listOf(RemoteFile("k", "报告")), "done", "ref" to "模型")
+                val body = site.takeRequest().body.readUtf8()
+                client.outbox = queue()
+                assertEquals(1, client.outbox!!.count)
+                connected = false
+                client.resendReplies()
+                assertEquals(2, site.requestCount)
+                connected = true
+                site.enqueue(MockResponse().setBody("""{"ok":true}"""))
+                client.resendReplies()
+                client.resendReplies()
+                assertEquals(3, site.requestCount)
+                assertEquals(body, site.takeRequest().body.readUtf8())
+                assertEquals(0, queue().count)
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test fun deletedMessagesAndSwitchedAccountsDoNotReceiveOldFinalPackets() {
+        val root = Files.createTempDirectory("outbox").toFile()
+        try {
+            fun queue(key: String) = RemoteOutbox(root, "https://fixture.invalid", key, { true }) {}
+            val first = queue("a")
+            val payload = kotlinx.serialization.json.buildJsonObject {}
+            first.finish(1, payload) { throw RemoteOutbox.Rejected(404) }
+            assertEquals(0, first.count)
+            first.finish(2, payload) { throw IOException("断网") }
+            assertEquals(1, first.count)
+            val second = queue("b")
+            assertEquals(0, second.count)
+            second.flush { error("不应给新连接发送旧回答") }
+            val file = root.walkTopDown().single { it.isFile }
+            assertTrue(file.setLastModified(System.currentTimeMillis() - 25 * 60 * 60_000L))
+            assertEquals(0, queue("a").count)
+        } finally { root.deleteRecursively() }
+    }
 
     @Test
     fun roundTrip() {

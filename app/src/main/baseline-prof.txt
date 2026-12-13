@@ -49,6 +49,10 @@ HSPLcom/jack/ai/ui/ChatInputKt*;->**(**)**
 Lcom/jack/ai/ui/ChatInputKt*;
 HSPLcom/jack/ai/ui/ChatEmptyStateKt*;->**(**)**
 Lcom/jack/ai/ui/ChatEmptyStateKt*;
+HSPLcom/jack/ai/ui/ConversationTasksKt*;->**(**)**
+Lcom/jack/ai/ui/ConversationTasksKt*;
+HSPLcom/jack/ai/ui/TaskCenterKt*;->**(**)**
+Lcom/jack/ai/ui/TaskCenterKt*;
 HSPLcom/jack/ai/ui/MessagesKt*;->**(**)**
 Lcom/jack/ai/ui/MessagesKt*;
 HSPLcom/jack/ai/ui/MessageFilesKt*;->**(**)**

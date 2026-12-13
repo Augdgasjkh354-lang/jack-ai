@@ -29,27 +29,21 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
     fun toast(msg: String) = state.update { it.copy(toast = msg) }
 
     private val waiting = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<Boolean>>()
-    /** 排着队等用户点的确认（几个回答同时问时一个一个来），界面显示排在最前面的。 */
-    private val asks = mutableListOf<com.jack.ai.ConfirmRequest>()
-
-    private fun showNextAsk() = state.update { it.copy(confirm = synchronized(asks) { asks.firstOrNull() }) }
 
     /**
      * 弹窗问用户，等他点了再继续。几个回答同时要问时排队，一个一个问。
      * 用户停止回答（协程被取消）时这个弹窗自动收起，排在后面的接着出来。
      */
-    suspend fun confirm(title: String, body: String, action: String, always: com.jack.ai.data.AllowRule? = null): Boolean {
-        val req = com.jack.ai.ConfirmRequest(com.jack.ai.data.newId(), title, body, action, always)
+    suspend fun confirm(title: String, body: String, action: String, always: com.jack.ai.data.AllowRule? = null, convId: String? = null): Boolean {
+        val req = com.jack.ai.ConfirmRequest(com.jack.ai.data.newId(), title, body, action, always, convId)
         val answer = kotlinx.coroutines.CompletableDeferred<Boolean>()
         waiting[req.id] = answer
-        synchronized(asks) { asks += req }
-        showNextAsk()
+        state.update { it.copy(confirmations = it.confirmations + req) }
         return try {
             answer.await()
         } finally {
             waiting.remove(req.id)
-            synchronized(asks) { asks.removeAll { it.id == req.id } }
-            showNextAsk()
+            state.update { it.copy(confirmations = it.confirmations - req) }
         }
     }
 

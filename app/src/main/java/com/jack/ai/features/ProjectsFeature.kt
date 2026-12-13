@@ -20,12 +20,14 @@ import java.io.IOException
 /** 项目：增删改、项目资料，以及项目大份资料的检索索引。 */
 class ProjectsFeature(core: AppCore, private val files: FilesFeature) : Feature(core) {
     fun saveProject(project: Project) {
+        val privacyChanged = state.value.project(project.id)?.isolated != project.isolated
         state.update { s ->
             val p = project.copy(updatedAt = System.currentTimeMillis())
             val exists = s.projects.any { it.id == p.id }
             s.copy(projects = (if (exists) s.projects.map { if (it.id == p.id) p else it } else listOf(p) + s.projects)
                 .sortedByDescending { it.updatedAt })
         }
+        if (privacyChanged) com.jack.ai.WorkService.refreshPrivacy(app)
         persistProjects()
     }
 

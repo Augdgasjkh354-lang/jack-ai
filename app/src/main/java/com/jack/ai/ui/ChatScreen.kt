@@ -104,13 +104,15 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -118,6 +120,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.jack.ai.ChatViewModel
+import com.jack.ai.openSavedConversation
 import com.jack.ai.UiState
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Conversation
@@ -139,7 +142,7 @@ import com.jack.ai.continueWriting
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun ChatScreen(
+internal fun ChatScreen(
     vm: ChatViewModel,
     state: UiState,
     onOpenSettings: () -> Unit,
@@ -164,33 +167,27 @@ fun ChatScreen(
     onOpenGuide: () -> Unit = {},
     /** 直接打开设置里的某一页（比如缺搜索 Key 时打开「连接」）。 */
     onOpenSettingsPage: (String) -> Unit = { onOpenSettings() },
+    reading: ChatPositions = remember { ChatPositions() },
 ) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     val conv = state.current
     val project = state.project(state.currentProjectId)
     val ctx = LocalContext.current
-    // 每个对话各有各的草稿：换到别的对话时把没发的字先收起来，回来再放回去，不会把 A 里写了一半的话发到 B 里。
-    // 草稿存在手机上，App 被系统清掉再打开也还在。
-    // 在这里（组合时）就换掉，比分享、语音塞进来的文字先一步，后者会接在换好的草稿后面
+    // 草稿只从对应对话或项目取，系统重建时不从页面通用的保存状态取回旧文字。
     val drafts = remember { DraftStore(ctx) }
-    var text by rememberSaveable { mutableStateOf(drafts.get(conv?.id)) }
-    var draftOf by remember { mutableStateOf(conv?.id) }
-    // 在输入框里改一条发过的消息：editing 是那条消息，editBackup 是改之前输入框里本来的草稿
-    var editing by remember { mutableStateOf<com.jack.ai.data.ChatMessage?>(null) }
-    var editBackup by remember { mutableStateOf("") }
+    val draftOf = draftKey(conv?.id, state.currentProjectId)
+    var text by remember(draftOf) { mutableStateOf(drafts.get(draftOf)) }
+    var editing by remember(draftOf) { mutableStateOf<com.jack.ai.data.ChatMessage?>(null) }
+    var editBackup by remember(draftOf) { mutableStateOf("") }
     fun stopEditing() { text = editBackup; editing = null }
-    if (editing != null && (draftOf != conv?.id || conv?.messages?.none { it.id == editing?.id } != false)) stopEditing()
-    if (draftOf != conv?.id) {
-        drafts.put(draftOf, text)
-        text = drafts.get(conv?.id)
-        draftOf = conv?.id
-    }
-    // 打字时停一下再存，不每个字都写一次
-    LaunchedEffect(Unit) {
+    if (editing != null && conv?.messages?.none { it.id == editing?.id } != false) stopEditing()
+    // 打字时停一下再写；切对话或进后台时立即存。编辑旧消息时保留原草稿。
+    LaunchedEffect(draftOf) {
         @OptIn(kotlinx.coroutines.FlowPreview::class)
-        snapshotFlow { Triple(draftOf, text, editing) }.debounce(400).collect { (id, t, e) -> if (e == null) drafts.put(id, t) }
+        snapshotFlow { if (editing == null) text else editBackup }.debounce(400).collect { drafts.put(draftOf, it) }
     }
+    SaveOnLeave(draftOf) { drafts.put(draftOf, if (editing == null) text else editBackup) }
     // 点了建议、模板：光标放进输入框、弹出键盘，接着打字就行
     var focusInput by remember { mutableIntStateOf(0) }
     // 从别的页面开了新对话回来（项目页的「新对话」）：同样光标进输入框、键盘起来
@@ -225,8 +222,20 @@ fun ChatScreen(
         }
     }
     // 引用的 Kavi 的一段话：放在输入框上面，发出去时带在前面；换了对话就不带了
-    var quote by remember(conv?.id) { mutableStateOf<String?>(null) }
+    var quote by remember(draftOf) { mutableStateOf<String?>(null) }
     var showFiles by remember { mutableStateOf(false) }
+    var showTasks by remember { mutableStateOf(false) }
+    val goalRuns by com.jack.ai.data.GoalWorker.runningIds.collectAsStateWithLifecycle()
+    val remote by com.jack.ai.RemoteService.activity.collectAsStateWithLifecycle()
+    val downloads by remember { androidx.compose.runtime.derivedStateOf {
+        DownloadCounts.from(com.jack.ai.data.browser.BrowserDownloads.tasks)
+    } }
+    val tasks = state.taskOverview(goalRuns, remote, downloads)
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun openTasks() {
+        keyboard?.hide()
+        showTasks = true
+    }
     var memoryOf by remember { mutableStateOf<Conversation?>(null) }
     val bg = MaterialTheme.colorScheme.background
     // 眼前这个对话答完了：轻轻震一下（换对话引起的变化不算）
@@ -257,6 +266,7 @@ fun ChatScreen(
         drawerContent = {
             HistoryDrawer(
                 drawerState = drawerState,
+                tasksButton = { TaskPill(tasks, compact = true, onOpen = ::openTasks) },
                 state = state,
                 onNew = { vm.newChat(); focusInput++; scope.launch { drawerState.close() } },
                 onSelect = { vm.select(it); scope.launch { drawerState.close() } },
@@ -390,9 +400,16 @@ fun ChatScreen(
                 SkyBackdrop(Modifier.fillMaxWidth().height(320.dp), conv?.id,
                     empty = conv?.messages.isNullOrEmpty(), streaming = state.streamingHere)
                 if (conv == null || conv.messages.isEmpty()) {
-                    Box(Modifier.padding(padding)) { EmptyState(vm, state, conv, onOpenMemory, onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() }, onOpenGuide = onOpenGuide) }
+                    androidx.compose.foundation.layout.BoxWithConstraints(Modifier.padding(padding)) {
+                        val density = androidx.compose.ui.platform.LocalDensity.current
+                        // 键盘打开、横屏或大字号挤不下时，仍可从侧栏打开。
+                        val room = maxHeight >= 480.dp * density.fontScale.coerceAtLeast(1f) && WindowInsets.ime.getBottom(density) == 0
+                        EmptyState(vm, state, conv, onOpenMemory,
+                            onOpenRoutines = { if (onOpenTab != null) onOpenTab(KaviTab.ROUTINES) else onOpenRoutines() },
+                            onOpenGuide = onOpenGuide, tasks = tasks.takeIf { room && it.showOnHome }, onOpenTasks = ::openTasks)
+                    }
                 } else {
-                    MessageList(vm, conv, state.streamingHere, padding, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
+                    MessageList(vm, conv, state.streamingHere, padding, reading, editingId = editing?.id, onDeleted = ::onDeleted, summaryCollapsed = state.settings.summaryCollapsed,
                         onOpenSettingsPage = onOpenSettingsPage, settings = state.settings,
                         onQuote = { q -> quote = q; focusInput++ }, onEdit = { m ->
                         if (editing == null) editBackup = text
@@ -404,6 +421,18 @@ fun ChatScreen(
             }
         }
         }
+    }
+    // 确认仍由原弹窗按顺序处理，任务面板不盖住它。
+    if (showTasks && state.confirm == null) {
+        fun leaveTasks(next: () -> Unit = {}) {
+            showTasks = false
+            scope.launch { drawerState.close() }
+            next()
+        }
+        TaskCenter(state, tasks, latest = { vm.state.value }, onOpen = { id -> vm.openSavedConversation(id).also { if (it) leaveTasks() } },
+            onDismiss = { showTasks = false }, onRemote = { leaveTasks { onOpenSettingsPage("REMOTE") } },
+            onDownloads = { leaveTasks(onOpenDownloads) }, onReview = { leaveTasks(onOpenReview) },
+            onRoutines = { leaveTasks(onOpenRoutines) })
     }
     memoryOf?.let { c -> ConversationMemoryDialog(vm, c) { memoryOf = null } }
     if (showFiles && conv != null) {
@@ -586,17 +615,21 @@ private fun ModelPicker(title: String, settings: Settings, projectName: String?,
 }
 
 @Composable
-private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolean, bars: PaddingValues,
+private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolean, bars: PaddingValues, reading: ChatPositions,
                         editingId: String?, onDeleted: (Int) -> Unit, onEdit: (com.jack.ai.data.ChatMessage) -> Unit,
                         summaryCollapsed: Boolean = false, onOpenSettingsPage: (String) -> Unit = {}, settings: Settings? = null,
                         onQuote: ((String) -> Unit)? = null) {
-    // 一打开就停在最后一条附近，不先闪一下最顶上
     val ctx = LocalContext.current
-    val listState = remember(conv.id) { androidx.compose.foundation.lazy.LazyListState(firstVisibleItemIndex = (conv.messages.size - 1).coerceAtLeast(0)) }
+    val anchor = remember(conv.id) { reading.find(conv) }
+    val listState = remember(conv.id) {
+        androidx.compose.foundation.lazy.LazyListState(anchor?.first ?: messageItemIndex(conv, conv.messages.last().id), anchor?.second ?: 0)
+    }
     val scope = rememberCoroutineScope()
     val lastId = conv.messages.last().id
     val lastUserId = conv.messages.lastOrNull { it.role == "user" }?.id
-    val follow = rememberFollowBottom(listState, conv.id, lastUserId, moving = streaming || StreamReveal.pending)
+    val follow = rememberFollowBottom(listState, conv.id, lastUserId,
+        moving = streaming || StreamReveal.pending.containsKey(lastId), startAtBottom = anchor == null)
+    SaveOnLeave(conv.id) { reading.leave(conv.id, listState, follow.on) }
     // 回答还在写时点了「改成我想要的说法」：先存着，这条答完自动交给 Kavi，不用等着再点一次
     var restyleLater by remember(conv.id) { mutableStateOf<String?>(null) }
     LaunchedEffect(streaming, restyleLater) {
@@ -605,16 +638,18 @@ private fun MessageList(vm: ChatViewModel, conv: Conversation, streaming: Boolea
     }
     val models = settings?.modelChoices().orEmpty()
     val seen = remember(conv.id) { conv.messages.mapTo(HashSet()) { it.id } }
-    // 从搜索点进来：等回到底部那一下过去，再滚到命中的那条，停在那里不跟着往下走
+    // 从搜索或今日文件点进来：等回到底部那一下过去，再滚到命中的那条，停在那里不跟着往下走
     val jump = ChatJump.target?.takeIf { it.first == conv.id }
     LaunchedEffect(conv.id, jump) {
         val id = jump?.second ?: return@LaunchedEffect
-        ChatJump.target = null
         val at = messageItemIndex(conv, id)
-        if (at < 0) return@LaunchedEffect
-        withFrameNanos { }; withFrameNanos { }
-        follow.on = false
-        listState.scrollToItem(at)
+        if (at >= 0) {
+            withFrameNanos { }; withFrameNanos { }
+            follow.on = false
+            listState.scrollToItem(at)
+        }
+        // 跳转完成再清掉，提前改掉这个协程自己的 key 会让它在等下一帧时被取消。
+        if (ChatJump.target == jump) ChatJump.target = null
     }
     // 往上翻看旧消息时收起键盘，屏幕留给消息（和微信一样）
     val keyboard = LocalSoftwareKeyboardController.current
@@ -754,29 +789,35 @@ internal object ChatFocus {
     var prefill by mutableStateOf<String?>(null)
 }
 
-/** 打开对话后要滚到的那条消息（侧边栏搜索点进来时设），用一次就清掉。 */
+/** 打开对话后要滚到的那条消息（侧边栏搜索、今日文件），用一次就清掉。 */
 internal object ChatJump {
     /** (对话 id, 消息 id) */
     var target by mutableStateOf<Pair<String, String>?>(null)
 }
 
 /** 列表里第几项是这条消息：已压缩分界线也占一项。找不到返回 -1。 */
-internal fun messageItemIndex(conv: Conversation, id: String): Int {
+internal fun messageItemIndex(conv: Conversation, id: String, separators: Boolean = false): Int {
     var i = 0
     var prev: com.jack.ai.data.ChatMessage? = null
     for (m in conv.messages) {
-        if (timeBreak(prev, m)) i++
+        if (timeBreak(prev, m)) {
+            if (separators && id == "t" + m.id) return i
+            i++
+        }
         prev = m
         if (m.id == id) return i
         i++
-        if (m.id == conv.summaryUntilId) i++
+        if (m.id == conv.summaryUntilId) {
+            if (separators && id == "summary-divider") return i
+            i++
+        }
     }
     return -1
 }
 
 /** 聊天列表的「跟着往下走」：on 为真时内容一长就贴到底；用户往上翻就关掉，回到底部再打开。 */
-internal class FollowBottom {
-    var on by mutableStateOf(true)
+internal class FollowBottom(startAtBottom: Boolean) {
+    var on by mutableStateOf(startAtBottom)
     val connection = object : androidx.compose.ui.input.nestedscroll.NestedScrollConnection {
         override fun onPreScroll(available: androidx.compose.ui.geometry.Offset, source: androidx.compose.ui.input.nestedscroll.NestedScrollSource): androidx.compose.ui.geometry.Offset {
             // 手指往下拖 = 往上翻看旧内容：不再拽着用户
@@ -787,12 +828,12 @@ internal class FollowBottom {
 }
 
 /**
- * key 换了（换对话）或 newTurn 换了（用户发了新消息）就回到最底下并开始跟；
+ * 第一次打开（没有上翻位置）或用户发了新消息才回到最底下并开始跟；
  * moving（正在输出或字还没放完）时每一帧往底部滑一点（[glide]），新起一行时画面平滑上移，不跳。
  */
 @Composable
-internal fun rememberFollowBottom(listState: androidx.compose.foundation.lazy.LazyListState, key: Any, newTurn: Any?, moving: Boolean): FollowBottom {
-    val f = remember(key) { FollowBottom() }
+internal fun rememberFollowBottom(listState: androidx.compose.foundation.lazy.LazyListState, key: Any, newTurn: Any?, moving: Boolean, startAtBottom: Boolean = true): FollowBottom {
+    val f = remember(key) { FollowBottom(startAtBottom) }
     suspend fun toEnd() {
         val n = listState.layoutInfo.totalItemsCount
         if (n > 0) listState.scrollToItem(n - 1, Int.MAX_VALUE)
@@ -812,12 +853,17 @@ internal fun rememberFollowBottom(listState: androidx.compose.foundation.lazy.La
         if (dist > 0.5f) listState.scrollBy(if (dist <= 2f) dist else maxOf(1f, dist * share))
     }
     LaunchedEffect(listState) {
-        snapshotFlow { listState.canScrollForward }.collect { more -> if (!more) f.on = true }
+        snapshotFlow { listState.layoutInfo.totalItemsCount > 0 && !listState.canScrollForward }
+            .collect { bottom -> if (bottom) f.on = true }
     }
+    val first = remember(key) { booleanArrayOf(true) }
     LaunchedEffect(key, newTurn) {
+        val opening = first[0]
+        first[0] = false
+        if (opening && !startAtBottom) return@LaunchedEffect
         f.on = true
         withFrameNanos { }
-        toEnd()
+        if (f.on) toEnd()
     }
     LaunchedEffect(key, moving) {
         if (!moving) {
@@ -831,9 +877,16 @@ internal fun rememberFollowBottom(listState: androidx.compose.foundation.lazy.La
             }
             return@LaunchedEffect
         }
-        while (true) {
-            withFrameNanos { }
-            if (f.on && listState.canScrollForward && !listState.isScrollInProgress) glide()
+        // 有新内容才开始逐帧跟随；贴底、用户上翻或模型等待时，挂起到下一次布局变化。
+        fun canFollow() = f.on && listState.canScrollForward && !listState.isScrollInProgress
+        snapshotFlow { if (canFollow()) listState.layoutInfo else null }.collect {
+            while (canFollow()) {
+                withFrameNanos { }
+                if (!canFollow()) break
+                val remaining = distToEnd()
+                if (remaining != null && remaining <= 0.5f) break
+                glide()
+            }
         }
     }
     return f

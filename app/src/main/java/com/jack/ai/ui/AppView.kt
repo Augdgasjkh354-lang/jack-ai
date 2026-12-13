@@ -90,7 +90,7 @@ internal class AppBridge(
      */
     private val snapshot = AppSnapshot(dataFile(app))
     @Volatile var active = true
-    fun close() { active = false; scope.cancel() }
+    fun close() { active = false; snapshot.close(); scope.cancel() }
     private val minds = HashMap<String, Pair<String, com.jack.ai.data.games.GameMind>>()
     private val inFlight = java.util.concurrent.atomic.AtomicInteger()
 
@@ -161,9 +161,16 @@ internal class AppBridge(
 
     @JavascriptInterface
     fun load(): String = runCatching {
-        val raw = snapshot.read()
-        if (app.parentFile?.parentFile?.parentFile?.name == "miniapps") com.jack.ai.data.AppStudio(app).migrate(raw) else raw
-    }.onFailure { error("存档读取失败") }.getOrDefault("")
+        snapshot.read { raw ->
+            if (app.parentFile?.parentFile?.parentFile?.name == "miniapps") com.jack.ai.data.AppStudio(app).migrate(raw) else raw
+        }
+    }.onFailure { error("读不到存档，已暂停写入") }.getOrDefault("")
+
+    @JavascriptInterface
+    fun unreadable() {
+        snapshot.unreadable()
+        error("存档格式有误，已暂停写入")
+    }
 
     @JavascriptInterface
     fun height(px: Int) { main.post { onHeight(px) } }
@@ -205,7 +212,7 @@ if(window.kaviFull){
     resumeAudio.clear();
     const pending=Array.from(delayed.values());delayed.clear();pending.forEach(fn=>later(fn,0))});
 }
-window.jack={records:function(op,id,v,n){return JSON.parse(AppRecords.request(op,id||0,v||"",n||0))},save:function(o){try{return JackBridge.save(JSON.stringify(o))}catch(e){JackBridge.error("存档格式不正确");return false}},load:function(){try{var s=JackBridge.load();return s?JSON.parse(s):null}catch(e){return null}},
+window.jack={records:function(op,id,v,n){return JSON.parse(AppRecords.request(op,id||0,v||"",n||0))},save:function(o){try{return JackBridge.save(JSON.stringify(o))}catch(e){JackBridge.error("存档格式不正确");return false}},load:function(){try{var s=JackBridge.load();return s?JSON.parse(s):null}catch(e){JackBridge.unreadable();return null}},
 _n:0,_cb:{},ask:function(p,o){return new Promise(function(res,rej){var id='q'+(++jack._n);jack._cb[id]=[res,rej];try{JackBridge.ask(id,String(p),JSON.stringify(o||{}))}catch(e){delete jack._cb[id];rej(e)}})},
 models:function(){try{return JSON.parse(JackBridge.models())}catch(e){return {list:[],def:''}}},
 _done:function(id,ok,t){var c=jack._cb[id];if(!c)return;delete jack._cb[id];if(ok)c[0](t);else c[1](new Error(t))}};
@@ -252,6 +259,10 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
     val home = file.parentFile!!.parentFile!!
     val base = if (installed) "https://a-${home.name}.jack.local/" else "https://app.jack.local/"
     val page by produceState<String?>(null, file, inline) {
+        if (installed && !source.isFile) {
+            onError("这个版本缺少入口，请关闭后在应用工作室恢复历史版本")
+            return@produceState
+        }
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
             runtimePage(context, source, installed, inline)
         }

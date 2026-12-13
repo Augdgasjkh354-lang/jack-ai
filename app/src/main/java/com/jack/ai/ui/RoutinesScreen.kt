@@ -79,8 +79,15 @@ private const val MORNING_PROMPT = "给我写一段早安问候：1. 今天的�
 @Composable
 fun RoutinesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenWorkflows: () -> Unit = {},
                    /** 打开任务、监控结果所在的那个对话。 */
-                   onOpenChat: (String) -> Unit = {}) {
+                   onOpenChat: (String) -> Boolean = { false }, onOpenReview: () -> Unit = {}) {
     val ctx = LocalContext.current
+    var showRecap by remember { mutableStateOf(false) }
+    if (showRecap && state.confirm == null) {
+        val close = { showRecap = false }
+        TaskSheet(close) {
+            DailyRecapPage(state, { vm.state.value }, onOpenChat, onReview = { close(); onOpenReview() }, onRoutines = close, onDismiss = close)
+        }
+    }
     var editing by remember { mutableStateOf<Routine?>(null) }
     // 删了不再先确认：直接删，底下出「撤销」（连同上次跑的记录一起拿回来）
     val undoBar = remember { androidx.compose.material3.SnackbarHostState() }
@@ -127,6 +134,7 @@ fun RoutinesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpen
         topBar = {
             TopAppBar(
                 title = {},
+                actions = { TextButton(onClick = { showRecap = true }) { Text("今日回顾") } },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回") } },
             )
         },
@@ -165,7 +173,7 @@ fun RoutinesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpen
             if (state.routines.none { it.title == "早安问候" }) {
                 item {
                     OutlinedButton(onClick = {
-                        vm.saveRoutine(Routine(kind = "task", title = "早安问候", prompt = MORNING_PROMPT, hour = 7, minute = 30, repeat = "daily"))
+                        vm.saveRoutine(Routine(kind = "task", sourceProjects = emptySet(), title = "早安问候", prompt = MORNING_PROMPT, hour = 7, minute = 30, repeat = "daily"))
                         if (!canNotify && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                     }) { Text("☀️ 开启每天 7:30 早安问候") }
                 }
@@ -580,7 +588,7 @@ internal fun newRoutineDraft(now: Long = System.currentTimeMillis()): Routine {
         add(java.util.Calendar.HOUR_OF_DAY, 1)
         set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
     }
-    return Routine(title = "", hour = c.get(java.util.Calendar.HOUR_OF_DAY), minute = 0,
+    return Routine(title = "", sourceProjects = emptySet(), hour = c.get(java.util.Calendar.HOUR_OF_DAY), minute = 0,
         date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(c.time))
 }
 

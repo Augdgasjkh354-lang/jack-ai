@@ -934,6 +934,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 val result = com.jack.ai.data.memory.MemoryReview.review(
                     app, store, conv, st.project(conv.projectId), st.settings, DeepSeekClient(store.usage("聊天时回看")), handoff = handoff,
+                    stillAllowed = { _state.value.acceptsReview(st, conv) },
                 ) ?: return@launch
                 result.memories?.let { next -> _state.update { it.copy(memories = next) } }
                 val notes = listOfNotNull(
@@ -1167,7 +1168,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun projectMemory(projectId: String) = knowledge.projectMemory(projectId)
     fun workMemory() = knowledge.workMemory()
     fun setWorkMemory(items: List<String>) { snapshots.clear(); knowledge.setWorkMemory(items) }
-    fun setProjectMemory(projectId: String, items: List<String>) { snapshots.clear(); knowledge.setProjectMemory(projectId, items) }
+    fun setProjectMemory(projectId: String, items: List<String>) = editProjectMemory(projectId) { items }
+    internal fun editProjectMemory(projectId: String, edit: (List<String>) -> List<String>?) {
+        knowledge.editProjectMemory(projectId, edit)
+        snapshots.clear()
+    }
     fun setMemoryFlags(id: String, useGlobal: Boolean, inDream: Boolean) {
         updateConvQuiet(id) { it.copy(useGlobalMemory = useGlobal, inDream = inDream) }
         persist()
@@ -1177,5 +1182,5 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun saveRoutine(r: Routine) = routines.saveRoutine(r)
     fun deleteRoutine(id: String) = routines.deleteRoutine(id)
     fun reloadRoutines() = routines.reloadRoutines()
-    fun mergeInbox(openId: String? = null) = routines.mergeInbox(openId) { if (it != _state.value.currentId) select(it) }
+    fun mergeInbox(openId: String? = null) = routines.mergeInbox(openId) { openSavedConversation(it) }
 }

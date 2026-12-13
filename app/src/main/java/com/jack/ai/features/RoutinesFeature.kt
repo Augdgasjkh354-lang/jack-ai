@@ -43,25 +43,14 @@ class RoutinesFeature(core: AppCore) : Feature(core) {
     /** 把后台任务的结果并进对话。openId 不为空时，合并后打开那个对话。 */
     fun mergeInbox(openId: String? = null, open: (String) -> Unit = {}) {
         scope.launch(ioSerial) {
-            val items = store.takeInbox()
-            if (items.isNotEmpty()) {
-                state.update { s ->
-                    var convs = s.conversations
-                    items.forEach { item ->
-                        val msgs = listOfNotNull(
-                            ChatMessage(role = "user", content = (if (item.remote) "" else "⏰ ") + item.prompt.ifBlank { item.title }, createdAt = item.at).takeUnless { item.aside },
-                            ChatMessage(role = "assistant", content = item.result, model = MODEL_FLASH, files = item.files,
-                                appVersion = com.jack.ai.data.appVersion(app), createdAt = item.at + 1),
-                        )
-                        convs = if (convs.any { it.id == item.convId }) {
-                            convs.map { c -> if (c.id == item.convId) c.copy(messages = c.messages + msgs, updatedAt = item.at) else c }
-                        } else {
-                            listOf(Conversation(id = item.convId, title = if (item.aside) item.title else (if (item.remote) "📱 " else "⏰ ") + item.title, messages = msgs, updatedAt = item.at, work = item.work)) + convs
-                        }
-                    }
-                    s.copy(conversations = convs.sortedByDescending { it.updatedAt })
+            try {
+                store.takeInbox { items ->
+                    val version = appVersion(app)
+                    state.update { s -> s.copy(conversations = s.conversations.withInbox(items, version)) }
+                    store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() })
                 }
-                persist()
+            } catch (e: IOException) {
+                state.update { it.copy(toast = "后台结果还没存好，已保留在收件箱") }
             }
             // 交给调用方像点抽屉里的对话一样打开：要换上这个对话的 Chat/Work 模型，正在回答的也要停下
             if (openId != null && state.value.conversations.any { it.id == openId }) {
@@ -69,4 +58,26 @@ class RoutinesFeature(core: AppCore) : Feature(core) {
             }
         }
     }
+}
+
+/** 后台结果按原回答编号合并。写完对话、还没清空收件箱时被回收，也只显示一次。 */
+internal fun List<Conversation>.withInbox(items: List<InboxItem>, version: Int): List<Conversation> {
+    val conversations = associateByTo(linkedMapOf()) { it.id }
+    for (item in items) {
+        val old = conversations[item.convId]
+        if (old?.messages?.any { it.id == item.answerId } == true) continue
+        val messages = listOfNotNull(
+            ChatMessage(role = "user", content = (if (item.remote) "" else "⏰ ") + item.prompt.ifBlank { item.title },
+                createdAt = item.at).takeUnless { item.aside },
+            ChatMessage(id = item.answerId, role = "assistant", content = item.result, model = item.model ?: MODEL_FLASH,
+                files = item.files, error = item.error, appVersion = version, createdAt = item.at + 1),
+        )
+        val title = if (item.aside) item.title else (if (item.remote) "📱 " else "⏰ ") + item.title
+        val c = old ?: Conversation(id = item.convId, title = title, work = item.work)
+        // 只认手机执行端已经核对过的模式，给之前丢了标记的本地副本补齐。
+        val mode = c.remoteMode ?: item.remoteMode?.takeIf { item.remote }
+        conversations[c.id] = c.copy(messages = c.messages + messages, updatedAt = maxOf(old?.updatedAt ?: 0, item.at),
+            remoteMode = mode, work = if (mode != null) mode == com.jack.ai.data.integrations.RemoteModes.WORK else c.work)
+    }
+    return conversations.values.sortedByDescending { it.updatedAt }
 }

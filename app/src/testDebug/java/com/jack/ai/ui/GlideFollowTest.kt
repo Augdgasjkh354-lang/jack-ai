@@ -9,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.testTag
@@ -53,7 +54,8 @@ class GlideFollowTest {
         val ys = mutableListOf<Float>()
         // 每帧一两个字（每秒 100 字），写 4 秒
         repeat(240) { i ->
-            text += if (i % 3 == 0) "字字" else "字"
+            // 列表贴底时没有常驻的帧回调，先发布这批文字，再推进手动时钟。
+            Snapshot.withMutableSnapshot { text += if (i % 3 == 0) "字字" else "字" }
             rule.mainClock.advanceTimeByFrame()
             runCatching { rule.onNodeWithTag("above").getBoundsInRoot().top.value }.getOrNull()?.let { ys += it }
         }
@@ -81,7 +83,7 @@ class GlideFollowTest {
             }
         }
         rule.mainClock.advanceTimeBy(500)
-        return Triple({ t -> text += t }, { m -> moving = m }, { listState!! })
+        return Triple({ t -> Snapshot.withMutableSnapshot { text += t } }, { m -> Snapshot.withMutableSnapshot { moving = m } }, { listState!! })
     }
 
     @Test
@@ -114,6 +116,25 @@ class GlideFollowTest {
         assertTrue("回答一帧挪了 ${biggest / px}dp", biggest / px < 9f)
         rule.mainClock.advanceTimeBy(1000)
         assertFalse(ls().canScrollForward)
+    }
+
+    @Test
+    fun restoredReadingPositionHoldsUntilANewTurn() {
+        rule.mainClock.autoAdvance = false
+        var turn by mutableStateOf("u1")
+        lateinit var list: androidx.compose.foundation.lazy.LazyListState
+        rule.setContent {
+            list = rememberLazyListState(3, 7)
+            val follow = rememberFollowBottom(list, "c", turn, moving = true, startAtBottom = false)
+            LazyColumn(state = list, modifier = Modifier.height(300.dp).nestedScroll(follow.connection)) {
+                items(20) { Text("第 $it 条", Modifier.height(60.dp)) }
+            }
+        }
+        rule.mainClock.advanceTimeBy(500)
+        assertTrue(list.firstVisibleItemIndex == 3 && list.firstVisibleItemScrollOffset == 7)
+        Snapshot.withMutableSnapshot { turn = "u2" }
+        rule.mainClock.advanceTimeBy(500)
+        assertFalse(list.canScrollForward)
     }
 
     @Test

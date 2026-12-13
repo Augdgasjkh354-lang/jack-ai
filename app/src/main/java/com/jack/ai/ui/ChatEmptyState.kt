@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -83,7 +84,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.withFrameNanos
+import androidx.compose.animation.core.withInfiniteAnimationFrameNanos
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -167,6 +168,8 @@ internal fun EmptyState(
     onOpenMemory: () -> Unit,
     onOpenRoutines: () -> Unit = {},
     onOpenGuide: () -> Unit = {},
+    tasks: TaskOverview? = null,
+    onOpenTasks: () -> Unit = {},
 ) {
     val project = state.project(state.currentProjectId)
     val colors = MaterialTheme.colorScheme
@@ -213,6 +216,10 @@ internal fun EmptyState(
             color = colors.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
         )
+        if (tasks != null) {
+            Spacer(Modifier.height(8.dp))
+            TaskPill(tasks, compact = false, onOpen = onOpenTasks)
+        }
         // 新手任务：做到哪了、下一步做什么，点开看全部阶段（项目里不显示）
         if (project == null) {
             Spacer(Modifier.height(16.dp))
@@ -222,7 +229,7 @@ internal fun EmptyState(
         // 一大堆建议像弹幕一样从右往左慢慢飘，点哪条就把哪条填进输入框
         if (state.settings.bizStarts) {
             androidx.compose.runtime.key(conv?.id) {
-                Box(Modifier.appear(order = 2).layout { m, c ->
+                BoxWithConstraints(Modifier.appear(order = 2).layout { m, c ->
                     // 弹幕铺满屏幕宽，不受外面左右留白的限制
                     val extra = 40.dp.roundToPx()
                     val p = m.measure(c.copy(minWidth = c.maxWidth + extra, maxWidth = c.maxWidth + extra))
@@ -232,13 +239,23 @@ internal fun EmptyState(
                     val ai by com.jack.ai.data.AiStarts.items.collectAsState()
                     val seed = remember(conv?.id) { kotlin.random.Random.nextInt() }
                     // 点了先填进输入框、弹出键盘：改两个字（换成自己的产品、加上要求）再发，不直接替用户发出去
-                    Danmaku(remember(seed, ai) { danmakuLanes(com.jack.ai.data.BizStarts.DRIFT + ai, seed) }) { b -> ChatFocus.prefill = b.prompt }
+                    // 小屏、键盘和大字号会改变实际余量。只摆得下整行时才显示，建议重新分行，不删内容。
+                    val line = with(LocalDensity.current) { MaterialTheme.typography.bodyMedium.lineHeight.toDp() }
+                    val count = ((maxHeight + laneGap) / (line + chipPadding * 2 + laneGap)).toInt().coerceIn(0, 3)
+                    if (count > 0) {
+                        Danmaku(remember(seed, ai, count) { danmakuLanes(com.jack.ai.data.BizStarts.DRIFT + ai, seed, count) }) { b ->
+                            ChatFocus.prefill = b.prompt
+                        }
+                    }
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
     }
 }
+
+private val laneGap = 12.dp
+private val chipPadding = 8.dp
 
 /** 把建议打乱、轮流分到几条弹幕轨道上；[seed] 一样排法就一样（换个新对话换一种）。 */
 internal fun danmakuLanes(
@@ -252,12 +269,12 @@ internal fun danmakuLanes(
 
 /**
  * 弹幕：几条轨道各自从右往左匀速慢飘，速度、起点错开；手指按在上面时全部停住，好点准。
- * 点一下发出去；按住左右拖，那一行跟着手走，松手顺着甩的劲儿滑一段再接着飘。
- * 系统关了动画就不飘，每条轨道改成能左右划的一行。两头淡出，不是硬生生切断。
+ * 点一下填入输入框；按住左右拖，那一行跟着手走，松手顺着甩的劲儿滑一段再接着飘。
+ * 特效停用时不飘，每条轨道改成能左右划的一行。两头淡出，不是硬生生切断。
  */
 @Composable
 private fun Danmaku(lanes: List<List<com.jack.ai.data.BizStarts.Start>>, onPick: (com.jack.ai.data.BizStarts.Start) -> Unit) {
-    val still = reduceMotion()
+    val still = !richFx()
     var held by remember { mutableStateOf(false) }
     Column(
         Modifier.fillMaxWidth()
@@ -272,7 +289,7 @@ private fun Danmaku(lanes: List<List<com.jack.ai.data.BizStarts.Start>>, onPick:
                     AppTouch.active = false
                 }
             },
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(laneGap),
     ) {
         lanes.forEachIndexed { i, lane ->
             // 每条轨道速度不一样（每秒 12～18dp），起点也错开，看着不像一排排齐步走
@@ -307,9 +324,10 @@ private fun DanmakuLane(
         shift = (start % 1f) * half
         var last = 0L
         while (true) {
-            withFrameNanos { t ->
+            withInfiniteAnimationFrameNanos { t ->
                 if (last != 0L && !dragging) {
-                    val dt = (t - last) / 1e9f
+                    // 从后台回来时，不把离开的时间算成一大步。
+                    val dt = ((t - last) / 1e9f).coerceAtMost(0.05f)
                     // 松手后甩出去的速度慢慢衰减（大约半秒停下），再回到平常的飘速
                     val drift = if (held()) 0f else speedPx
                     shift = wrapShift(shift + (drift + fling) * dt, half)
@@ -388,6 +406,6 @@ private fun DanmakuChip(b: com.jack.ai.data.BizStarts.Start, gap: androidx.compo
             .background(colors.onSurface.copy(alpha = if (isDarkSurface) 0.08f else 0.045f))
             .border(0.5.dp, colors.onSurface.copy(alpha = 0.08f), CircleShape)
             .clickable(interactionSource = press, indication = androidx.compose.foundation.LocalIndication.current) { haptics.tick(); onPick(b) }
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = chipPadding),
     )
 }

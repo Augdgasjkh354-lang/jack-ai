@@ -34,7 +34,10 @@ object MemoryReset {
     private fun chatFiles(ctx: Context, store: Store): List<String> {
         val base = ctx.filesDir.canonicalPath + File.separator
         val files = store.loadConversations().map { ChatMemory.chatFile(ctx, it) } +
-            store.loadProjects().map { ChatMemory.projectFile(ctx, it.id) }
+            store.loadProjects().flatMap {
+                val memory = ChatMemory.projectFile(ctx, it.id)
+                listOf(memory, ProjectSources.file(memory))
+            }
         return files.filter { it.exists() }.map { it.canonicalPath }.filter { it.startsWith(base) }.map { it.removePrefix(base) }.distinct()
     }
 
