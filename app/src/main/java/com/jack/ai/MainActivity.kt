@@ -409,7 +409,7 @@ class MainActivity : FragmentActivity() {
                 val tabs = com.jack.ai.ui.KaviTab.bar(state.settings.tabBar)
                 fun openTab(t: com.jack.ai.ui.KaviTab) {
                     if (t == com.jack.ai.ui.KaviTab.BROWSER) { com.jack.ai.ui.BrowserTabActivity.open(this@MainActivity); return }
-                    if (tabOf(top) == t) return
+                    if (tabOf(stack.lastOrNull()) == t) return
                     tabJump[0] = true
                     stack.clear()
                     screenOf(t)?.let { stack.add(it) }
@@ -488,35 +488,43 @@ class MainActivity : FragmentActivity() {
                         )
                     }
                 }
-                val richMotion = com.jack.ai.ui.richFx()
-                androidx.compose.animation.AnimatedContent(
-                    targetState = top,
-                    transitionSpec = {
-                        if (!richMotion) androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(160)) togetherWith
-                            androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(120))
-                        else if (jump) com.jack.ai.ui.tabTransition()
-                        else com.jack.ai.ui.pageTransition(forward, stack.size)
-                    },
-                    modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
-                    label = "page",
-                ) { screen ->
-                    // 底栏里放了的页面（资料库、记忆……）：底栏常驻在下面，点一下直接换，不用先返回聊天
-                    val tab = tabOf(screen)
-                    val sub = subOf(screen)
-                    val withBar = screen != null && tab != null && tab in tabs && tabs.size > 1
-                    if (withBar || sub != null) androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
-                        androidx.compose.foundation.layout.Box(Modifier.weight(1f).consumeWindowInsets(androidx.compose.foundation.layout.WindowInsets.navigationBars)) { page(screen) }
-                        androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)
-                            .navigationBarsPadding().padding(top = 4.dp, bottom = if (withBar) 0.dp else 6.dp)) {
-                            // 资料、记忆、工具箱里的几页：底下一排子标签换页（换页不算「进一页」，淡入淡出）
-                            if (sub != null) com.jack.ai.ui.SubPageBar(sub, badge = { p ->
-                                if (p == com.jack.ai.ui.SubPage.REVIEW) state.cards.count { it.due <= System.currentTimeMillis() }.takeIf { it > 0 }?.toString() else null
-                            }) { p -> tabJump[0] = true; stack[stack.lastIndex] = screenOf(p) }
-                            if (withBar) androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp)) {
-                                com.jack.ai.ui.LiquidTabBar(tabs.map { t -> com.jack.ai.ui.TabItem(t.icon, t.barLabel, selected = t == tab) { openTab(t) } }, tabs.indexOf(tab))
+                val richMotion = com.jack.ai.ui.richFx() && !com.jack.ai.ui.LocalLowRam.current
+                val cursor = com.jack.ai.ui.rememberTabPosition(tabs.indexOf(tabOf(top)))
+                androidx.compose.runtime.CompositionLocalProvider(com.jack.ai.ui.LocalTabPosition provides cursor) {
+                    androidx.compose.animation.AnimatedContent(
+                        targetState = top,
+                        transitionSpec = {
+                            if (!richMotion) androidx.compose.animation.EnterTransition.None togetherWith androidx.compose.animation.ExitTransition.None
+                            else if (jump) com.jack.ai.ui.tabTransition()
+                            else com.jack.ai.ui.pageTransition(forward, stack.size)
+                        },
+                        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                        label = "page",
+                    ) { screen ->
+                        // 底栏里放了的页面（资料库、记忆……）：底栏常驻在下面，点一下直接换，不用先返回聊天
+                        val tab = tabOf(screen)
+                        val sub = subOf(screen)
+                        val withBar = screen != null && tab != null && tab in tabs && tabs.size > 1
+                        if (withBar || sub != null) androidx.compose.foundation.layout.Column(Modifier.fillMaxSize()) {
+                            androidx.compose.foundation.layout.Box(Modifier.weight(1f).consumeWindowInsets(androidx.compose.foundation.layout.WindowInsets.navigationBars)) { page(screen) }
+                            androidx.compose.foundation.layout.Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background)
+                                .navigationBarsPadding().padding(top = 4.dp, bottom = if (withBar) 0.dp else 6.dp)) {
+                                // 资料、记忆、工具箱里的几页：底下一排子标签换页（换页不算「进一页」，淡入淡出）
+                                if (sub != null) com.jack.ai.ui.SubPageBar(sub, badge = { p ->
+                                    if (p == com.jack.ai.ui.SubPage.REVIEW) state.cards.count { it.due <= System.currentTimeMillis() }.takeIf { it > 0 }?.toString() else null
+                                }) { p ->
+                                    // 退出中的旧页仍可能收到抬手，不能改写下一页或已清空的栈。
+                                    if (subOf(stack.lastOrNull())?.group == p.group) {
+                                        tabJump[0] = true
+                                        stack[stack.lastIndex] = screenOf(p)
+                                    }
+                                }
+                                if (withBar) androidx.compose.foundation.layout.Box(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 8.dp)) {
+                                    com.jack.ai.ui.LiquidTabBar(tabs.map { t -> com.jack.ai.ui.TabItem(t.icon, t.barLabel, selected = t == tab) { openTab(t) } }, tabs.indexOf(tab))
+                                }
                             }
-                        }
-                    } else page(screen)
+                        } else page(screen)
+                    }
                 }
                 // 工具执行前的确认（发邮件之类），在哪个页面都能弹出来
                 state.confirm?.let { req ->

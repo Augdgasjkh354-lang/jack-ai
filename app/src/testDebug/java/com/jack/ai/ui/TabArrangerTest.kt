@@ -5,6 +5,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import org.junit.Assert.assertEquals
@@ -162,6 +163,38 @@ class LiquidScrubTest {
         }
         rule.waitForIdle()
         assertEquals(listOf(2), clicks)
+    }
+
+    @Test
+    fun immediateScrubDoesNotNeedLongPressAndVerticalEscapeDoesNotNavigate() {
+        val clicks = mutableListOf<Int>()
+        bar(clicks)
+        rule.onNodeWithContentDescription("聊天").performTouchInput {
+            down(center); moveBy(Offset(0f, height * 2f)); up()
+            down(center); moveBy(Offset(width * 1.8f, height * 0.1f)); up()
+        }
+        assertEquals(listOf(2), clicks)
+    }
+
+    @Test
+    fun quickTapsAndReturnInterruptTheMovingLens() {
+        val selected = androidx.compose.runtime.mutableIntStateOf(0)
+        val clicks = mutableListOf<Int>()
+        rule.setContent {
+            JackTheme(com.jack.ai.data.ThemeMode.LIGHT) {
+                LiquidTabBar(KaviTab.bar(null).mapIndexed { i, t ->
+                    TabItem(t.icon, t.label) { clicks += i; selected.intValue = i }
+                }, selected.intValue)
+            }
+        }
+        rule.mainClock.autoAdvance = false
+        for (tab in listOf("记忆", "资料", "聊天")) {
+            rule.onNodeWithContentDescription(tab).performTouchInput { down(center); up() }
+            rule.mainClock.advanceTimeBy(32)
+        }
+        rule.mainClock.autoAdvance = true
+        rule.onNodeWithContentDescription("聊天").assertIsSelected()
+        assertEquals(listOf(2, 1, 0), clicks)
     }
 
     @Test
