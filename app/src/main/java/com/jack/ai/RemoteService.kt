@@ -70,6 +70,19 @@ class RemoteService : Service() {
     private var startFailed = false
     @Volatile private var closing = false
     @Volatile private var presence: RemoteClient? = null
+    private var target: Pair<String, String>? = null
+    @Volatile private var route = 0L
+
+    /** 切站或换钥即撤销旧心跳。即使切回原站，旧请求也不属于新连接。 */
+    @Synchronized private fun selectRoute(s: Settings) {
+        val next = s.remoteUrl to s.remoteKey
+        if (next == target || closing) return
+        target = next
+        route++
+        presence = null
+        update(RemoteLink.CONNECTING)
+    }
+
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val policySignals by lazy { WorkWake(this) { policyChanged() } }
     private val network = object : ConnectivityManager.NetworkCallback() {
@@ -138,6 +151,7 @@ class RemoteService : Service() {
             closing = false
         }
         active = this
+        selectRoute(s)
         standby.value = permit == RemotePermit.STANDBY && Build.VERSION.SDK_INT >= 30
         if (loop == null) start() else changes.trySend(Unit)
         // 只请 Android 在系统回收后尝试恢复；不用定时器、开机广播或任务调度重新拉起。
@@ -176,6 +190,7 @@ class RemoteService : Service() {
             var retryAt = 0L
             var connection: Pair<String, String>? = null
             while (isActive && !closing) {
+                val revision = route
                 val started = SystemClock.elapsedRealtime()
                 update() // 息屏期间 delay 可能未运行，先核对心跳是否过期。
                 val store = Store(this@RemoteService)
@@ -219,23 +234,25 @@ class RemoteService : Service() {
                         if (!isActive || !store.stillConnected(s) || !BackgroundPolicy.evaluate(this@RemoteService).allowNetwork)
                             return@withLock null
                         val seq = synchronized(this@RemoteService) {
-                            if (!isActive || closing || active !== this@RemoteService) return@withLock null
+                            if (!isActive || closing || active !== this@RemoteService || revision != route) return@withLock null
                             sequence(this@RemoteService).next()
                         }
-                        if (!isActive || closing || active !== this@RemoteService) return@withLock null
+                        if (!isActive || closing || active !== this@RemoteService || revision != route) return@withLock null
                         client.poll(negotiated.enabled(SystemClock.elapsedRealtime()), seq)
                     } ?: continue
                     if (!isActive || closing) return@launch
                     // 取件期间用户可能已断开或切换站点，不能把旧请求交给新连接。
-                    if (!store.stillConnected(s)) continue
+                    if (revision != route || !store.stillConnected(s)) continue
                     if (p.presenceAccepted == false) {
                         sequence(this@RemoteService).observe(p.presenceSeq!!)
                         throw java.io.IOException("站点未接受旧心跳，正在重新同步")
                     }
                     synchronized(this@RemoteService) {
                         if (!isActive || closing || active !== this@RemoteService) return@launch
+                        if (revision != route) return@synchronized
                         presence = client.takeIf { p.presenceAccepted == true }
                     }
+                    if (revision != route) continue
                     val after = BackgroundPolicy.evaluate(this@RemoteService)
                     // 旧站点没有目录接口。单独上报，超时或 404 都不影响取消息、停止和确认。
                     val now = SystemClock.elapsedRealtime()
@@ -258,8 +275,9 @@ class RemoteService : Service() {
                         sending = scope.launch { client.resendReplies() }
                     }
                     fails = 0
-                    if (after.allowNetwork) update(RemoteLink.ONLINE, pollStarted = started)
+                    if (after.allowNetwork) update(RemoteLink.ONLINE, pollStarted = started, revision = revision)
                     else update(remoteBlockedLink(after.block), after.reason)
+                    if (revision != route) continue
                     p.stops.forEach { session.stop(it) }
                     p.answers.forEach { (id, ok) -> session.approvals.answered(id, ok) }
                     p.messages.forEach { m ->
@@ -271,7 +289,7 @@ class RemoteService : Service() {
                         if (m.id in p.stops) { launch { stopped() }; return@forEach }
                         session.submit(m, ::stopped) { waiting ->
                             try {
-                                if (!closing && store.stillConnected(s)) {
+                                if (!closing && revision == route && store.stillConnected(s)) {
                                     progressAt = SystemClock.elapsedRealtime()
                                     RemoteChat.reply(this@RemoteService, client, m, session.approvals, waiting) {
                                         progressAt = SystemClock.elapsedRealtime()
@@ -291,10 +309,11 @@ class RemoteService : Service() {
                     throw e
                 } catch (e: Exception) {
                     if (!isActive || closing) return@launch
+                    if (revision != route) continue
                     fails++
                     val failed = BackgroundPolicy.evaluate(this@RemoteService)
                     if (!failed.allowNetwork) update(remoteBlockedLink(failed.block), failed.reason)
-                    else update(RemoteLink.FAILED, (e.message ?: e.javaClass.simpleName).take(80))
+                    else update(RemoteLink.FAILED, (e.message ?: e.javaClass.simpleName).take(80), revision = revision)
                 }
                 val busy = turns.load.busy || turns.load.queued > 0 || (lastWork > 0 && SystemClock.elapsedRealtime() - lastWork < 2 * 60_000)
                 val policy = BackgroundPolicy.evaluate(this@RemoteService)
@@ -332,8 +351,8 @@ class RemoteService : Service() {
 
     /** 心跳按最早可能到站的时刻算；慢请求、任务进度或补发均不能延长在线时间。 */
     @Synchronized
-    private fun update(poll: RemoteLink? = null, error: String? = null, pollStarted: Long = -1) {
-        if (!scope.isActive || closing || active !== this) return
+    private fun update(poll: RemoteLink? = null, error: String? = null, pollStarted: Long = -1, revision: Long = route) {
+        if (!scope.isActive || closing || active !== this || revision != route) return
         val now = SystemClock.elapsedRealtime()
         if (poll == RemoteLink.CONNECTING) { lastSync = 0; confirmedAt = -1L }
         if (poll == RemoteLink.ONLINE) {
@@ -453,6 +472,7 @@ class RemoteService : Service() {
             revision++
             val store = Store(ctx)
             val s = store.loadSettings()
+            active?.selectRoute(s)
             val permit = if (prolonged && Build.VERSION.SDK_INT >= 30) RemotePermit.STANDBY else RemotePermit.NORMAL
             if (s.remoteUrl.isBlank() || s.remoteKey.isBlank() ||
                 !RemoteStandby(ctx.noBackupFilesDir).write(permit, s.remoteUrl, s.remoteKey) ||
