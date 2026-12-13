@@ -140,9 +140,14 @@ internal class RestoreJournal(private val root: File) {
                         if (!old.copyRecursively(into)) throw IOException("无法准备恢复前副本")
                     } else old.copyTo(into)
                 }
+                // 导入时补建的空目录可能已经有了新内容；反悔不能连带删除。
+                if (!entry.existed && entry.path.startsWith("workspaces/")) {
+                    val current = File(root, entry.path)
+                    if (current.isDirectory && current.list()?.isEmpty() != true) return@forEachIndexed
+                }
                 entries[entry.path] = entry.existed
             }
-            commit(entries)
+            if (entries.isNotEmpty()) commit(entries)
             return entries.size
         } finally {
             abandonStaging()
@@ -159,7 +164,7 @@ internal class RestoreJournal(private val root: File) {
         Json.decodeFromString(kotlinx.serialization.builtins.ListSerializer(Entry.serializer()), File(at, PLAN).readText())
             .onEach { checkPath(it.path) }
 
-    private fun checkPath(path: String) {
+    fun checkPath(path: String) {
         val parts = path.split('/')
         require(parts.none { it.isEmpty() || it == "." || it == ".." || '\\' in it }) { "无效的备份文件名" }
         require(parts.first() !in setOf(NEXT, ACTIVE, DISCARD, LAST)) { "无效的备份文件名" }

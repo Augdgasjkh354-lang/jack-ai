@@ -47,15 +47,17 @@ class BrowserBenchTest {
         for (page in list) {
             val old = if (page in setOf("rate-limited.html", "captcha-frame.html", "article.html"))
                 Check(null, "旧脚本无拦截分类") else guarded(page, false)
-            // CI 机器忙的时候本地页面偶尔加载慢：新做法没过就再跑一次，两次都不过才算失败
-            val modern = guarded(page, true).let { if (it.ok == false) guarded(page, true) else it }
+            // 跨站按钮必须一次成功；其他页面保留原有的加载失败重试。
+            val modern = guarded(page, true).let {
+                if (it.ok == false && page != "cross-origin-frame.html") guarded(page, true) else it
+            }
             results += Result(page, old, modern)
         }
         val duration = (System.nanoTime() - started) / 1_000_000
         val report = buildString {
             appendLine("# 浏览器测试台报告")
             appendLine()
-            appendLine("Chrome 无头测试；同一份 CDP 会话、元素融合、网络账本及输入事件顺序。")
+            appendLine("Chrome 无头测试（${chrome?.browserVersion}）；同一份 CDP 会话、元素融合、网络账本及输入事件顺序。")
             appendLine()
             appendLine("| 页面 | 旧做法 | 新做法 | 失败原因 |")
             appendLine("|---|---|---|---|")
@@ -133,11 +135,9 @@ class BrowserBenchTest {
                         "，HTTP " + (tab.mainStatus?.toString() ?: "未知")
                 } else "")
             }
-            if (page == "cross-origin-frame.html" || page == "captcha-frame.html") {
-                tab.waitUntil(5_000) {
+            if (page == "cross-origin-frame.html" && !tab.waitUntil(5_000) {
                     tab.eval("window.__benchReady === true")?.jsonPrimitive?.booleanOrNull == true
-                }
-            }
+                }) return Check(false, "跨站框架未加载完成")
             val s = snapshot(tab)
             val label = when (page) {
                 "trusted-click.html" -> "可信点击"
@@ -215,9 +215,21 @@ class BrowserBenchTest {
                 ?: return Check(false, "ElementProbe.locate 无法定位")
             if (placed.hit !in extra.hits && placed.hit != extra.ownerId)
                 return Check(false, "定位点被其他节点挡住")
+            if (page == "cross-origin-frame.html") {
+                // DOM 命中并不代表浏览器已把输入路由到子进程。先让按钮确认真实悬停，再点击一次。
+                val input = sender(tab)
+                val hovered = tab.waitUntil(5_000) {
+                    input.act(placed.x, placed.y, "hover")
+                    tab.eval("window.__benchEvents.includes('mousemove')")?.jsonPrimitive?.booleanOrNull == true
+                }
+                if (hovered) input.act(placed.x, placed.y, "click")
+                if (hovered && tab.waitUntil(6_000) { tab.string("window.__benchResult") == "clicked" })
+                    return Check(true)
+                val events = tab.string("window.__benchEvents.join(',')")
+                return Check(false, "跨站按钮未收到" + (if (hovered) "点击" else "悬停") +
+                    "；坐标=" + placed.x + "," + placed.y + "；事件=" + events)
+            }
             sender(tab).act(placed.x, placed.y, "click")
-            // 点击要跨进程送进 iframe，再由 postMessage 传回来；机器忙的时候（CI）几秒都可能不够，会误报「未触发」。
-            // 等不到就再点一次（iframe 刚加载完时第一下可能被丢掉）
             var ok = tab.waitUntil(6_000) { tab.string("window.__benchResult") == "clicked" }
             if (!ok) {
                 sender(tab).act(placed.x, placed.y, "click")

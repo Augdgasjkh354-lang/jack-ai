@@ -1,3 +1,12 @@
 <!doctype html><meta charset="utf-8"><title>跨站框架</title>
 <p>框架里的按钮</p><iframe src="http://b.localhost:%PORT%/frame-button.html" style="margin:30px;width:450px;height:220px;border:1px solid gray" onload="window.__benchReady=true"></iframe>
-<script>window.__benchResult="";window.addEventListener("message",e=>{if(e.data==="frame-clicked")window.__benchResult="clicked"});</script>
+<script>
+const frame = document.querySelector("iframe");
+window.__benchResult = "";
+window.__benchEvents = [];
+window.addEventListener("message", e => {
+  if (e.source !== frame.contentWindow || e.origin !== "http://b.localhost:%PORT%") return;
+  window.__benchEvents.push(e.data);
+  if (e.data === "click") window.__benchResult = "clicked";
+});
+</script>

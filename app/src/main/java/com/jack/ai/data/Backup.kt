@@ -12,6 +12,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
+import java.nio.file.FileVisitResult
+import java.nio.file.Path
+import java.nio.file.SimpleFileVisitor
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.zip.ZipEntry
 import java.util.zip.CRC32
 import java.util.zip.ZipFile
@@ -39,24 +43,89 @@ object Backup {
         "workspaces", "attachments", "facts", "miniapps", "skill_files",
         "memories_versions", "readlater", "workflow_runs", "project_files",
     )
+    // 表格、字体、小应用等允许文件名中出现 .corrupt-；只有写入器保留的临时后缀才应排除。
+    private val temporaryRoots = setOf(
+        "tables", "facts", "library", "memories_versions", "miniapps", "workflow_runs", "screenmaps",
+    )
     private val VECTORS = Regex(".*_vectors(-.*)?\\.bin")
 
-    /** 这个相对路径（用 / 分隔）进不进备份。导出、导入用同一条规矩（纯函数，单测）。 */
+    // 旧版会校验根 JSON，遇到不认识的格式标记会拒绝整包，而不是只恢复一部分。
+    private const val PATH_INDEX = "kavi-backup-paths.json"
+    private const val PATH_MAGIC = "!KAVI-PATHS/1 UPGRADE"
+
+    private fun artifact(name: String) = name.startsWith(".tmp-") || name.endsWith(".tmp") ||
+        name.endsWith(".prev") || ".corrupt-" in name
+
+    /** 小应用安装/编辑沿用原有上限，不因备份支持深层项目而放宽。 */
     internal fun included(relative: String): Boolean {
-        if (relative.isEmpty() || '\\' in relative) return false
+        if (relative.count { it == '/' } >= 12 || artifact(relative.substringAfterLast('/'))) return false
+        return try { archivePath(relative) } catch (_: IllegalArgumentException) { false }
+    }
+
+    /** 只有已知的本机数据可以不打包。不能安全往返的路径必须中止备份，不能当缓存跳过。 */
+    private fun archivePath(relative: String, directory: Boolean = false): Boolean {
+        // 给 Android 的 4096 字节路径上限留出应用根目录和恢复事务目录的空间。
+        require(relative.length <= 3800 && relative.toByteArray().size <= 3800) { "备份路径过长，请缩短路径后重试" }
         val parts = relative.split('/')
-        if (parts.any { it.isEmpty() || it == "." || it == ".." } || parts.size > 12) return false
-        val top = parts[0]
+        require(parts.size <= 128) { "备份路径超过 128 层，请减少文件夹层数后重试" }
+        require(parts.none { it.isEmpty() || it == "." || it == ".." || '\\' in it || '\u0000' in it ||
+            it.toByteArray().size > 255 }) { "备份路径无效或文件名过长" }
+        val top = parts.first()
         if (top in SKIP_TOP) return false
-        if (parts.size == 1 && (VECTORS.matches(top) || top.endsWith(".json.bak") || top.endsWith(".json.new"))) return false
-        // 对话文件夹里的图片缩略图缓存
-        if (top == "workspaces" && ".cache" in parts) return false
-        val name = parts.last()
-        // 写到一半的临时文件、存储层自己留的旧副本和坏文件
-        return !(name.startsWith(".tmp-") || name.endsWith(".tmp") || name.endsWith(".prev") || ".corrupt-" in name)
+        require(top != PATH_INDEX && (parts.size == 1 || top !in setOf("prefs.json", Store.LEGACY_CONVS))) { "备份路径与保留文件冲突" }
+        if (parts.size == 1) {
+            require(!top.endsWith(".json.bak")) { "存在尚未恢复的数据副本，请先恢复后再备份" }
+            return !VECTORS.matches(top) && !top.endsWith(".json.new") && !artifact(top)
+        }
+        // 用户可自由命名的文件和目录不是存储层的 .prev/.tmp 等副本。
+        if (top == "workspaces") {
+            if (parts.getOrNull(2) == ".cache") return false
+            if (parts.size == 3 && parts.last().startsWith(".tmp-")) return false
+            if (!directory && parts.last().endsWith(".tmp") && (parts[parts.lastIndex - 1] == ".src" ||
+                parts[parts.lastIndex - 1] == ".appdata" || (parts.size == 3 && parts.last() == ".project-sources.json.tmp"))) return false
+            return true
+        }
+        return directory || top !in temporaryRoots || !parts.last().endsWith(".tmp")
+    }
+
+    /** 不跟随链接；列目录失败、目录项消失等错误都向上抛出。 */
+    private fun walkData(root: File, visit: (String, File, Boolean) -> Unit) {
+        val base = root.toPath()
+        Files.walkFileTree(base, object : SimpleFileVisitor<Path>() {
+            private var last: Path? = null
+            override fun preVisitDirectory(dir: Path, attrs: BasicFileAttributes): FileVisitResult {
+                last = dir
+                if (dir == base) return FileVisitResult.CONTINUE
+                val name = base.relativize(dir).toString()
+                if (!archivePath(name, directory = true)) return FileVisitResult.SKIP_SUBTREE
+                require(name != Store.LEGACY_CONVS && name != "prefs.json") { "备份保留文件不能是目录" }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
+                last = file
+                val name = base.relativize(file).toString()
+                if (archivePath(name)) {
+                    require(attrs.isRegularFile && !Files.isSymbolicLink(file)) { "备份目录中有链接或特殊文件，无法完整备份" }
+                    require(name !in folderRoots) { "数据目录不能是单个文件" }
+                    if (name != Store.LEGACY_CONVS && name != "prefs.json") visit(name, file.toFile(), false)
+                }
+                return FileVisitResult.CONTINUE
+            }
+
+            override fun postVisitDirectory(dir: Path, exc: IOException?): FileVisitResult {
+                if (exc != null) throw exc
+                if (dir == last) {
+                    val name = base.relativize(dir).toString()
+                    if (name.startsWith("workspaces/") && name.count { it == '/' } >= 2) visit(name, dir.toFile(), true)
+                }
+                return FileVisitResult.CONTINUE
+            }
+        })
     }
 
     fun export(ctx: Context, out: OutputStream) = Store(ctx).locked {
+        require(!recoveryPending(ctx)) { "上次恢复尚未完成，请重新打开 Kavi 后再备份" }
         val dir = ctx.filesDir
         val stream = object : ZipOutputStream(out.buffered()) {
             var count = 0
@@ -87,14 +156,16 @@ object Backup {
             val store = Store(ctx)
             put("prefs.json", store.exportPrefs().toByteArray())
             ConversationArchive.write(store, ctx.cacheDir, zip)
-            dir.walkTopDown().onEnter { d ->
-                d == dir || (!Files.isSymbolicLink(d.toPath()) && included(d.relativeTo(dir).invariantSeparatorsPath))
-            }.filter { it.isFile && !Files.isSymbolicLink(it.toPath()) }
-                .forEach { f ->
-                    val rel = f.relativeTo(dir).invariantSeparatorsPath
-                    // 上面已经单独写过的两个
-                    if (rel != Store.LEGACY_CONVS && rel != "prefs.json" && included(rel)) put(rel, f)
+            var needsIndex = false
+            walkData(dir) { rel, file, emptyDir ->
+                if (!needsIndex) {
+                    val parts = rel.split('/')
+                    needsIndex = emptyDir || parts.size > 12 || parts.any(::artifact) ||
+                        (parts.first() == "workspaces" && ".cache" in parts)
                 }
+                if (emptyDir) put("$rel/", byteArrayOf()) else put(rel, file)
+            }
+            if (needsIndex) put(PATH_INDEX, PATH_MAGIC.toByteArray())
         }
     }
 
@@ -129,12 +200,24 @@ object Backup {
             packed.outputStream().use { out ->
                 transfer(input, maxTotal + RESERVE, "手机剩余空间不够准备这个备份") { b, n -> out.write(b, 0, n) }
             }
-            val paths = extract(packed, archive, maxTotal)
+            val dirs = linkedSetOf<String>()
+            val paths = extract(packed, archive, maxTotal, dirs)
             if (!packed.delete()) throw IOException("无法清理压缩暂存文件")
             val applyPrefs = File(archive, "prefs.json").takeIf { it.isFile }?.readText()?.let(store::preparePrefsImport)
             val entries = linkedMapOf<String, Boolean>()
             val chats = ConversationArchive.stage(archive, File(incoming, Store.CONV_DIR))
             require(chats || paths.any { '/' !in it && it.endsWith(".json") }) { "这不是 Kavi 的备份文件" }
+            for (name in dirs) {
+                // 只补缺失的空目录，不拿空目录覆盖本机文件，也不替换本机已有目录。
+                if (requireNotNull(File(archive, name).list()) { "无法检查恢复目录" }.isNotEmpty()) continue
+                journal.checkPath(name)
+                val existing = File(root, name)
+                if (existing.exists()) require(existing.isDirectory) { "恢复目录与本机文件冲突" }
+                else {
+                    require(File(incoming, name).mkdirs()) { "无法准备空目录" }
+                    entries[name] = true
+                }
+            }
             for (name in paths) {
                 if (name == "prefs.json" || ConversationArchive.isEntry(name)) continue
                 val file = File(archive, name)
@@ -168,7 +251,7 @@ object Backup {
         }
     }
 
-    private fun extract(packed: File, archive: File, maxTotal: Long): Set<String> {
+    private fun extract(packed: File, archive: File, maxTotal: Long, dirs: MutableSet<String>): Set<String> {
         var size = 0L
         val paths = linkedSetOf<String>()
         ZipFile(packed).use { zip ->
@@ -177,10 +260,20 @@ object Backup {
             while (all.hasMoreElements()) {
                 val entry = all.nextElement()
                 val name = entry.name
-                if (entry.isDirectory) continue
+                if (entry.isDirectory) {
+                    val dir = name.dropLast(1)
+                    require(archivePath(dir, directory = true) && entry.size == 0L && entry.crc == 0L) { "备份目录不合法" }
+                    if (dir.startsWith("workspaces/") && dir.count { it == '/' } >= 2) {
+                        require(dirs.add(dir)) { "备份中有重复目录" }
+                        val folder = File(archive, dir)
+                        require(folder.mkdirs() || folder.isDirectory) { "备份目录与文件冲突" }
+                    }
+                    continue
+                }
                 require(name !in folderRoots) { "备份不能把数据目录变成单个文件" }
                 require(!name.startsWith("${Store.CONV_DIR}/") || ConversationArchive.isEntry(name)) { "备份会话分片格式不受支持" }
-                if (!(ConversationArchive.isEntry(name) || included(name))) continue
+                require(name == PATH_INDEX || ConversationArchive.isEntry(name) || archivePath(name)) { "备份包含不应恢复的本机数据" }
+                if (name == PATH_INDEX) require(entry.size == PATH_MAGIC.length.toLong()) { "备份路径版本不支持" }
                 require(paths.add(name)) { "备份里有重名文件" }
                 require(entry.size in 0..MAX_ENTRY) { "备份里的「$name」超过单文件恢复上限" }
                 require(entry.size <= maxTotal - size) { "手机剩余空间不够恢复这个备份" }
@@ -194,11 +287,13 @@ object Backup {
                 }
                 require(actual == entry.size && crc.value == entry.crc) { "备份的文件不完整或校验失败" }
                 size += actual
-                if ('/' !in name && name.endsWith(".json") && !ConversationArchive.isEntry(name)) {
+                if (name == PATH_INDEX) require(target.readText() == PATH_MAGIC) { "备份路径版本不支持" }
+                else if ('/' !in name && name.endsWith(".json") && !ConversationArchive.isEntry(name)) {
                     validateDataJson(name, target)
                 }
             }
         }
+        paths.remove(PATH_INDEX)
         return paths
     }
 
@@ -264,11 +359,11 @@ object Backup {
         val staging = journal.prepare()
         try {
             val entries = linkedMapOf<String, Boolean>()
-            for (file in old.walkTopDown().filter { it.isFile }) {
-                val name = file.relativeTo(old).invariantSeparatorsPath
-                if (!included(name) || name == "prefs.json" || ConversationArchive.isEntry(name)) continue
-                file.copyTo(File(staging, name))
-                entries[name] = true
+            walkData(old) { name, file, emptyDir ->
+                if (!emptyDir) {
+                    file.copyTo(File(staging, name))
+                    entries[name] = true
+                }
             }
             if (ConversationArchive.stage(old, File(staging, Store.CONV_DIR))) {
                 entries[Store.CONV_DIR] = true

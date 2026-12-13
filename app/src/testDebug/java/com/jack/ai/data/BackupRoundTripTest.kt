@@ -1,6 +1,8 @@
 package com.jack.ai.data
 
 import android.content.Context
+import android.content.ContextWrapper
+import org.junit.Assert.assertArrayEquals
 import androidx.test.core.app.ApplicationProvider
 import android.app.Application
 import com.jack.ai.features.AppCore
@@ -37,9 +39,14 @@ class BackupRoundTripTest {
             "workflows.json" to "[]",
             "skill_files/abc/ref/notes.md" to "资料",
             "readlater/1a.md" to "稍后读",
+            "tables/成本.corrupt-2026.csv" to "成本",
+            "fonts/.tmp-myfont.ttf" to "字体",
+            "miniapps/a/web/样例.corrupt-2.html" to "网页",
+            "skill_files/abc/资料.prev" to "技能",
         )
         // 不该带走的：沙箱、断点、向量、临时文件
-        val skipped = listOf("sandbox/rootfs/bin/sh", "checkpoints/w1.json", "memory_vectors.bin", "projects.json.prev", "workspaces/c1/.cache/t.png")
+        val skipped = listOf("sandbox/rootfs/bin/sh", "checkpoints/w1.json", "memory_vectors.bin", "projects.json.prev", "workspaces/c1/.cache/t.png",
+            "tables/成本.csv.tmp", "workspaces/c1/.src/报告.json.tmp", "workspaces/c1/.tmp-报告.docx")
         skipped.forEach { File(dir, it).apply { parentFile?.mkdirs(); writeText("x") } }
         files.forEach { (n, t) -> File(dir, n).apply { parentFile?.mkdirs(); writeText(t) } }
         val out = ByteArrayOutputStream()
@@ -49,6 +56,58 @@ class BackupRoundTripTest {
         files.keys.forEach { File(dir, it).delete() }
         Backup.import(ctx, ByteArrayInputStream(out.toByteArray()))
         files.forEach { (n, t) -> assertTrue(n, File(dir, n).exists()); assertEquals(n, t, File(dir, n).readText()) }
+    }
+
+    @Test fun projectFilesAndEmptyFoldersSurviveMovingToAnotherDevice() {
+        val src = Workspace.dir(ctx, "p_probe")
+        val destination = object : ContextWrapper(ctx) {
+            override fun getFilesDir() = File(ctx.cacheDir, "second-device").apply { mkdirs() }
+        }
+        val d9 = (1..9).joinToString("/") { "d$it" }
+        val names = listOf("$d9/notes.txt", "$d9/d10/notes.txt", "草稿.tmp", "合同.prev",
+            "目录.tmp/资料.corrupt-2026", "src/.cache/data", ".src/合同.prev.json",
+            (1..125).joinToString("/") { "d" } + "/边界")
+        val bytes = names.mapIndexed { i, n -> n to byteArrayOf(i.toByte(), 0, -1) }.toMap()
+        bytes.forEach { (name, value) -> File(src, name).apply { parentFile!!.mkdirs(); writeBytes(value) } }
+        assertTrue(File(src, "空目录.prev").mkdirs())
+        val zip = ByteArrayOutputStream().also { Backup.export(ctx, it) }.toByteArray()
+        val entries = java.util.zip.ZipInputStream(zip.inputStream()).use { z -> generateSequence { z.nextEntry?.name }.toSet() }
+        names.forEach { assertTrue(it, "workspaces/p_probe/$it" in entries) }
+        assertTrue("workspaces/p_probe/空目录.prev/" in entries)
+        assertTrue("kavi-backup-paths.json" in entries)
+        val restored = Workspace.dir(destination, "p_probe")
+        val conflict = File(restored, "空目录.prev").apply { parentFile!!.mkdirs(); writeText("保留原件") }
+        assertThrows(IllegalArgumentException::class.java) { Backup.import(destination, zip.inputStream()) }
+        assertEquals("保留原件", conflict.readText())
+        assertTrue(conflict.delete())
+        Backup.import(destination, zip.inputStream())
+        assertFalse(File(destination.filesDir, "kavi-backup-paths.json").exists())
+        bytes.forEach { (name, value) -> assertArrayEquals(name, value, File(restored, name).readBytes()) }
+        val late = File(restored, "空目录.prev/后来写的")
+        late.writeText("保留")
+        Backup.restoreRollback(destination)
+        assertEquals("保留", late.readText())
+    }
+
+    @Test fun unsupportedPathsAbortInsteadOfPartiallyBackingUpOrRestoring() {
+        val dir = Workspace.dir(ctx, "p_probe")
+        val deep = (1..126).joinToString("/") { "d" } + "/太深"
+        val file = File(dir, deep).apply { parentFile!!.mkdirs(); writeText("必须保留") }
+        assertThrows(IllegalArgumentException::class.java) { Backup.export(ctx, ByteArrayOutputStream()) }
+        assertEquals("必须保留", file.readText())
+        val before = File(dir, "原件").apply { writeText("保留") }
+        for (bad in listOf("workspaces/p_probe/$deep", "workspaces/p_probe/错误" + "字".repeat(84),
+                "workspaces/p_probe/../文件", "kavi-backup-paths.json", ".kavi-restore-active/文件")) {
+            val zip = ByteArrayOutputStream().also { out ->
+                java.util.zip.ZipOutputStream(out).use { z ->
+                    for ((path, text) in mapOf("projects.json" to "[]", "workspaces/p_probe/原件" to "新", bad to "未知")) {
+                        z.putNextEntry(java.util.zip.ZipEntry(path)); z.write(text.toByteArray()); z.closeEntry()
+                    }
+                }
+            }.toByteArray()
+            assertThrows(Exception::class.java) { Backup.import(ctx, zip.inputStream()) }
+            assertEquals("保留", before.readText())
+        }
     }
 
     @Test fun truncatedOrWrongSchemaBackupNeverReplacesOriginalFiles() {

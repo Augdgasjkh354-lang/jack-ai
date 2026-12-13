@@ -1,2 +1,9 @@
-<!doctype html><meta charset="utf-8"><button style="margin:35px;width:200px;height:60px" onclick="parent.postMessage('frame-clicked','*')">跨站点击按钮</button>
-<script>window.__benchResult="";</script>
+<!doctype html><meta charset="utf-8"><button style="margin:35px;width:200px;height:60px">跨站点击按钮</button>
+<script>
+const button = document.querySelector("button");
+for (const type of ["mousemove", "mousedown", "mouseup", "click"]) {
+  button.addEventListener(type, e => {
+    if (e.isTrusted) parent.postMessage(type, "http://a.localhost:%PORT%");
+  });
+}
+</script>
