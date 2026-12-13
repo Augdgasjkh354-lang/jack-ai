@@ -57,8 +57,6 @@ import com.jack.ai.tools.SpendGate
 import com.jack.ai.tools.TaskCheckpoint
 import com.jack.ai.data.Goals
 import com.jack.ai.data.background.BackgroundPolicy
-import com.jack.ai.data.background.ExitKind
-import com.jack.ai.data.background.RecoveryPolicy
 import kotlinx.coroutines.job
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -178,8 +176,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         runCatching { com.jack.ai.data.Updater.schedule(app, _state.value.settings) }
         // 选了本地模型：开 App 后稍等一会在后台加载好，聊天时不用现等
         com.jack.ai.chat.LocalBrain.warmUp(app, _state.value.settings, delayMs = 5_000)
-        // 开着远程连接：进程被收掉过的话重新连上
-        if (RecoveryPolicy.previousExit(app) != ExitKind.USER) RemoteService.sync(app)
         mergeInbox()
         core.refreshWidget()
         // 数据文件坏了被自动恢复过，告诉用户一声

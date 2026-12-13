@@ -680,6 +680,13 @@ class Store(context: Context) {
     /** 读设置；正式版把它没有的功能一律当成关着（从开发版的备份恢复过来也一样）。 */
     fun loadSettings(): Settings = com.jack.ai.Edition.limit(loadSettingsRaw())
 
+    /** 只有远程开关和断开动作需要同步落盘；不用等整份设置的异步写入。 */
+    internal fun commitRemoteOn(on: Boolean): Boolean = synchronized(SETTINGS_LOCK) {
+        val saved = prefs.edit().putBoolean("remoteOn", on).commit()
+        settingsChanged.tryEmit(loadSettings())
+        saved && prefs.getBoolean("remoteOn", !on) == on
+    }
+
     /** 远程取件返回时只复核连接，避免再把所有模型、预设和技能解码一遍。 */
     internal fun stillConnected(s: Settings) = prefs.getBoolean("remoteOn", false) &&
         prefs.getString("remoteUrl", "") == s.remoteUrl && secret("remoteKey", "") == s.remoteKey

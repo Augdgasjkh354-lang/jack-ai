@@ -18,7 +18,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS fails (ip TEXT, at INTEGER)`,
   `CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, created INTEGER NOT NULL, last_seen INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY, key_hash TEXT NOT NULL UNIQUE, name TEXT NOT NULL DEFAULT '', admin INTEGER NOT NULL DEFAULT 0,
-     created INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0)`,
+     created INTEGER NOT NULL, last_seen INTEGER NOT NULL DEFAULT 0,
+     presence_seq INTEGER, presence_at INTEGER, presence_state TEXT, presence_request TEXT)`,
   `CREATE TABLE IF NOT EXISTS invites (code_hash TEXT PRIMARY KEY, by_owner TEXT NOT NULL, expires INTEGER NOT NULL, used_by TEXT)`,
   `CREATE TABLE IF NOT EXISTS pairings (owner TEXT PRIMARY KEY, code TEXT NOT NULL, token_hash TEXT NOT NULL, expires INTEGER NOT NULL, failures INTEGER NOT NULL DEFAULT 0)`,
 ];
@@ -30,6 +31,15 @@ async function init(env) {
   if (ready) return;
   await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
   for (const t of OWNER_COLUMNS) await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN owner TEXT`).run().catch(() => {});
+  // 只增列；旧站点可回退，旧数据的 last_seen 仍按原来的 30 秒解释。
+  const columns = (await env.DB.prepare("PRAGMA table_info(owners)").all()).results;
+  for (const def of ["presence_seq INTEGER", "presence_at INTEGER", "presence_state TEXT", "presence_request TEXT"]) {
+    if (!columns.some((c) => c.name === def.split(" ")[0])) {
+      await env.DB.prepare(`ALTER TABLE owners ADD COLUMN ${def}`).run().catch((e) => {
+        if (!/duplicate column name/i.test(e.message)) throw e; // 另一个实例已完成迁移
+      });
+    }
+  }
   await env.DB.batch([
     env.DB.prepare("CREATE INDEX IF NOT EXISTS msgs_owner ON msgs(owner, role, state)"),
     env.DB.prepare("CREATE INDEX IF NOT EXISTS convs_owner ON convs(owner, updated)"),
@@ -42,7 +52,7 @@ async function init(env) {
     const h = await sha256(env.KAVI_KEY);
     if (!(await env.DB.prepare("SELECT id FROM owners WHERE key_hash = ?").bind(h).first())) {
       const admin = await env.DB.prepare("SELECT id FROM owners WHERE admin = 1").first();
-      if (admin) await env.DB.prepare("UPDATE owners SET key_hash = ? WHERE id = ?").bind(h, admin.id).run();
+      if (admin) await env.DB.prepare("UPDATE owners SET key_hash = ?, last_seen = 0, presence_seq = NULL, presence_at = NULL, presence_state = NULL, presence_request = NULL WHERE id = ?").bind(h, admin.id).run();
       else await adopt(env, h);
     }
   }
@@ -56,10 +66,11 @@ async function adopt(env, keyHash) {
   await env.DB.batch(OWNER_COLUMNS.map((t) => env.DB.prepare(`UPDATE ${t} SET owner = ? WHERE owner IS NULL`).bind(row.id)));
 }
 
-/** 站点代码的版本：Kavi 测试连接时看得到，接口改了要升。 */
+/** 仍兼容第三版协议，新增的可选状态上报通过 presenceV1 协商，不冒充支持模型目录。 */
 const VERSION = 3;
 const MAX_UPLOAD = 25 * 1024 * 1024;
 const ONLINE_MS = 30_000;
+const INACTIVE = ["paused", "restricted", "stopped"];
 const INVITE_DAYS = 7;
 
 const json = (data, status = 200, headers = {}) =>
@@ -208,7 +219,7 @@ async function rekey(req, owner, env) {
   const b = await req.json().catch(() => ({}));
   if (typeof b.new_key !== "string" || !b.new_key || b.new_key.length > 256) return json({ error: "新密钥无效" }, 400);
   await env.DB.batch([
-    env.DB.prepare("UPDATE owners SET key_hash = ? WHERE id = ?").bind(await sha256(b.new_key), owner.id),
+    env.DB.prepare("UPDATE owners SET key_hash = ?, last_seen = 0, presence_seq = NULL, presence_at = NULL, presence_state = NULL, presence_request = NULL WHERE id = ?").bind(await sha256(b.new_key), owner.id),
     env.DB.prepare("DELETE FROM devices WHERE owner = ?").bind(owner.id),
     env.DB.prepare("DELETE FROM pairings WHERE owner = ?").bind(owner.id),
   ]);
@@ -266,15 +277,21 @@ const parseMsg = (r) => r && ({ ...r, files: JSON.parse(r.files || "[]"), steps:
 async function state(url, owner, env) {
   const conv = url.searchParams.get("conv") || "";
   const since = Number(url.searchParams.get("since") || 0);
-  const o = await env.DB.prepare("SELECT last_seen FROM owners WHERE id = ?").bind(owner).first();
-  const seen = Number(o?.last_seen || 0);
   const convs = (await env.DB.prepare("SELECT id, title, updated FROM convs WHERE owner = ? ORDER BY updated DESC LIMIT 100").bind(owner).all()).results;
   let msgs = [], confirms = [];
   if (conv) {
     msgs = (await env.DB.prepare("SELECT * FROM msgs WHERE conv = ? AND owner = ? AND updated > ? ORDER BY id").bind(conv, owner, since).all()).results.map(parseMsg);
     confirms = (await env.DB.prepare("SELECT id, msg, title, body, action FROM confirms WHERE conv = ? AND owner = ? AND answer IS NULL ORDER BY created").bind(conv, owner).all()).results;
   }
-  return json({ now: now(), device: { online: now() - seen < ONLINE_MS, lastSeen: seen }, convs, msgs, confirms });
+  const o = await env.DB.prepare("SELECT last_seen, presence_at, presence_state FROM owners WHERE id = ?").bind(owner).first();
+  const t = now(), seen = Number(o?.last_seen || 0);
+  // 只有服务端收到的取件请求算心跳。沉默不能区分断网、系统回收和手机主动暂停。
+  const lastStatus = INACTIVE.includes(o?.presence_state) && o.presence_at >= seen ? o.presence_state : null;
+  const statusAt = lastStatus ? Number(o.presence_at) : seen;
+  const fresh = statusAt > 0 && t >= statusAt && t - statusAt < ONLINE_MS;
+  const status = fresh ? lastStatus || "standby" : statusAt ? "stale" : "never";
+  const device = { online: status === "standby", lastSeen: seen, status, statusAt, lastStatus, onlineMs: ONLINE_MS };
+  return json({ now: t, device, convs, msgs, confirms });
 }
 
 /** 文件只能是这台手机名下的：网页、Kavi 传的都在「手机 id/」下面；老站点搬过来的（u/、k/ 开头）归站长。 */
@@ -367,21 +384,58 @@ async function removeConv(req, owner, env) {
 
 // ---------- 手机上的 Kavi 用的接口（都只动自己名下的） ----------
 
-/** 来取活：新消息（取走就标成 taken）、用户回了的确认、要停的回答。顺便记一下 Kavi 在线。 */
-async function poll(owner, env) {
-  const t = now();
-  await env.DB.prepare("UPDATE owners SET last_seen = ? WHERE id = ?").bind(t, owner).run();
-  const msgs = (await env.DB.prepare("SELECT id, conv, text, files FROM msgs WHERE owner = ? AND role = 'user' AND state = 'pending' ORDER BY id LIMIT 5").bind(owner).all()).results;
-  if (msgs.length) await env.DB.prepare(`UPDATE msgs SET state = 'taken', updated = ? WHERE id IN (${msgs.map(() => "?").join(",")})`).bind(t, ...msgs.map((m) => m.id)).run();
-  const answers = (await env.DB.prepare("SELECT id, answer FROM confirms WHERE owner = ? AND answer IS NOT NULL AND sent = 0").bind(owner).all()).results;
-  if (answers.length) await env.DB.prepare(`UPDATE confirms SET sent = 1 WHERE id IN (${answers.map(() => "?").join(",")})`).bind(...answers.map((a) => a.id)).run();
-  const stops = (await env.DB.prepare("SELECT id FROM msgs WHERE owner = ? AND role = 'user' AND stop = 1 AND stop_sent = 0").bind(owner).all()).results;
-  if (stops.length) await env.DB.prepare(`UPDATE msgs SET stop_sent = 1 WHERE id IN (${stops.map(() => "?").join(",")})`).bind(...stops.map((s) => s.id)).run();
+const validSeq = (seq) => Number.isSafeInteger(seq) && seq > 0;
+async function stalePresence(me, env) {
+  const o = await env.DB.prepare("SELECT presence_seq FROM owners WHERE id = ? AND key_hash = ?").bind(me.id, me.key_hash).first();
+  if (!o) return json({ error: "连接凭据已变更" }, 401);
+  return json({ ok: false, presenceV1: true, presenceAccepted: false, presenceSeq: o.presence_seq,
+    now: now(), messages: [], answers: [], stops: [] });
+}
+
+/** 只接收已知的停止原因，不更新时间戳 last_seen，也不触碰消息和控制指令。 */
+async function reportPresence(req, me, env) {
+  const b = await req.json().catch(() => null);
+  if (!validSeq(b?.seq) || !INACTIVE.includes(b.state)) return json({ error: "状态或序号无效" }, 400);
+  const r = await env.DB.prepare(`UPDATE owners SET presence_seq = ?, presence_state = ?, presence_request = NULL,
+    presence_at = MAX(?, last_seen, COALESCE(presence_at, 0))
+    WHERE id = ? AND key_hash = ? AND COALESCE(presence_seq, 0) < ?`)
+    .bind(b.seq, b.state, now(), me.id, me.key_hash, b.seq).run();
+  if (!r.meta.changes) return stalePresence(me, env);
+  return json({ ok: true, presenceV1: true, presenceAccepted: true, presenceSeq: b.seq });
+}
+
+/** 心跳和领活是同一批事务。每次请求的票据都不同，迟到或重复的请求连确认和停止指令也拿不到。 */
+async function poll(url, me, env) {
+  const raw = url.searchParams.get("presenceSeq");
+  const seq = raw === null ? null : Number(raw);
+  if (raw !== null && (!validSeq(seq) || raw !== String(seq) || url.searchParams.getAll("presenceSeq").length !== 1)) {
+    return json({ error: "心跳序号无效" }, 400);
+  }
+  const t = now(), owner = me.id;
+  // 旧手机没有序号：校验鉴权时读到的状态仍未变，并给刚收到的停止信号留出乱序保护窗口。
+  if (seq === null && INACTIVE.includes(me.presence_state) && me.presence_at >= me.last_seen && t - me.presence_at < ONLINE_MS)
+    return stalePresence(me, env);
+  const event = crypto.randomUUID();
+  const active = "EXISTS (SELECT 1 FROM owners WHERE id = ? AND presence_request = ?)";
+  const [write, msgs, answers, stops] = await env.DB.batch([
+    env.DB.prepare(`UPDATE owners SET last_seen = MAX(last_seen, ?), presence_seq = COALESCE(?, presence_seq),
+      presence_at = ?, presence_state = 'standby', presence_request = ? WHERE id = ? AND key_hash = ?
+      AND ((? IS NULL AND presence_seq IS ? AND presence_request IS ?) OR COALESCE(presence_seq, 0) < ?)`)
+      .bind(t, seq, t, event, owner, me.key_hash, seq, me.presence_seq, me.presence_request, seq),
+    env.DB.prepare(`UPDATE msgs SET state = 'taken', updated = ? WHERE ${active}
+      AND id IN (SELECT id FROM msgs WHERE owner = ? AND role = 'user' AND state = 'pending' ORDER BY id LIMIT 5)
+      RETURNING id, conv, text, files`).bind(t, owner, event, owner),
+    env.DB.prepare(`UPDATE confirms SET sent = 1 WHERE owner = ? AND answer IS NOT NULL AND sent = 0 AND ${active}
+      RETURNING id, answer`).bind(owner, owner, event),
+    env.DB.prepare(`UPDATE msgs SET stop_sent = 1 WHERE owner = ? AND role = 'user' AND stop = 1 AND stop_sent = 0 AND ${active}
+      RETURNING id`).bind(owner, owner, event),
+  ]);
+  if (!write.meta.changes) return stalePresence(me, env);
   return json({
-    now: t,
-    messages: msgs.map((m) => ({ id: m.id, conv: m.conv, text: m.text, files: JSON.parse(m.files || "[]") })),
-    answers: answers.map((a) => ({ id: a.id, ok: a.answer === 1 })),
-    stops: stops.map((s) => s.id),
+    now: t, presenceV1: true, presenceAccepted: true, presenceSeq: seq ?? me.presence_seq,
+    messages: msgs.results.sort((a, b) => a.id - b.id).map((m) => ({ id: m.id, conv: m.conv, text: m.text, files: JSON.parse(m.files || "[]") })),
+    answers: answers.results.map((a) => ({ id: a.id, ok: a.answer === 1 })),
+    stops: stops.results.map((s) => s.id),
   });
 }
 
@@ -446,8 +500,9 @@ export default {
           return json({ error: anyone ? "密钥不对：这台手机还不是站点成员" : "站点尚未认领" }, 401);
         }
         const o = me.id;
-        if (p === "/api/device/poll") return poll(o, env);
-        if (p === "/api/device/ping") return json({ ok: true, version: VERSION, features: ["claim", "pairing", "members"], admin: me.admin === 1 });
+        if (p === "/api/device/poll" && req.method === "GET") return await poll(url, me, env);
+        if (p === "/api/device/presence" && req.method === "POST") return await reportPresence(req, me, env);
+        if (p === "/api/device/ping") return json({ ok: true, version: VERSION, features: ["claim", "pairing", "members", "presenceV1"], admin: me.admin === 1 });
         if (p === "/api/device/rekey" && req.method === "POST") return rekey(req, me, env);
         if (p === "/api/device/pair/start" && req.method === "POST") return startPair(me, env);
         if (p === "/api/device/invite" && req.method === "POST") return invite(me, env);
@@ -575,7 +630,7 @@ header h1{font-size:17px;font-weight:650;margin:0 4px;flex:1;min-width:0;white-s
 .card:active{transform:scale(.98)}
 .card .ci{width:34px;height:34px;border-radius:11px;display:flex;align-items:center;justify-content:center}
 .card b{font-weight:600;font-size:15px}
-.offline{margin:0 0 12px;font-size:13px;color:var(--sub);background:var(--soft);border-radius:12px;padding:10px 12px;text-align:left}
+.offline{margin:0 16px 8px;font-size:13px;color:var(--sub);background:var(--soft);border-radius:12px;padding:8px 12px;text-align:left}
 
 /* 输入框 */
 footer{padding:6px 12px calc(env(safe-area-inset-bottom) + 10px)}
@@ -610,9 +665,10 @@ textarea::placeholder{color:var(--sub)}
   <header>
     <button class="icon" id="menu" aria-label="对话列表"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M4 12h10M4 17h16"/></svg></button>
     <h1 id="title">Kavi</h1>
-    <span class="pill" id="status"><span class="dot"></span>…</span>
+    <span class="pill" id="status" role="status"><span class="dot"></span>正在确认</span>
     <button class="icon" id="new" aria-label="新对话"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button>
   </header>
+  <div id="presenceNote" class="offline" hidden></div>
   <div id="list"></div>
   <footer>
     <div class="box">
@@ -668,7 +724,7 @@ function md(src) {
 }
 async function api(path, opt = {}) {
   const r = await fetch(path, { credentials: "same-origin", ...opt });
-  if (r.status === 401) { location.replace("/pair"); throw new Error("401"); }
+  if (r.status === 401) { if (!opt.signal?.aborted) location.replace("/pair"); throw new Error("401"); }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error || r.status);
   return j;
@@ -691,9 +747,7 @@ function steps(m, running) {
 }
 window.toggleSteps = (id, open) => { open ? openSteps.add(id) : openSteps.delete(id); };
 function emptyPage() {
-  const off = device && !device.online;
   return '<div class="empty"><div class="logo">K</div><h2>' + greeting() + '</h2><p class="sub">想聊点什么？</p>' +
-    (off ? '<div class="offline">手机上的 Kavi 现在没连着' + (device.lastSeen ? "（" + ago(Date.now() - device.lastSeen) + "还在）" : "") + '。消息照样能发，它连上后就会回。</div>' : "") +
     '<div class="cards">' + SUGGEST.map((s, i) => '<button class="card" onclick="suggest(' + i + ')"><div class="ci" style="background:' + s[2] + '22;color:' + s[2] +
       '"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + s[3] + "</svg></div><b>" + s[0] + "</b></button>").join("") + "</div></div>";
 }
@@ -703,6 +757,7 @@ function render() {
   const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
   const sorted = [...msgs.values()].sort((a, b) => a.id - b.id);
   const replies = new Map(sorted.filter((m) => m.role === "assistant").map((m) => [m.reply_to, m]));
+  const typing = device?.online ? '<span class="typing"><i></i><i></i><i></i></span>' : "";
   let html = "";
   busy = false;
   for (const m of sorted) {
@@ -712,15 +767,15 @@ function render() {
     const stopBtn = '<button class="chip" onclick="stopIt(' + m.id + ')">停止</button>';
     if (!r) {
       busy = true;
-      html += '<div class="msg bot' + fresh("w" + m.id) + '"><div class="meta"><span class="typing"><i></i><i></i><i></i></span>' +
-        (m.state === "pending" ? (device && !device.online ? "等手机上的 Kavi 连上…" : "等手机上的 Kavi 来取…") : "在想…") + stopBtn + "</div></div>";
+      html += '<div class="msg bot' + fresh("w" + m.id) + '"><div class="meta">' + typing +
+        (m.state === "pending" ? "等待手机取件" : "等待手机回传进度") + stopBtn + "</div></div>";
       continue;
     }
     const running = r.state === "running";
     if (running) busy = true;
-    html += '<div class="msg bot' + fresh("r" + m.id) + '">' + steps(r, running) + '<div class="b">' + md(r.text || "") + "</div>" + fileLinks(r.files) +
+    html += '<div class="msg bot' + fresh("r" + m.id) + '">' + steps(r, running && device?.online) + '<div class="b">' + md(r.text || "") + "</div>" + fileLinks(r.files) +
       (r.state === "error" ? '<div class="err">出错了，没答完</div>' : "") +
-      (running ? '<div class="meta"><span class="typing"><i></i><i></i><i></i></span>' + stopBtn + "</div>" : "") + "</div>";
+      (running ? '<div class="meta">' + (typing || "进度待确认") + stopBtn + "</div>" : "") + "</div>";
   }
   for (const c of confirms) {
     html += '<div class="confirm' + fresh("c" + c.id) + '"><h3>' + esc(c.title) + "</h3><p>" + esc(c.body) + '</p><div class="row"><button class="btn" onclick="answer(\\'' + c.id + '\\',false)">不要</button><button class="btn main" onclick="answer(\\'' + c.id + '\\',true)">' + esc(c.action) + "</button></div></div>";
@@ -734,20 +789,59 @@ function render() {
     '<div class="conv' + (x.id === conv ? " cur" : "") + '"><button onclick="pick(\\'' + x.id + '\\')">' + esc(x.title) + '</button><button class="del" aria-label="删除" onclick="del(\\'' + x.id + '\\')">' +
     '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg></button></div>').join("");
 }
+let request = null, expiry = null;
+const ago = (ms) => ms < 1000 ? "刚刚" : ms < 60e3 ? Math.floor(ms / 1000) + " 秒前" : ms < 3600e3 ? Math.floor(ms / 60e3) + " 分钟前" : ms < 86400e3 ? Math.floor(ms / 3600e3) + " 小时前" : Math.floor(ms / 86400e3) + " 天前";
+function showPresence(label, detail = "", left = 0) {
+  clearTimeout(expiry);
+  device = { online: left > 0 };
+  $("status").innerHTML = '<span class="dot ' + (device.online ? "on" : "") + '"></span>' + esc(label);
+  $("presenceNote").textContent = detail;
+  $("presenceNote").hidden = !detail;
+  if (device.online) expiry = setTimeout(() => showPresence("心跳逾期", "未能确认新的手机心跳，原因未知。"), left);
+  if (!document.hidden) render();
+}
+function applyPresence(d, now, elapsed) {
+  if (d.statusAt > now || d.lastSeen > now) return showPresence("状态待确认", "站点时间不一致，暂时无法确认手机状态。");
+  const reason = { paused: "主动暂停", restricted: "系统或策略受限", stopped: "服务退出" }[d.lastStatus || d.status];
+  if (reason) {
+    const remaining = ${ONLINE_MS} - (now - d.statusAt) - elapsed;
+    const detail = "手机上次报告：" + reason + "（" + ago(now - d.statusAt) + "）。尚未确认恢复。";
+    const fresh = d.status !== "stale" && remaining > 0;
+    showPresence(fresh ? reason : "状态待确认", detail);
+    if (fresh) expiry = setTimeout(() => showPresence("状态待确认", "手机上次报告：" + reason + "。尚未确认恢复。"), remaining);
+    return;
+  }
+  if (!d.lastSeen) return showPresence("未见心跳", "还没收到手机的取件请求，请在安卓手机上开启远程连接。");
+  const age = now - d.lastSeen;
+  // 手机和浏览器的时钟都不参与服务器判定。扣除本次请求耗时上界，响应晚到也不能续租。
+  const left = Math.min(${ONLINE_MS}, d.onlineMs ?? ${ONLINE_MS}) - age - elapsed;
+  if (d.online === true && (!d.status || d.status === "standby") && age >= 0 && left > 0) return showPresence("近期在线", "", left);
+  const last = age >= 0 ? "上次心跳：" + ago(age) + "。" : "";
+  showPresence("心跳未确认", last + "暂时无法判断手机是否断网、受限或已退出。");
+}
 async function refresh() {
   clearTimeout(timer);
+  request?.abort();
+  if (document.hidden) return;
+  const current = request = new AbortController();
+  const started = performance.now(), wall = Date.now();
+  const timeout = setTimeout(() => current.abort(), 10000);
   try {
-    const s = await api("/api/state?conv=" + encodeURIComponent(conv) + "&since=" + since);
+    const s = await api("/api/state?conv=" + encodeURIComponent(conv) + "&since=" + since, { signal: current.signal, cache: "no-store" });
+    if (current !== request || document.hidden) return;
+    if (current.signal.aborted) throw new Error("timeout");
     for (const m of s.msgs) { msgs.set(m.id, m); since = Math.max(since, m.updated); }
     confirms = s.confirms; convs = s.convs;
-    const d = s.device;
-    device = { online: d.online, lastSeen: d.lastSeen ? Date.now() - (s.now - d.lastSeen) : 0 };
-    $("status").innerHTML = '<span class="dot ' + (d.online ? "on" : "") + '"></span>' + (d.online ? "在线" : d.lastSeen ? "离线 · " + ago(s.now - d.lastSeen) : "没连上");
-    render();
-  } catch (e) { if (e.message === "401") return; }
+    applyPresence(s.device, s.now, Math.max(performance.now() - started, Date.now() - wall));
+  } catch (e) {
+    if (current !== request || document.hidden || e.message === "401") return;
+    showPresence("站点未连通", "此浏览器暂时连不上站点，无法确认安卓手机状态。");
+  } finally {
+    clearTimeout(timeout);
+    if (current === request) request = null;
+  }
   timer = setTimeout(refresh, busy || confirms.length ? 1500 : 4000);
 }
-const ago = (ms) => ms < 60e3 ? "刚刚" : ms < 3600e3 ? Math.round(ms / 60e3) + " 分钟前" : ms < 86400e3 ? Math.round(ms / 3600e3) + " 小时前" : Math.round(ms / 86400e3) + " 天前";
 window.pick = (id) => { conv = id; localStorage.setItem("conv", id); since = 0; msgs.clear(); confirms = []; openSteps.clear(); shown.clear(); $("drawer").classList.remove("open"); render(); refresh(); };
 window.del = async (id) => {
   if (!confirm("删掉这个对话？网页上的记录和文件会一起删掉（手机上 Kavi 里的不受影响）。")) return;
@@ -797,9 +891,23 @@ $("send").onclick = async () => {
   } catch (e) { alert("没发出去：" + e.message); }
   canSend();
 };
-function start() { $("app").hidden = false; since = 0; msgs.clear(); refresh(); }
-api("/api/state").then(start).catch(() => {});
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+// iPhone 切回页面或从往返缓存恢复时，先熄掉旧绿点，再向站点重新确认。
+function suspend() {
+  clearTimeout(timer);
+  request?.abort(); request = null;
+  showPresence("正在确认");
+}
+function resume() { suspend(); if (!document.hidden) refresh(); }
+document.addEventListener("visibilitychange", resume);
+window.addEventListener("pagehide", suspend);
+window.addEventListener("pageshow", (e) => { if (e.persisted) resume(); });
+window.addEventListener("online", resume);
+window.addEventListener("offline", () => {
+  suspend();
+  showPresence("本机断网", "当前浏览器已离线，安卓手机状态未知。");
+});
+$("app").hidden = false;
+refresh();
 </script>
 </body></html>`;
 

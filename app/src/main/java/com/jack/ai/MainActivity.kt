@@ -171,7 +171,12 @@ class MainActivity : FragmentActivity() {
         vm.reloadLibrary()
         vm.reloadRoutines()
         vm.mergeInbox()
-        if (locked) unlock()
+        if (locked) unlock() else syncRemote()
+    }
+
+    /** 只有真正打开、解锁主界面才恢复普通连接；后台任务创建 ViewModel 不算用户打开应用。 */
+    private fun syncRemote() {
+        if (visible && !locked && vm.state.value.settings.remoteOn) RemoteService.sync(applicationContext)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -299,13 +304,14 @@ class MainActivity : FragmentActivity() {
 
     fun unlock() {
         if (prompting) return
-        if (!canLock()) { locked = false; return }
+        if (!canLock()) { locked = false; syncRemote(); return }
         prompting = true
         val prompt = BiometricPrompt(this, ContextCompat.getMainExecutor(this), object : BiometricPrompt.AuthenticationCallback() {
             override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                 prompting = false
                 locked = false
                 lastActive = SystemClock.elapsedRealtime()
+                syncRemote()
             }
 
             override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {

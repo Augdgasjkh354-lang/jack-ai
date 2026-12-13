@@ -177,16 +177,15 @@ private fun TaskRow(task: ConversationTask, current: Boolean, onOpen: (String) -
 @Composable
 private fun RemoteRow(remote: RemoteActivity, onOpen: () -> Unit) {
     val load = remote.load
-    val failed = remote.link == RemoteLink.FAILED
+    val failed = remote.link.needsAttention
     val phase = when {
-        failed -> if (remote.lastSync > 0) "连接中断" else "未连上"
-        remote.link == RemoteLink.PAUSED -> "取件暂停"
-        remote.link == RemoteLink.CONNECTING -> "连接中"
+        remote.link == RemoteLink.FAILED -> if (remote.lastSync > 0) "站点连接中断" else "未连上站点"
+        remote.link != RemoteLink.ONLINE -> remote.link.label
         load.waiting -> "等待确认"
         load.busy -> "回答中"
         load.queued > 0 -> "排队中"
         remote.unsent > 0 -> "待补发"
-        else -> "在线"
+        else -> "待命 · 最近取件成功"
     }
     val mode = when (load.mode) {
         RemoteModes.CHAT -> "Chat · "

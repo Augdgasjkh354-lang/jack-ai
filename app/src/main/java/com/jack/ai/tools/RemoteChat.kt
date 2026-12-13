@@ -48,7 +48,7 @@ import java.io.File
  */
 object RemoteChat {
     internal suspend fun reply(ctx: Context, client: RemoteClient, m: RemoteMessage, approvals: RemoteApprovals,
-                               waiting: (Boolean) -> Unit) = coroutineScope {
+                               waiting: (Boolean) -> Unit, progress: () -> Unit = {}) = coroutineScope {
         fun networkAllowed() = BackgroundPolicy.evaluate(ctx).allowNetwork
         fun checkNextStep() {
             if (!networkAllowed()) throw java.io.IOException("设备后台条件不允许开始下一步。已做的操作请先核对，不会自动重做。")
@@ -182,7 +182,11 @@ object RemoteChat {
                 val text = agent.content.toString()
                 val st = allSteps()
                 val sig = text.length.toString() + "|" + st.size
-                if (sig != last && networkAllowed()) { last = sig; runCatching { client.reply(m.id, text, st, emptyList(), "running") } }
+                if (sig != last && networkAllowed()) {
+                    last = sig
+                    if (text.isNotEmpty() || st.isNotEmpty()) progress()
+                    runCatching { client.reply(m.id, text, st, emptyList(), "running") }
+                }
             }
         }
         var actualKey: String? = null

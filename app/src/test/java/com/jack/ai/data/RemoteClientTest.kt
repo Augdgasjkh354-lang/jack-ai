@@ -13,6 +13,7 @@ import java.io.IOException
 import com.jack.ai.data.integrations.ClaimResult
 import com.jack.ai.data.integrations.RemoteClient
 import com.jack.ai.data.integrations.RemoteOutbox
+import com.jack.ai.data.integrations.RemoteSignal
 import com.jack.ai.data.integrations.RemoteFile
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -25,6 +26,37 @@ import java.nio.file.Files
 class RemoteClientTest {
     private val base = System.getenv("REMOTE_SITE_URL").orEmpty()
     private val key = System.getenv("REMOTE_SITE_KEY").orEmpty()
+
+    @Test fun heartbeatWorksOnOldSitesAndStalePollCannotDeliverAnything() {
+        MockWebServer().use { site ->
+            val c = RemoteClient(site.url("/").toString(), "fixture-key", OkHttpClient())
+            site.enqueue(MockResponse().setBody("""{"messages":[{"id":1}]}"""))
+            val old = c.poll(false, 40)
+            assertEquals(null, old.presenceAccepted)
+            assertEquals(1L, old.messages.single().id)
+            assertEquals("/api/device/poll?protocol=4&presenceSeq=40", site.takeRequest().path)
+            site.enqueue(MockResponse().setBody("""{"presenceV1":true,"presenceSeq":55,"presenceAccepted":false,"messages":[{"id":1}],"answers":[{"id":"x","ok":true}],"stops":[7]}"""))
+            val stale = c.poll(true, 41)
+            assertEquals(false, stale.presenceAccepted)
+            assertEquals(55L, stale.presenceSeq)
+            assertTrue(stale.messages.isEmpty() && stale.answers.isEmpty() && stale.stops.isEmpty())
+            assertEquals("/api/device/poll?protocol=5&presenceSeq=41", site.takeRequest().path)
+            site.enqueue(MockResponse().setBody("""{"presenceV1":true,"presenceSeq":56,"presenceAccepted":true,"messages":[]}"""))
+            assertEquals(true, c.poll(true, 56).presenceAccepted)
+            site.takeRequest()
+            site.enqueue(MockResponse().setBody("""{"ok":true}"""))
+            c.signal(57, RemoteSignal.STOPPED)
+            val notice = site.takeRequest()
+            assertEquals("/api/device/presence", notice.path)
+            assertEquals("Bearer fixture-key", notice.getHeader("Authorization"))
+            assertEquals("""{"seq":57,"state":"stopped"}""", notice.body.readUtf8())
+            for (body in listOf("{}", """{"messages":[],"presenceV1":true,"presenceAccepted":true,"presenceSeq":57}""")) {
+                site.enqueue(MockResponse().setBody(body))
+                assertTrue(runCatching { c.poll(true, 58) }.exceptionOrNull() is IOException)
+            }
+            assertEquals(6, site.requestCount)
+        }
+    }
 
     @Test fun backgroundPolicyDefersOnlyTheFinalReplyWithoutSendingAnything() {
         val root = Files.createTempDirectory("deferred-outbox").toFile()

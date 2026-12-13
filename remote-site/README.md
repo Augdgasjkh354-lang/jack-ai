@@ -3,6 +3,8 @@
 在 iPhone、电脑上用安卓手机里的 Kavi。站点只负责中转：网页把消息存进 D1，手机上的 Kavi 隔几秒来取，答完再写回来；文件放在 R2。
 手机不用公网地址；站点在国外时，Kavi 自动走「Kavi 专用代理」去连。
 
+> 本目录是第三版单文件 Worker，新增的是可选的 `presenceV1`，不是带模型切换和 Chat / Work 的新版站点源码。已有新版站点不要用本目录整包覆盖，应在对应版本上单独集成并验证。更新 APK 不会更新站点。
+
 ## 部署到 ChatGPT 站点（Plus 以上）
 
 1. 在 ChatGPT 里用「站点」功能部署本目录的 `src/worker.js`，配置：
@@ -45,3 +47,12 @@
 网页配对时不需要 cookie：`POST /api/pair` 接受 JSON `{ "token": "…", "name": "…" }` 或 `{ "code": "123456", "name": "…" }`，成功后设置设备 cookie。网页的 `/api/state`、`send`、`upload`、`file`、`confirm`、`stop`、`delete` 均要求有效设备 cookie；未配对或已撤销时返回 401，页面会跳到 `/pair`。
 
 本地调试：`npx wrangler dev --local`。无需设置 `.dev.vars`；要检查旧部署兼容性时，可在本地单独设置 `KAVI_KEY`。
+
+## 远程待命与在线判定（可选 presenceV1）
+
+- 仍以站点收到手机取件请求的时间为准：`0 ≤ now - lastSeen < 30 秒` 才可能在线。网页访问、测试连接、目录上报、任务结果和停止原因都不续期。近期在线只代表收到取件心跳，不代表手机已收到站点响应或任务已完成。
+- 新手机在 `GET /api/device/poll` 附带正整数 `presenceSeq`，保留原 `protocol` 参数。旧站点忽略新增参数，仍靠手机提前轮询。新站点在 poll 响应增加 `presenceV1: true`，ping 的 `features` 也包含 `presenceV1`。未升级手机仍可不带序号取件。
+- 协商成功且允许联网时，手机可用相同的 Bearer 凭据向 `POST /api/device/presence` 发送 `{"seq":42,"state":"paused"}`。只接受主动暂停（`paused`）、系统或策略限制（`restricted`）、明确服务退出（`stopped`）。这些是**上次报告**，不接受主动报在线，也不取走任何任务。
+- 序号按手机身份严格递增，使用安全整数。迟到或重复的请求返回 `presenceAccepted:false` 和服务器高水位 `presenceSeq`，不取消息、停止或确认指令；新一轮取件需使用更高序号。旧手机无序号，无法严格排序；显式停止报告后 30 秒内，暂不接受无序取件，之后兼容回退。
+- 网页 `/api/state` 保留 `device.online`、`lastSeen`，增加 `status`、`statusAt` 和 `onlineMs`。还没有心跳（`never`）、近期收到（`standby`）、逾期未确认（`stale`）与明确的停止原因分开。没有收到停机原因不能推断为断网或被系统清理。浏览器自身断网、切回网页或缓存恢复时先清除旧在线标记，再重新确认。
+- 停止报告也在 30 秒后降为未确认，只把 `lastStatus` 当作历史提示。首次启动给 `owners` 增加四个可空列：`presence_seq`、`presence_at`、`presence_state` 和 `presence_request`；回退无需删列。换密钥会清空该身份的在线状态。合入前可在仓库根目录运行 `node --test remote-site/test/presence.test.mjs`（Node 22.13+，内存 SQLite，合成数据）。

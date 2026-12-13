@@ -34,6 +34,11 @@ data class BackgroundSignals(
     val metered: Boolean?,
 )
 
+enum class BackgroundBlock(val reason: String) {
+    SCREEN_OFF("已关闭熄屏工作"), HOT("设备过热，请等温度下降"), LOW_BATTERY("电量过低，充电后再继续"),
+    POWER_SAVE("系统正在省电"), NETWORK("等待网络可用"), METERED("等待非计费网络"),
+}
+
 data class BackgroundDecision(
     val wakeMillis: Long,
     val mayResume: Boolean,
@@ -41,6 +46,7 @@ data class BackgroundDecision(
     val reason: String?,
     val interactive: Boolean,
     val allowLocal: Boolean,
+    val block: BackgroundBlock? = null,
 )
 
 /** 只在任务需要时采样。只管额外唤醒和新后台工作，不重放已提交的请求。 */
@@ -105,15 +111,15 @@ object BackgroundPolicy {
         val charging = signals.charging == true
         val thermal = signals.thermalStatus ?: PowerManager.THERMAL_STATUS_NONE
         val powerLimit = when {
-            !signals.interactive && !prefs.screenOff -> "已关闭熄屏工作"
-            thermal >= PowerManager.THERMAL_STATUS_SEVERE -> "设备过热，请等温度下降"
-            !charging && battery != null && battery <= prefs.lowBatteryPercent -> "电量过低，充电后再继续"
-            !charging && signals.powerSave == true -> "系统正在省电"
+            !signals.interactive && !prefs.screenOff -> BackgroundBlock.SCREEN_OFF
+            thermal >= PowerManager.THERMAL_STATUS_SEVERE -> BackgroundBlock.HOT
+            !charging && battery != null && battery <= prefs.lowBatteryPercent -> BackgroundBlock.LOW_BATTERY
+            !charging && signals.powerSave == true -> BackgroundBlock.POWER_SAVE
             else -> null
         }
-        val reason = powerLimit ?: when {
-            signals.connected != true -> "等待网络可用"
-            !prefs.allowMetered && signals.metered != false -> "等待非计费网络"
+        val block = powerLimit ?: when {
+            signals.connected != true -> BackgroundBlock.NETWORK
+            !prefs.allowMetered && signals.metered != false -> BackgroundBlock.METERED
             else -> null
         }
         val wake = when {
@@ -123,7 +129,7 @@ object BackgroundPolicy {
             charging -> 15 * 60_000L
             else -> 8 * 60_000L
         }
-        return BackgroundDecision(wake, prefs.autoResume && reason == null, reason == null, reason,
-            signals.interactive, powerLimit == null)
+        return BackgroundDecision(wake, prefs.autoResume && block == null, block == null, block?.reason,
+            signals.interactive, powerLimit == null, block)
     }
 }
