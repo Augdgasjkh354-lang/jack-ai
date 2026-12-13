@@ -183,32 +183,49 @@ class Store(context: Context) {
         File(dir, "$LEGACY_CONVS.prev").delete()
     }
 
-    private fun loadConversationFiles(): List<Conversation> {
+    /** 单条读取和全量读取共用同一套缓存、原子恢复、编号校验和旧 Work 兼容规则。只在存储锁内调用。 */
+    private fun conversationFile(f: File, cache: HashMap<String, CachedConv>): Conversation? {
+        val name = f.name
+        val hit = cache[name]?.takeIf { it.modified == f.lastModified() && it.length == f.length() && !File(convDir, "$name.bak").exists() }
+        val conv = hit?.conv ?: run {
+            cache.remove(name)
+            val fresh = readConv(f) ?: return null
+            if (convFile(fresh.id).name != name) return null
+            cache[name] = CachedConv(f.lastModified(), f.length(), fresh)
+            fresh
+        }
+        // 拆分模式前开的长任务不能被收窄成 Chat
+        return if (!conv.work && conv.goal?.status == "active") conv.copy(work = true) else conv
+    }
+
+    /** 已知编号时不用列目录、检查并排序全部对话。特殊编号编码后可能和普通文件名相同，再核对原编号。 */
+    internal fun loadConversation(id: String): Conversation? = synchronized(LOCK) {
+        migrateLegacyConversations()
+        conversationFile(convFile(id), convCache)?.takeIf { it.id == id }
+    }
+
+    private fun loadConversationFiles(activeOnly: Boolean = false): ArrayList<Conversation> {
+        migrateLegacyConversations()
         val cache = convCache
         // 写到一半被杀时正式文件可能暂时只剩 .bak / .new，AtomicFile 读的时候会接上，所以这两种也算
-        val names = convDir.list().orEmpty().map { it.removeSuffix(".bak").removeSuffix(".new") }.filter { it.endsWith(".json") }.toSet()
-        val out = ArrayList<Conversation>(names.size)
+        val names = convDir.list().orEmpty().asSequence().map { it.removeSuffix(".bak").removeSuffix(".new") }.filter { it.endsWith(".json") }.toSet()
+        val out = if (activeOnly) ArrayList<Conversation>() else ArrayList<Conversation>(names.size)
         for (name in names) {
-            val f = File(convDir, name)
-            // 内存里这份还是不是文件现在的样子：看修改时间和大小，再看有没有没写完留下的 .bak
-            val hit = cache[name]?.takeIf { it.modified == f.lastModified() && it.length == f.length() && !File(convDir, "$name.bak").exists() }
-            if (hit != null) { out += hit.conv; continue }
-            cache.remove(name)
-            val conv = readConv(f) ?: continue
-            // 文件名和里面的编号对不上（被人改过名）：不认，免得存的时候写到另一个文件、变成两份
-            if (convFile(conv.id).name != name) continue
-            cache[name] = CachedConv(f.lastModified(), f.length(), conv)
-            out += conv
+            val conv = conversationFile(File(convDir, name), cache) ?: continue
+            if (!activeOnly || conv.goal?.status == "active") out += conv
         }
         cache.keys.retainAll(names)
-        // 有进行中目标的旧对话当 Work（拆回两种模式之前开的长任务，不能被收窄成 Chat）
-        return out.map { if (!it.work && it.goal?.status == "active") it.copy(work = true) else it }.sortedByDescending { it.updatedAt }
+        return out
     }
 
     /** 全部对话，最近更新的在前。 */
     fun loadConversations(): List<Conversation> = synchronized(LOCK) {
-        migrateLegacyConversations()
-        loadConversationFiles()
+        loadConversationFiles().apply { sortByDescending { it.updatedAt } }
+    }
+
+    /** 进程启动只给还在进行的目标排序，保持原来的调度顺序。 */
+    internal fun activeGoalConversations(): List<Conversation> = synchronized(LOCK) {
+        loadConversationFiles(activeOnly = true).apply { sortByDescending { it.updatedAt } }
     }
 
     /**
@@ -216,7 +233,7 @@ class Store(context: Context) {
      * 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。后台更新的目标不能被前台旧快照盖掉。
      */
     fun saveConversations(list: List<Conversation>) = synchronized(LOCK) {
-        val disk = loadConversations().associateBy { it.id }
+        val disk = loadConversationFiles().associateBy { it.id }
         val keep = HashSet<String>()
         for (c in list) {
             if (!keep.add(c.id)) continue
@@ -239,10 +256,13 @@ class Store(context: Context) {
 
     /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。读改写在同一存储锁内，进展与续做计数一起落盘。 */
     fun changeGoal(id: String, fallback: Conversation?, transform: (Goal?) -> Goal?): Conversation? = synchronized(LOCK) {
-        val list = loadConversations()
-        val conv = list.firstOrNull { it.id == id } ?: fallback ?: return@synchronized null
+        migrateLegacyConversations()
+        val f = convFile(id)
+        val conv = conversationFile(f, convCache)
+            ?: fallback?.takeUnless { f.exists() || File(convDir, "${f.name}.bak").exists() } ?: return@synchronized null
+        if (conv.id != id) return@synchronized null
         val next = conv.copy(goal = transform(conv.goal), goalChangedAt = maxOf(System.currentTimeMillis(), conv.goalChangedAt + 1))
-        saveConversations(if (list.any { it.id == id }) list.map { if (it.id == id) next else it } else list + next)
+        writeConv(next)
         next
     }
     /** 远程连接的对话（从站点来的）：单独存一份，带着工具调用过程，下一轮接着用；App 里看到的是收件箱合进来的副本。 */

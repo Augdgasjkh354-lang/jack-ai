@@ -146,6 +146,41 @@ class ConversationStoreTest {
         assertEquals("对话文件都在对话目录里", 3, convDir.walkTopDown().count { it.isFile })
     }
 
+    @Test fun oneGoalDoesNotScanOrRewriteUnrelatedFiles() {
+        val store = Store(app)
+        val target = conv("目标", 2, "../特殊编号").copy(goal = Goal("整理", listOf("核对")))
+        val other = conv("无关对话", 1)
+        writeLegacy(listOf(target, other))
+        assertEquals(target.copy(work = true), store.loadConversation(target.id))
+        // 全量读取会把坏文件改名。只操作目标时不该碰到另一个文件。
+        val unrelated = File(convDir, "${other.id}.json")
+        unrelated.writeText("{")
+        val changed = store.changeGoal(target.id, null) { it!!.update("paused") }!!
+        assertEquals(changed, Store(app).loadConversation(target.id))
+        assertTrue(changed.work)
+        assertEquals("{", unrelated.readText())
+        assertTrue(Store.recovered.isEmpty())
+    }
+
+    @Test fun encodedNameCannotOpenOrReplaceAnotherConversation() {
+        val store = Store(app)
+        val original = conv("保留", 3, "x2e")
+        store.saveConversations(listOf(original))
+        // "." 的文件名也是 x2e.json
+        assertEquals(null, store.loadConversation("."))
+        assertEquals(null, store.changeGoal(".", conv("另一条", 4, ".")) { Goal("查资料", emptyList()) })
+        assertEquals(original, store.loadConversation(original.id))
+    }
+
+    @Test fun startupOnlySchedulesActiveGoalsInRecentOrder() {
+        val active = Goal("查资料", emptyList())
+        val first = conv("最早", 1).copy(goal = active)
+        val recent = conv("最近", 3).copy(goal = active.copy(id = newId()))
+        val paused = conv("暂停", 4).copy(goal = active.update("paused"))
+        writeLegacy(listOf(first, paused, recent, conv("聊天", 2)))
+        assertEquals(listOf(recent.id, first.id), Store(app).activeGoalConversations().map { it.id })
+    }
+
     @Test fun workConversationsStayWork() {
         writeLegacy(listOf(conv("旧 Work", 1).copy(work = true)))
         assertTrue(Store(app).loadConversations().single().work)

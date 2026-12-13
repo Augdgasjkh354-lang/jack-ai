@@ -95,7 +95,7 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
     }
 
     fun refreshWidget() {
-        scope.launch(Dispatchers.IO) { AskWidget.refresh(app) }
+        AskWidget.refresh(app)
     }
 
     /** 记一笔用量：写进每日统计（当场算钱），再累加到对话上。 */

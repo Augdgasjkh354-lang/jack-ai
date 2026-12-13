@@ -16,7 +16,7 @@ object Goals {
     val foreground: MutableSet<String> = ConcurrentHashMap.newKeySet()
     val workers = ConcurrentHashMap<String, Job>()
     fun workId(convId: String) = "goal-$convId"
-    fun current(ctx: Context, id: String) = Store(ctx).loadConversations().firstOrNull { it.id == id }?.goal
+    fun current(ctx: Context, id: String) = Store(ctx).loadConversation(id)?.goal
     fun prompt(g: Goal) = "目标：${g.objective}\n验收标准：\n" + g.criteria.joinToString("\n") { "- $it" }
     fun monthlySpent(store: Store): Double {
         val month = SimpleDateFormat("yyyy-MM", Locale.US).format(Date())
@@ -49,7 +49,7 @@ object Goals {
     }
 
     fun recover(ctx: Context) {
-        Store(ctx).loadConversations().filter { it.goal?.status == "active" }.forEach { schedule(ctx, it.id) }
+        Store(ctx).activeGoalConversations().forEach { schedule(ctx, it.id) }
     }
 
     fun pauseForBudget(ctx: Context, id: String): Boolean {

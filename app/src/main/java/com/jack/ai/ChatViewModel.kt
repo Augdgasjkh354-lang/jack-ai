@@ -110,7 +110,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         _state.value = UiState(
-            conversations = store.loadConversations().sortedByDescending { it.updatedAt },
+            conversations = store.loadConversations(),
             projects = store.loadProjects().sortedByDescending { it.updatedAt },
             settings = store.loadSettings(),
             memories = store.loadMemories(),
@@ -123,7 +123,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。后台只更新目标字段，不替换正在生成的消息。
         viewModelScope.launch {
             com.jack.ai.data.Goals.changes.collect { id ->
-                val disk = withContext(Dispatchers.IO) { store.loadConversations().firstOrNull { it.id == id } }
+                val disk = withContext(Dispatchers.IO) { store.loadConversation(id) }
                 if (disk != null) updateConvQuiet(id) { it.copy(goal = disk.goal, goalChangedAt = disk.goalChangedAt) }
                 mergeInbox()
             }
