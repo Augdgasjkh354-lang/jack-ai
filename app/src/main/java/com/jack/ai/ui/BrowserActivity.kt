@@ -401,7 +401,13 @@ open class BrowserActivity : androidx.fragment.app.FragmentActivity() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) JackBrowser.sleepAllBackground()
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            JackBrowser.sleepAllBackground()
+            // 只是切到后台还要保留预览；确实缺内存时再把可重建的图放下。
+            if (level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+                JackBrowser.tabs.forEach { it.thumb = null }
+            }
+        }
     }
 
     override fun onPause() {

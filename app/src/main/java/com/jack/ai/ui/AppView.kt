@@ -223,12 +223,16 @@ window.addEventListener('load',h);setInterval(h,700);})();
 </script>"""
 
 /** 把 SHIM 塞进 <head> 开头；没有 head 就放在最前面。没写 viewport 的补一个，不然手机上会按电脑宽度缩小显示。 */
-internal fun withShim(html: String): String {
+internal fun withShim(html: String, before: String = "", after: String = ""): String {
     val viewport = if (Regex("<meta[^>]+viewport", RegexOption.IGNORE_CASE).containsMatchIn(html)) ""
         else "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-    val m = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)
-    return if (m != null) html.substring(0, m.range.last + 1) + viewport + SHIM + html.substring(m.range.last + 1)
-    else viewport + SHIM + html
+    val at = Regex("<head[^>]*>", RegexOption.IGNORE_CASE).find(html)?.range?.let { it.last + 1 } ?: 0
+    // 一次拼好，避免大页面先复制正文，再为注入策略和游戏脚本复制整页。
+    return buildString(html.length + viewport.length + before.length + SHIM.length + after.length) {
+        append(html, 0, at)
+        append(viewport).append(before).append(SHIM).append(after)
+        append(html, at, html.length)
+    }
 }
 
 private const val GAME_SDK = """<meta name="kavi-sdk" content="1">"""
@@ -241,7 +245,7 @@ internal fun runtimePage(ctx: android.content.Context, file: File, installed: Bo
         val js = ctx.assets.open("games/sdk-v1.js").bufferedReader().use { it.readText() }
         "<script>$js</script>"
     } else ""
-    return withShim(html).replaceFirst(SHIM, policy + flags + SHIM + sdk)
+    return withShim(html, policy + flags, sdk)
 }
 
 /**

@@ -110,13 +110,17 @@
   addEventListener('kaviResume',()=>{suspended=false;pauseState()})
   addEventListener('kaviTrim',trim)
   document.addEventListener('visibilitychange',()=>{hidden=document.hidden;pauseState()})
-  const buttons=new Set()
+  // 复用两帧的按键集合，不为每一帧复制手柄列表和新建集合。
+  let buttons=new Set(), next=new Set()
   function input(){
-    const pad=Array.from(navigator.getGamepads?.()||[]).find(Boolean)
-    const next=new Set()
-    pad?.buttons.forEach((b,i)=>{if(b.pressed)next.add(i)})
+    const pads=navigator.getGamepads?.()
+    let pad
+    if(pads)for(let i=0;i<pads.length;i++)if(pads[i]){pad=pads[i];break}
+    if(!pad){if(buttons.size)buttons.clear();return}
+    next.clear()
+    for(let i=0;i<pad.buttons.length;i++)if(pad.buttons[i].pressed)next.add(i)
     for(const i of next)if(!buttons.has(i))current?.scene.button?.(i)
-    buttons.clear();next.forEach(i=>buttons.add(i))
+    const prior=buttons;buttons=next;next=prior
     return pad
   }
   function startFrame(){

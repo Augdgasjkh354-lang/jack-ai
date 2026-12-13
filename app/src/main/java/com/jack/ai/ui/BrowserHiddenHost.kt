@@ -10,6 +10,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -30,17 +31,24 @@ import kotlinx.coroutines.delay
  */
 @Composable
 fun BrowserHiddenHost(modifier: Modifier = Modifier, working: Boolean = true, convId: String = "") {
-    val ctx = LocalContext.current
+    // 闲置首页不初始化浏览器，也不用每半秒查一次后台标签页。
+    if (!working) return
     val b = JackBrowser
-    // 这个对话的回答在自己的后台标签页里做事：放那一页
-    val agentTab by androidx.compose.runtime.produceState<JackBrowser.Tab?>(null, convId) {
-        while (true) { value = com.jack.ai.tools.BrowserLock.tabForConv(convId)?.takeIf { it.web != null }; delay(500) }
+    if (b.inlineHosts > 0) return
+    val last = b.agentAt
+    if (last == 0L) return
+    var now by remember(last) { mutableLongStateOf(System.currentTimeMillis()) }
+    if (!b.agentActive(now)) return
+    LaunchedEffect(last) {
+        while (true) { delay(5_000); now = System.currentTimeMillis() }
     }
-    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(b.agentAt) {
-        while (true) { now = System.currentTimeMillis(); delay(5_000) }
+    val ctx = LocalContext.current
+    // 从实时画面切回来时先取对话自己的标签页，别先把别人的网页搬过来一帧。
+    fun ownTab() = com.jack.ai.tools.BrowserLock.tabForConv(convId)?.takeIf { it.web != null }
+    var agentTab by remember(convId) { mutableStateOf(ownTab()) }
+    LaunchedEffect(convId) {
+        while (true) { delay(500); agentTab = ownTab() }
     }
-    if (!working || !b.agentActive(now) || b.inlineHosts > 0) return
     // 用户正开着浏览器页看这一页：不从它那里拿走（拿走的话浏览器页只剩一块空底），等用户离开浏览器页再来要
     if (!b.chatMayHost(agentTab?.web ?: b.tab.web)) return
     val dm = ctx.resources.displayMetrics

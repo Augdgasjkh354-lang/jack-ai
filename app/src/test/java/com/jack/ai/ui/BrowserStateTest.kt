@@ -52,6 +52,21 @@ class BrowserStateTest {
         assertNotNull(other.pending)
     }
 
+    @Test fun thumbnailBudgetKeepsLatestAndMostRecentlyUsedWithoutRecycling() {
+        val old = JackBrowser.Tab(11).apply { usedAt = 1L; restore = "https://example.com/" }
+        b.tabs.add(old)
+        a.usedAt = 0L
+        other.usedAt = 2L
+        b.tabs.forEach { it.thumb = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.RGB_565) }
+        val previous = old.thumb!!
+        b.trimThumbnails(a, previous.allocationByteCount * 2)
+        assertNotNull(a.thumb)
+        assertNotNull(other.thumb)
+        assertNull(old.thumb)
+        assertFalse(previous.isRecycled)
+        assertEquals("https://example.com/", old.restore)
+    }
+
     @Test fun navigationReleasesOldWaitAndTranslation() {
         val done = CompletableDeferred<Unit>()
         val job = Job()

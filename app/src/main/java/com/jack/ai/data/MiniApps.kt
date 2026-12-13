@@ -32,16 +32,27 @@ object MiniApps {
     fun list(c: Context): List<File> {
         val hidden = Store(c).loadProjects().filter { it.isolated }.map { "p_" + it.id }.toSet()
         val old = Workspace.root(c).listFiles().orEmpty().filter { it.isDirectory && it.name !in hidden }
-            .flatMap { Workspace.files(it) }.filter { it.extension.equals("html", true) && !com.jack.ai.data.design.DesignTemplates.isSource(it) }
-        val saved = root(c).listFiles().orEmpty().mapNotNull { dir ->
+            // 最后统一排序，先排除非网页附件，避免逐个目录对所有文件再排序。
+            .flatMap { dir -> dir.listFiles().orEmpty().filter { f ->
+                !f.name.startsWith(".") && f.extension.equals("html", true) && f.isFile && !com.jack.ai.data.design.DesignTemplates.isSource(f)
+            } }
+        return byRecent(savedEntries(c) + old)
+    }
+
+    private fun savedEntries(c: Context, windOnly: Boolean = false) =
+        root(c).listFiles().orEmpty().mapNotNull { dir ->
+            if (windOnly && !File(dir, "wind-v1").isFile) return@mapNotNull null
             val name = File(dir, "entry")
             if (name.length() !in 1..512) null else runCatching {
                 val entry = name.readText()
                 File(dir, "web/$entry").takeIf { entry == it.name && it.isFile && it.extension.equals("html", true) }
             }.getOrNull()
         }
-        return (saved + old).sortedWith(compareByDescending<File> { recent(it).lastModified() }.thenByDescending { it.lastModified() })
-    }
+
+    /** 先取一次时间；排序比较时不再反复访问文件系统。 */
+    private fun byRecent(files: List<File>) = files.map { Triple(it, recent(it).lastModified(), it.lastModified()) }
+        .sortedWith(compareByDescending<Triple<File, Long, Long>> { it.second }.thenByDescending { it.third })
+        .map { it.first }
 
     private fun create(c: Context, block: (File) -> File): File {
         val dir = File(root(c), UUID.randomUUID().toString())
@@ -81,7 +92,8 @@ object MiniApps {
     fun originalWind(f: File) = isWind(f) && AppStudio(f).current == 0L
 
     @Synchronized fun wind(c: Context): File {
-        list(c).firstOrNull { installed(c, it) && isWind(it) }?.let { return it }
+        // 内置游戏只在独立应用目录，不必遍历所有对话的附件和项目。
+        byRecent(savedEntries(c, windOnly = true)).firstOrNull()?.let { return it }
         return create(c) { web ->
             for (name in c.assets.list("games/wind").orEmpty()) {
                 c.assets.open("games/wind/$name").use { src -> File(web, name).outputStream().use { src.copyTo(it) } }
