@@ -170,7 +170,8 @@ class LiquidScrubTest {
         val clicks = mutableListOf<Int>()
         bar(clicks)
         rule.onNodeWithContentDescription("聊天").performTouchInput {
-            down(center); moveBy(Offset(0f, height * 2f)); up()
+            // 超过触摸阈值但仍在格内，不能靠移出格子来取消点击。
+            down(center); moveBy(Offset(0f, height * 0.4f)); up()
             down(center); moveBy(Offset(width * 1.8f, height * 0.1f)); up()
         }
         assertEquals(listOf(2), clicks)

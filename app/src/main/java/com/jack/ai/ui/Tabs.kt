@@ -195,6 +195,7 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                     val down = awaitFirstDown(requireUnconsumed = false)
                     // 横拖一过触摸阈值就接手；轻点交给格子，先竖滑不抢。仍支持按住再慢慢选。
                     var last = down
+                    var vertical = false
                     val horizontal = withTimeoutOrNull(viewConfiguration.longPressTimeoutMillis) {
                         val slop = viewConfiguration.touchSlop
                         do {
@@ -203,9 +204,21 @@ fun LiquidTabBar(items: List<TabItem>, selected: Int, modifier: Modifier = Modif
                             last = changes.first()
                             if (last.isConsumed || !last.pressed) return@withTimeoutOrNull false
                             val delta = last.position - down.position
-                            if (abs(delta.y) > slop && abs(delta.y) >= abs(delta.x)) return@withTimeoutOrNull false
+                            vertical = abs(delta.y) > slop && abs(delta.y) >= abs(delta.x)
+                            if (vertical) return@withTimeoutOrNull false
                         } while (abs(last.position.x - down.position.x) <= slop)
                         true
+                    }
+                    // 竖滑时把移动完整留给父层。若没人接管，抬手还在格内也不算点按。
+                    if (vertical) {
+                        while (awaitPointerEvent(PointerEventPass.Final).changes.none { it.isConsumed }) {
+                            val changes = awaitPointerEvent(PointerEventPass.Initial).changes
+                            if (changes.size != 1 || !changes.first().pressed) {
+                                changes.forEach { it.consume() }
+                                break
+                            }
+                        }
+                        return@awaitEachGesture
                     }
                     if (horizontal == false) return@awaitEachGesture
                     if (horizontal == true) last.consume() else haptics.longPress()
