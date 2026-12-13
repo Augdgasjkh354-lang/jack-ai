@@ -31,7 +31,11 @@ data class Workflow(
     val lastFiredAt: Long = 0,
     /** 保存时用户同意的「往外做的事」：后台跑时只要和这里的一样就不再问。 */
     val grants: List<WfGrant> = emptyList(),
+    /** 本机恢复备份时重置，不随工作流分享。 */
+    val restoreEpoch: String = "",
 )
+
+internal fun Workflow.acceptsQueued(epoch: String?) = restoreEpoch == epoch.orEmpty()
 
 /** 一项授权：哪一步、哪个工具、范围（收件人、App……），给人看的说法。 */
 @Serializable
@@ -184,7 +188,7 @@ object WorkflowFormat {
         return if (p.isEmpty()) Result.success(w) else Result.failure(WorkflowError(p))
     }
 
-    fun encode(w: Workflow): String = pretty.encodeToString(Workflow.serializer(), w)
+    fun encode(w: Workflow): String = pretty.encodeToString(Workflow.serializer(), w.copy(restoreEpoch = ""))
 
     fun check(w: Workflow): List<String> = buildList {
         if (w.name.isBlank()) add("name 不能空")

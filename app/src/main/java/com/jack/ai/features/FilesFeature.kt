@@ -87,13 +87,13 @@ class FilesFeature(core: AppCore) : Feature(core) {
         val app = app
         // 对话文件夹里的文件跟着对话走，不随单条消息删除
         val paths = msgs.flatMap { m -> m.files.map { it.path } }.filterNot { Workspace.isInside(app, it) || it in kept }
-        if (paths.isNotEmpty()) scope.launch(Dispatchers.IO) { paths.forEach { runCatching { File(it).delete() } } }
+        if (paths.isNotEmpty()) scope.launch(ioSerial) { paths.forEach { runCatching { File(it).delete() } } }
     }
 
     internal fun deleteWorkspace(key: String) {
         val dir = Workspace.dir(app, key)
         val saved = com.jack.ai.data.Checkpoints.store(app, key)
-        scope.launch(Dispatchers.IO) { runCatching { dir.deleteRecursively(); saved.deleteRecursively() } }
+        scope.launch(ioSerial) { runCatching { dir.deleteRecursively(); saved.deleteRecursively() } }
     }
 
     fun workspaceFiles(conv: Conversation): List<File> = Workspace.files(Workspace.dir(app, Workspace.key(conv)))
@@ -123,6 +123,6 @@ class FilesFeature(core: AppCore) : Feature(core) {
     internal fun deleteImages(list: List<Attachment>) {
         val paths = list.filter { it.kind == "image" && it.path.isNotEmpty() }.map { it.path }
         if (paths.isEmpty()) return
-        scope.launch(Dispatchers.IO) { paths.forEach { runCatching { File(it).delete() } } }
+        scope.launch(ioSerial) { paths.forEach { runCatching { File(it).delete() } } }
     }
 }

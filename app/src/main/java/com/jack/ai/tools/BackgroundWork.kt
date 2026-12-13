@@ -44,9 +44,9 @@ class BackgroundToolHost(ctx: Context) : ToolHost {
     override fun setMemories(list: List<MemoryItem>) {}
     override fun editCards(transform: (List<Flashcard>) -> List<Flashcard>) = store.saveCards(transform(store.loadCards()))
     override fun saveRoutine(r: Routine) {
-        val list = store.loadRoutines().let { l -> if (l.any { it.id == r.id }) l.map { if (it.id == r.id) r else it } else l + r }
+        val list = Routines.edited(store.loadRoutines(), r)
         store.saveRoutines(list)
-        Routines.schedule(app, r)
+        Routines.schedule(app, list.first { it.id == r.id })
     }
     override fun deleteRoutine(id: String) {
         Routines.cancel(app, id)
@@ -149,12 +149,14 @@ suspend fun runBackgroundWork(
     )
     // 上次半路被打断了：从断点接着做（系统提示换成这次的，时间是新的）
     val checkpoint = TaskCheckpoint.file(ctx.filesDir, r.id)
-    val cpKey = goalId ?: TaskCheckpoint.keyOf((brief ?: "") + r.prompt.ifBlank { r.title })
+    val prompt = r.prompt.ifBlank { r.title }
+    val cpKey = goalId ?: TaskCheckpoint.keyOf((brief ?: "") + prompt)
     // 目标的断点按目标认（同一个目标隔几天接着做），定时任务按这一次执行认
     val cpRun = goalId ?: runId
     var resumed = false
     var spent = 0.0
-    TaskCheckpoint.load(checkpoint, cpKey, run = cpRun)?.let { saved ->
+    val previous = TaskCheckpoint.resume(checkpoint, cpKey, cpRun, prompt.takeIf { brief == null && goalId == null }, r.id)
+    previous?.let { saved ->
         resumed = true
         val fresh = messages.first()
         messages.clear()
@@ -230,7 +232,10 @@ suspend fun runBackgroundWork(
             },
             retool = { toolsFor(session.unlocked.toSet()) },
             onTools = { TaskCheckpoint.save(checkpoint, cpKey, messages, spent, run = cpRun) },
-            beforeTools = { TaskCheckpoint.save(checkpoint, cpKey, messages, spent, run = cpRun) },
+            beforeTools = {
+                previous?.guardReplay(messages.last())
+                TaskCheckpoint.save(checkpoint, cpKey, messages, spent, run = cpRun)
+            },
             slim = { msgs -> com.jack.ai.chat.ContextSlim.slim(msgs) },
             beforeRequest = { _, _ ->
                 // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。每次模型请求前现读状态与月度预算。

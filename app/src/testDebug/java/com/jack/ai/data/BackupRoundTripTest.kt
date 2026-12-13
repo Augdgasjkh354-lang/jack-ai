@@ -2,7 +2,13 @@ package com.jack.ai.data
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import android.app.Application
+import com.jack.ai.features.AppCore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -43,5 +49,98 @@ class BackupRoundTripTest {
         files.keys.forEach { File(dir, it).delete() }
         Backup.import(ctx, ByteArrayInputStream(out.toByteArray()))
         files.forEach { (n, t) -> assertTrue(n, File(dir, n).exists()); assertEquals(n, t, File(dir, n).readText()) }
+    }
+
+    @Test fun truncatedOrWrongSchemaBackupNeverReplacesOriginalFiles() {
+        val original = Project(name = "原项目")
+        val store = Store(ctx)
+        store.saveProjects(listOf(original))
+        fun zip(projects: String): ByteArray = ByteArrayOutputStream().also { b ->
+            java.util.zip.ZipOutputStream(b).use {
+                it.putNextEntry(java.util.zip.ZipEntry("projects.json"))
+                it.write(projects.toByteArray())
+                it.closeEntry()
+            }
+        }.toByteArray()
+        val complete = zip("[]")
+        val crcBroken = ByteArrayOutputStream().also { b ->
+            java.util.zip.ZipOutputStream(b).use { z ->
+                val bytes = "[]".toByteArray()
+                z.putNextEntry(java.util.zip.ZipEntry("projects.json").apply {
+                    method = java.util.zip.ZipEntry.STORED
+                    size = bytes.size.toLong()
+                    crc = java.util.zip.CRC32().apply { update(bytes) }.value
+                })
+                z.write(bytes)
+                z.closeEntry()
+            }
+        }.toByteArray().also { bytes ->
+            val position = bytes.indices.first { bytes[it] == '['.code.toByte() && bytes.getOrNull(it + 1) == ']'.code.toByte() }
+            bytes[position] = '{'.code.toByte()
+            bytes[position + 1] = '}'.code.toByte()
+        }
+        for (broken in listOf(complete.copyOf(complete.size - 22), zip("{}"), crcBroken)) {
+            assertThrows(Exception::class.java) { Backup.import(ctx, broken.inputStream()) }
+            assertEquals(listOf(original), store.loadProjects())
+        }
+    }
+
+    @Test fun restorePausesAutomationsAndKeepsCredentialsBoundToOriginalEndpoint() {
+        val store = Store(ctx)
+        val before = store.loadSettings().copy(appLock = true, providers =
+            listOf(Provider(id = "p", name = "之前", baseUrl = "https://model.invalid", apiKey = "test-key")))
+        store.saveSettings(before)
+        val prefs = """{
+            "appLock":{"t":"b","v":false},
+            "themeMode":{"t":"s","v":"DARK"},
+            "providers":{"t":"s","v":"[{\"id\":\"p\",\"name\":\"其他\",\"baseUrl\":\"https://other.invalid\",\"apiKey\":\"backup-key\"}]"}
+        }"""
+        val routines = """[{"id":"r","title":"定时","hour":8,"minute":0,"lastRunAt":42,"matched":"已发现结果"}]"""
+        val zip = ByteArrayOutputStream().also { b ->
+            java.util.zip.ZipOutputStream(b).use { z ->
+                mapOf("prefs.json" to prefs, "routines.json" to routines).forEach { (path, body) ->
+                    z.putNextEntry(java.util.zip.ZipEntry(path)); z.write(body.toByteArray()); z.closeEntry()
+                }
+            }
+        }.toByteArray()
+        Backup.import(ctx, zip.inputStream())
+        assertTrue(store.loadSettings().appLock)
+        assertEquals(ThemeMode.DARK, store.loadSettings().themeMode)
+        assertEquals("", store.loadSettings().providers.single().apiKey)
+        val routine = store.loadRoutines().single()
+        assertFalse(routine.enabled)
+        assertEquals(42L, routine.lastRunAt)
+        assertEquals("已发现结果", routine.matched)
+        assertTrue(routine.restoreEpoch.isNotEmpty())
+        Backup.import(ctx, zip.inputStream())
+        assertFalse(store.loadRoutines().single().restoreEpoch == routine.restoreEpoch)
+    }
+
+    @Test fun failedFlushRemainsDirtyForNextBackupAttempt() {
+        val store = Store(ctx)
+        val scope = CoroutineScope(Job().apply { cancel() })
+        val core = AppCore(ctx as Application, store, scope)
+        val local = Conversation(id = "pending-save", title = "内存里还没有保存",
+            messages = listOf(ChatMessage(role = "user", content = "草稿已发送")))
+        core.state.value = core.state.value.copy(conversations = listOf(local))
+        // 不启动延迟协程，但保留 persist 标出的待保存状态。
+        core.persist()
+        val obstructed = File(ctx.filesDir, "conversations/pending-save.json.tmp")
+        obstructed.mkdirs()
+        File(obstructed, "not-empty").writeText("simulate unavailable temporary file")
+        assertThrows(java.io.IOException::class.java) { core.flushConversations() }
+        assertTrue(store.loadConversations().none { it.id == local.id })
+        obstructed.deleteRecursively()
+        core.flushConversations()
+        assertEquals(local, store.loadConversation(local.id))
+    }
+    @Test fun alarmGenerationsHaveDistinctAndroidIntentIdentity() {
+        val old = android.content.Intent("com.jack.ai.ROUTINE")
+            .setData(restoreAlarmIdentity("routine", "r", "")).putExtra("restoreEpoch", "")
+        val new = android.content.Intent("com.jack.ai.ROUTINE")
+            .setData(restoreAlarmIdentity("routine", "r", "new")).putExtra("restoreEpoch", "new")
+        assertFalse(old.filterEquals(new))
+        val next = android.content.Intent(new).setData(restoreAlarmIdentity("routine", "r", "another"))
+        assertFalse(new.filterEquals(next))
     }
 }

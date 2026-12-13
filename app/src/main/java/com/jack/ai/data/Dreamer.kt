@@ -287,7 +287,10 @@ Output only one JSON object, in this format:
 }
 
 class DreamWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    override suspend fun doWork(): Result = try {
+    override suspend fun doWork(): Result =
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+
+    private suspend fun runAdmitted(): Result = try {
         Dreamer.dream(applicationContext)
         Result.success()
     } catch (e: Exception) {

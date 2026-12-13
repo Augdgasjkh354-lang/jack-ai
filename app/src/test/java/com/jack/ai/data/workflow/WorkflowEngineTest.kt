@@ -16,6 +16,18 @@ import org.junit.Test
 
 /** 工作流：变量、条件、对每一项、出错怎么办、花钱上限、定时。 */
 class WorkflowEngineTest {
+    @Test fun restoredWorkflowRejectsOldRequestsEvenAfterReactivation() {
+        val old = WorkflowFormat.json.decodeFromString(Workflow.serializer(), """{"name":"任务"}""")
+        assertTrue(old.acceptsQueued(null))
+        val local = old.copy(enabled = false, restoreEpoch = "second")
+        val disk = WorkflowFormat.json.encodeToString(Workflow.serializer(), local)
+        val loaded = WorkflowFormat.json.decodeFromString(Workflow.serializer(), disk)
+        assertTrue(!loaded.acceptsQueued(null))
+        assertTrue(!loaded.copy(enabled = true).acceptsQueued("first"))
+        assertTrue(loaded.acceptsQueued("second"))
+        assertTrue("restoreEpoch" !in WorkflowFormat.encode(loaded))
+    }
+
     private class Host : WfHost {
         val calls = mutableListOf<String>()
         val notes = mutableListOf<String>()

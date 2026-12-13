@@ -7,6 +7,23 @@ import org.junit.Test
 import java.util.Calendar
 
 class RoutineSchedulingTest {
+    @Test fun queuedOneShotCanFinishOnlyInItsOwnRestoreGeneration() {
+        val old = daily.copy(enabled = false, repeat = "none")
+        assertTrue(old.acceptsQueued(null))
+        val restored = old.copy(restoreEpoch = "second")
+        assertFalse(restored.acceptsQueued(null))
+        val edited = Routines.edited(listOf(restored), old.copy(enabled = true)).single()
+        assertTrue(edited.enabled)
+        assertFalse(edited.acceptsQueued(null))
+        assertTrue(edited.acceptsQueued("second"))
+        assertFalse(restored.copy(enabled = true).acceptsQueued("first"))
+        assertFalse(restored.copy(kind = "watch", matched = "已满足").acceptsQueued("first"))
+        assertTrue(restored.acceptsQueued("second"))
+        assertFalse(restored.copy(repeat = "daily").acceptsQueued("second"))
+        assertEquals("routine:id", queuedName("routine:id", ""))
+        assertFalse(queuedName("routine:id", "first") == queuedName("routine:id", "second"))
+    }
+
     private fun at(y: Int, m: Int, d: Int, h: Int, min: Int) =
         Calendar.getInstance().apply { set(y, m - 1, d, h, min, 0); set(Calendar.MILLISECOND, 0) }.timeInMillis
 

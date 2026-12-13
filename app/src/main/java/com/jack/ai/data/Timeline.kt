@@ -223,7 +223,10 @@ Write in {lang}. Output only one JSON object:
 }
 
 class TimelineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    override suspend fun doWork(): Result = try {
+    override suspend fun doWork(): Result =
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+
+    private suspend fun runAdmitted(): Result = try {
         inputData.getString("conv")?.let { Timeline.summarize(applicationContext, it) }
         Result.success()
     } catch (e: kotlinx.coroutines.CancellationException) {

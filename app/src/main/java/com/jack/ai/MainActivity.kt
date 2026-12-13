@@ -391,6 +391,15 @@ class MainActivity : FragmentActivity() {
             }
 
             JackTheme(state.settings.themeMode, state.settings.accent, state.settings.fontScale, state.settings.appIcon, state.settings.fontChoice, richFx = state.settings.richMotion) {
+                val restoring by vm.restoring.collectAsStateWithLifecycle()
+                val restartRequired by vm.restartRequired.collectAsStateWithLifecycle()
+                if (restoring) AlertDialog(
+                    onDismissRequest = {},
+                    title = { Text(if (restartRequired) "请重启 Kavi" else "正在恢复备份") },
+                    text = { Text(if (restartRequired) "数据已恢复，但未能重新读取。为防止旧数据覆盖备份，请在系统设置的应用信息里强行停止 Kavi，再重新打开。"
+                        else "请稍候，恢复完成后再继续操作。") },
+                    confirmButton = {},
+                )
                 if (locked && state.settings.appLock) {
                     LockScreen(onUnlock = ::unlock)
                 } else {

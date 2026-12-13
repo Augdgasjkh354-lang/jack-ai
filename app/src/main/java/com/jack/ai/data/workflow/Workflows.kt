@@ -17,6 +17,8 @@ import com.jack.ai.data.Conversation
 import com.jack.ai.data.GeneratedFile
 import com.jack.ai.data.InboxItem
 import com.jack.ai.data.Routines
+import com.jack.ai.data.queuedName
+import com.jack.ai.data.restoreAlarmIdentity
 import com.jack.ai.data.SearchRecord
 import com.jack.ai.data.Settings
 import com.jack.ai.data.Store
@@ -68,6 +70,12 @@ object Workflows {
         runCatching { WorkflowFormat.json.decodeFromString(ListSerializer(Workflow.serializer()), file(ctx).readText()) }.getOrDefault(emptyList())
     }
 
+    internal fun reloadAfterRestore(ctx: Context) {
+        val list = load(ctx)
+        _all.value = list
+        shareEntry(ctx, list)
+    }
+
     private fun saveAll(ctx: Context, list: List<Workflow>) = synchronized(LOCK) {
         val f = file(ctx); val tmp = File(f.path + ".tmp")
         tmp.writeText(WorkflowFormat.json.encodeToString(ListSerializer(Workflow.serializer()), list))
@@ -102,7 +110,7 @@ object Workflows {
         if (pkg == ctx.packageName) return
         load(ctx).filter { it.enabled && matches(it.trigger, pkg, app, title, text) && now - it.lastFiredAt > 60_000 }.forEach { w ->
             val input = kotlinx.serialization.json.buildJsonObject { put("app", app); put("title", title); put("text", text.take(2000)) }
-            enqueue(ctx, w.id, "notify", input.toString())
+            enqueue(ctx, w, "notify", input.toString())
             update(ctx, w.id) { it.copy(lastFiredAt = now) }
         }
     }
@@ -118,7 +126,7 @@ object Workflows {
     /** 新建或替换（同 id），排好下一次。 */
     fun save(ctx: Context, w: Workflow, now: Long = System.currentTimeMillis()): Workflow {
         val old = get(ctx, w.id)
-        val saved = w.copy(createdAt = old?.createdAt ?: w.createdAt.takeIf { it > 0 } ?: now, updatedAt = now,
+        val saved = w.copy(restoreEpoch = old?.restoreEpoch.orEmpty(), createdAt = old?.createdAt ?: w.createdAt.takeIf { it > 0 } ?: now, updatedAt = now,
             // 改了定时就从现在重新算
             lastFiredAt = if (old != null && old.trigger == w.trigger) old.lastFiredAt else 0)
         saveAll(ctx, load(ctx).filterNot { it.id == w.id } + saved)
@@ -156,7 +164,7 @@ object Workflows {
 
     fun schedule(ctx: Context, w: Workflow) {
         val am = ctx.getSystemService(AlarmManager::class.java) ?: return
-        val pi = alarm(ctx, w.id)
+        val pi = alarm(ctx, w.id, w.restoreEpoch)
         am.cancel(pi)
         val t = WorkflowFormat.nextAt(w, System.currentTimeMillis()) ?: return
         if (Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi)
@@ -164,32 +172,45 @@ object Workflows {
     }
 
     fun cancel(ctx: Context, id: String) {
-        ctx.getSystemService(AlarmManager::class.java)?.cancel(alarm(ctx, id))
-        WorkManager.getInstance(ctx).cancelUniqueWork("workflow:$id")
+        val am = ctx.getSystemService(AlarmManager::class.java)
+        am?.cancel(alarm(ctx, id))
+        get(ctx, id)?.restoreEpoch?.takeIf { it.isNotEmpty() }?.let { am?.cancel(alarm(ctx, id, it)) }
+        val wm = WorkManager.getInstance(ctx)
+        wm.cancelUniqueWork("workflow:$id")
+        wm.cancelAllWorkByTag("workflow:$id")
     }
 
-    private fun alarm(ctx: Context, id: String) = PendingIntent.getBroadcast(
+    private fun alarm(ctx: Context, id: String, restoreEpoch: String = "") = PendingIntent.getBroadcast(
         ctx, ("wf:$id").hashCode(),
-        Intent(ctx, com.jack.ai.data.AlarmReceiver::class.java).setAction(ACTION).putExtra("id", id),
+        Intent(ctx, com.jack.ai.data.AlarmReceiver::class.java).setAction(ACTION)
+            .setData(restoreAlarmIdentity("workflow", id, restoreEpoch)).putExtra("id", id).putExtra("restoreEpoch", restoreEpoch),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
     /** 到点了：交给后台跑，记下这次到点，排下一次。 */
-    fun fire(ctx: Context, id: String) {
+    fun fire(ctx: Context, id: String, restoreEpoch: String) {
         val w = get(ctx, id) ?: return
-        if (!w.enabled) return
-        enqueue(ctx, id, "schedule")
+        if (!w.enabled || w.restoreEpoch != restoreEpoch) return
+        enqueue(ctx, w, "schedule")
         update(ctx, id) { it.copy(lastFiredAt = System.currentTimeMillis(), enabled = it.trigger.repeat != "once" && it.enabled) }
     }
 
     /** 放到后台跑（手动点「跑一下」也走这里，切出 App 也不停）。 */
     fun enqueue(ctx: Context, id: String, trigger: String, input: String = "") {
+        val w = get(ctx, id) ?: return
+        if (!w.enabled && trigger != "manual") return
+        enqueue(ctx, w, trigger, input)
+    }
+
+    private fun enqueue(ctx: Context, w: Workflow, trigger: String, input: String = "") {
+        val id = w.id
         val req = OneTimeWorkRequestBuilder<WorkflowWorker>()
-            .setInputData(workDataOf("id" to id, "trigger" to trigger, "input" to input))
+            .addTag("workflow:$id")
+            .setInputData(workDataOf("id" to id, "trigger" to trigger, "input" to input, "restoreEpoch" to w.restoreEpoch))
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.NOT_REQUIRED).build())
             .build()
         // 同一个工作流只排一份：上一次还没跑完，这次就不再排
-        WorkManager.getInstance(ctx).enqueueUniqueWork("workflow:$id", ExistingWorkPolicy.KEEP, req)
+        WorkManager.getInstance(ctx).enqueueUniqueWork(queuedName("workflow:$id", w.restoreEpoch), ExistingWorkPolicy.KEEP, req)
     }
 
     /**
@@ -342,9 +363,13 @@ private object NoPowers : PackHost {
 }
 
 class WorkflowWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result =
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+
+    private suspend fun runAdmitted(): Result {
         val id = inputData.getString("id") ?: return Result.failure()
         val w = Workflows.get(applicationContext, id) ?: return Result.success()
+        if (!w.acceptsQueued(inputData.getString("restoreEpoch"))) return Result.success()
         // 通知触发的是 JSON（app、title、text），分享的是文字
         val input = inputData.getString("input").orEmpty().takeIf { it.isNotBlank() }?.let { s ->
             if (s.startsWith("{")) WfTemplate.parseLoose(s) else JsonPrimitive(s)

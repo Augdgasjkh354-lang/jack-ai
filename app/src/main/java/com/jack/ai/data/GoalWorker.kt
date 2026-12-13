@@ -19,7 +19,10 @@ class GoalWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
         internal val runningIds = running.asStateFlow()
     }
 
-    override suspend fun doWork(): Result {
+    override suspend fun doWork(): Result =
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+
+    private suspend fun runAdmitted(): Result {
         val id = inputData.getString("convId") ?: return Result.failure()
         val ctx = applicationContext
         if (id in Goals.foreground) return Result.retry()
@@ -76,7 +79,7 @@ class GoalWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, 
                 } catch (e: Exception) {
                     // 出错也算这一轮结束了：不然一直出错时轮数不涨，会无休止地重试
                     endRound()
-                    if (e is com.jack.ai.api.ApiException && e.code in setOf(400, 401, 402, 403, 404, 422)) {
+                    if (e is com.jack.ai.tools.TaskCheckpoint.Blocked || e is com.jack.ai.api.ApiException && e.code in setOf(400, 401, 402, 403, 404, 422)) {
                         Goals.change(ctx, id) { g -> if (g?.id == goal.id) g.update("blocked", ToolSession.errorText(e)) else g }
                         return Result.success()
                     }

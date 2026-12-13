@@ -39,6 +39,16 @@ class Store(context: Context) {
         /** 拆分前的旧对话文件留几天。 */
         const val MIGRATED_KEEP_DAYS = 7
         private val SAFE_ID = Regex("[A-Za-z0-9_-]{1,100}")
+        /** 对话编号当文件名：普通编号原样用，带别的字符的换成十六进制，太长的取指纹。 */
+        internal fun conversationName(id: String): String {
+            val name = if (SAFE_ID.matches(id)) id else {
+                val bytes = id.toByteArray(Charsets.UTF_8)
+                val key = if (bytes.size <= 60) bytes else java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+                "x" + key.joinToString("") { "%02x".format(it) }
+            }
+            return "$name.json"
+        }
+
         /** 读过的对话（按存储目录分开），连同当时文件的修改时间和大小；只在存储锁里读写。 */
         private val convCaches = java.util.concurrent.ConcurrentHashMap<String, HashMap<String, CachedConv>>()
     }
@@ -111,7 +121,7 @@ class Store(context: Context) {
     private fun atomicWrite(name: String, content: String) {
         val target = File(dir, name)
         val prev = File(dir, "$name.prev")
-        val checked = name.startsWith("$CONV_DIR/") || target in pendingRepairs
+        val checked = name.startsWith("$CONV_DIR/") || name == "inbox.json" || name == "routines.json" || target in pendingRepairs
         if (checked) {
             // 旧版 AtomicFile 遗留的 .bak 要先接回，否则下次读会把刚写的新内容盖掉。
             val bak = File(dir, "$name.bak")
@@ -133,7 +143,7 @@ class Store(context: Context) {
             }
         }
         if (checked) {
-            // AtomicFile.finishWrite 可能仅记录刷盘或改名失败；对话必须在明确写成后才能更新缓存。
+            // AtomicFile.finishWrite 可能仅记录刷盘或改名失败；确认写成后才能更新缓存或清理任务断点。
             SafeFile.writeText(target, content)
             pendingRepairs.remove(target)
             return
@@ -160,14 +170,12 @@ class Store(context: Context) {
     private val convDir = File(dir, CONV_DIR)
     private val convCache get() = convCaches.getOrPut(convDir.absolutePath) { HashMap() }
 
-    /** 对话编号当文件名：普通编号原样用，带别的字符的换成十六进制，太长的取指纹。 */
-    private fun convFile(id: String): File {
-        val name = if (SAFE_ID.matches(id)) id else {
-            val hex = id.toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
-            "x" + if (hex.length <= 120) hex else java.security.MessageDigest.getInstance("SHA-256")
-                .digest(id.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
-        }
-        return File(convDir, "$name.json")
+    private fun convFile(id: String) = File(convDir, conversationName(id))
+
+    internal fun invalidateConversations() = synchronized(LOCK) {
+        convCaches.remove(convDir.absolutePath)
+        pendingRepairs.removeAll { it.parentFile == convDir || it == File(dir, LEGACY_CONVS) }
+        Unit
     }
 
     private fun writeConv(c: Conversation) {
@@ -284,15 +292,8 @@ class Store(context: Context) {
         disk.keys.filter { it !in keep }.forEach { deleteConv(it) }
     }
 
-    /** 全部对话拼成旧格式的一整个 JSON 数组，边读边写（备份用，备份文件的格式不变）。 */
-    fun exportConversations(out: java.io.OutputStream) = synchronized(LOCK) {
-        out.write('['.code)
-        loadConversations().forEachIndexed { i, c ->
-            if (i > 0) out.write(','.code)
-            out.write(json.encodeToString(Conversation.serializer(), c).toByteArray(Charsets.UTF_8))
-        }
-        out.write(']'.code)
-    }
+    /** 只读快照。不能让普通读取时的迁移、修复或忽略坏文件，把有缺口的备份报成成功。 */
+    internal fun <T> withArchiveSource(block: (File) -> T): T = synchronized(LOCK) { block(dir) }
 
     /** 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。读改写在同一存储锁内，进展与续做计数一起落盘。 */
     fun changeGoal(id: String, fallback: Conversation?, transform: (Goal?) -> Goal?): Conversation? = synchronized(LOCK) {
@@ -546,27 +547,113 @@ class Store(context: Context) {
         return obj.toString()
     }
 
-    fun importPrefs(text: String) {
-        val obj = Json.parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject ?: return
-        val ed = prefs.edit()
-        obj.forEach { (k, el) ->
-            val o = el as? kotlinx.serialization.json.JsonObject ?: return@forEach
-            val t = (o["t"] as? kotlinx.serialization.json.JsonPrimitive)?.content
-            val v = o["v"] ?: return@forEach
+    // 只有已知类型的用户偏好才能恢复。本机授权、采集和远程开关从不从备份赋值。
+    private val restorablePrefs by lazy {
+        val groups = mapOf(
+        "b" to """
+            webSearch2 thinkSummary summaryCollapsed memoryEnabled chatReview bizStarts
+            linuxSandbox dsVoice tourAsked bubbleAccent richMotion updateWifiOnly linksInApp
+            localPrefer localLlm floatBall
+        """.trim().split(Regex("\\s+")).toSet(),
+        "s" to """
+            model thinking themeMode presets memorySpaces workTemplates chatModel chatThinking
+            workModel workThinking userName aboutMe replyStyle customSkills fontChoice dsVoiceId
+            voiceInput tabBar pinnedPages drawerOrder accent providers fallbackModels backgroundModel
+            subagentModel mails mcpServers appIcon localModel phonePace
+            mail
+        """.trim().split(Regex("\\s+")).toSet(),
+        "f" to """
+            temperature workCostLimit5 fontScale monthlyBudget
+        """.trim().split(Regex("\\s+")).toSet(),
+        "l" to """
+            quotaFiveHours quotaWeek
+        """.trim().split(Regex("\\s+")).toSet(),
+        "i" to """
+            compressTokens2 quietStart quietEnd
+        """.trim().split(Regex("\\s+")).toSet(),
+        "set" to """
+            disabledSkills
+        """.trim().split(Regex("\\s+")).toSet(),
+        )
+        groups.flatMap { (type, names) -> names.map { it to type } }.toMap()
+    }
+
+    internal fun preparePrefsImport(text: String): () -> Unit {
+        val obj = Json.parseToJsonElement(text) as? kotlinx.serialization.json.JsonObject
+            ?: throw IllegalArgumentException("备份的设置格式不对")
+        val values = obj.mapNotNull { (k, element) ->
+            val type = restorablePrefs[k] ?: return@mapNotNull null
+            // 旧版有时用空字符串代替没有可导出的旧邮箱。
+            if (k == "mail" && "mails" in obj) return@mapNotNull null
+            val item = element as? kotlinx.serialization.json.JsonObject
+            val v = item?.get("v")
             val p = v as? kotlinx.serialization.json.JsonPrimitive
-            when (t) {
-                "b" -> p?.content?.toBooleanStrictOrNull()?.let { ed.putBoolean(k, it) }
-                "i" -> p?.content?.toIntOrNull()?.let { ed.putInt(k, it) }
-                "l" -> p?.content?.toLongOrNull()?.let { ed.putLong(k, it) }
-                "f" -> p?.content?.toFloatOrNull()?.let { ed.putFloat(k, it) }
-                "s" -> p?.content?.let { ed.putString(k, it) }
-                "set" -> (v as? kotlinx.serialization.json.JsonArray)?.let { a ->
-                    ed.putStringSet(k, a.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content }.toSet())
+            val declared = (item?.get("t") as? kotlinx.serialization.json.JsonPrimitive)?.content
+            // 不让错误类型破坏后续启动；已知类型变迁的旧偏好保留本机原值。
+            if (declared != type) return@mapNotNull null
+            val value: Any? = when (type) {
+                "b" -> p?.content?.toBooleanStrictOrNull()
+                "i" -> p?.content?.toIntOrNull()
+                "l" -> p?.content?.toLongOrNull()
+                "f" -> p?.content?.toFloatOrNull()?.takeIf { it.isFinite() }
+                "s" -> p?.takeIf { it.isString }?.content
+                "set" -> (v as? kotlinx.serialization.json.JsonArray)?.mapNotNull {
+                    (it as? kotlinx.serialization.json.JsonPrimitive)?.takeIf { x -> x.isString }?.content
+                }?.toSet()
+                else -> null
+            }
+            value?.let { k to it }
+        }.toMap()
+        val providerSer = ListSerializer(Provider.serializer())
+        val mailSer = ListSerializer(MailAccount.serializer())
+        val mcpSer = ListSerializer(McpServer.serializer())
+        val providers = (values["providers"] as? String)?.let { json.decodeFromString(providerSer, it) }
+        val mails = (values["mails"] as? String)?.let { json.decodeFromString(mailSer, it) }
+            ?: (values["mail"] as? String)?.takeIf { it.isNotBlank() }?.let { listOf(json.decodeFromString(MailAccount.serializer(), it)) }
+        val mcp = (values["mcpServers"] as? String)?.let { json.decodeFromString(mcpSer, it) }
+        return {
+            synchronized(SETTINGS_LOCK) {
+                val old = loadSettings()
+                val ed = prefs.edit()
+                for ((k, v) in values) {
+                    if (k in setOf("providers", "mail", "mails", "mcpServers")) continue
+                    when (v) {
+                        is Boolean -> ed.putBoolean(k, v)
+                        is Int -> ed.putInt(k, v)
+                        is Long -> {
+                            val local = (prefs.all[k] as? Long) ?: 0L
+                            ed.putLong(k, if (k in setOf("quotaFiveHours", "quotaWeek") && local > 0)
+                                if (v > 0) minOf(local, v) else local else v)
+                        }
+                        is Float -> {
+                            val local = (prefs.all[k] as? Float) ?: 0f
+                            ed.putFloat(k, if (k in setOf("workCostLimit5", "monthlyBudget") && local > 0)
+                                if (v > 0) minOf(local, v) else local else v)
+                        }
+                        is String -> ed.putString(k, v)
+                        is Set<*> -> ed.putStringSet(k, v.filterIsInstance<String>().toSet())
+                    }
                 }
+                // 仅相同账号、地址和路线重用本机凭据；备份自带的密码、令牌一律不接收。
+                providers?.let { list -> ed.putString("providers", Secrets.seal(json.encodeToString(providerSer, list.map { p ->
+                    val own = old.providers.firstOrNull { it.id == p.id && it.baseUrl == p.baseUrl && it.workspaceId == p.workspaceId }
+                    p.copy(apiKey = own?.apiKey.orEmpty())
+                }))) }
+                mails?.let { list -> ed.putString("mails", Secrets.seal(json.encodeToString(mailSer, list.map { m ->
+                    val own = old.mails.firstOrNull { it.copy(password = "") == m.copy(password = "") }
+                    m.copy(password = own?.password.orEmpty())
+                }))).remove("mail") }
+                mcp?.let { list -> ed.putString("mcpServers", Secrets.seal(json.encodeToString(mcpSer, list.map { m ->
+                    val own = old.mcpServers.firstOrNull { it.id == m.id && it.url == m.url && it.route == m.route }
+                    m.copy(key = own?.key.orEmpty(), oauth = own?.oauth.orEmpty(),
+                        enabled = own?.enabled == true && m.enabled, askFirst = own?.askFirst != false || m.askFirst)
+                }))) }
+                if (!ed.commit()) throw java.io.IOException("本机设置未能写入")
             }
         }
-        ed.apply()
     }
+
+    fun importPrefs(text: String) = preparePrefsImport(text).invoke()
 
     var lastDreamAt: Long
         get() = prefs.getLong("lastDreamAt", 0L)

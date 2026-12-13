@@ -87,7 +87,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             onFree = { store.addPaidCall(it, 0.0) })
     internal val core = AppCore(app, store, viewModelScope).also {
         it.stopConv = { id -> stop(id) }
-        it.stopAndWait = replyEngine::stopAndWait
     }
     internal val _state = core.state
     val state: StateFlow<UiState> = _state.asStateFlow()
@@ -335,7 +334,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val all = _state.value.conversations.flatMap { it.messages }
         _state.update { it.copy(conversations = emptyList(), currentId = null) }
         files.cleanup(all)
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(core.ioSerial) {
             Workspace.root(getApplication<Application>()).listFiles()?.filterNot { it.name.startsWith("p_") }?.forEach { it.deleteRecursively() }
             com.jack.ai.data.Checkpoints.root(getApplication<Application>()).listFiles()?.filterNot { it.name.startsWith("p_") }?.forEach { it.deleteRecursively() }
         }
@@ -370,10 +369,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // 等并发空位的交接也算在途，不能在等待时恢复同编号的旧对话再自动执行。
+    private var waitingReplies = 0
+    private suspend fun waitForSlot(convId: String) {
+        waitingReplies++
+        try {
+            while (jobs.filter { (id, j) -> id != convId && j.isActive }.size >= MAX_PARALLEL) delay(3000)
+        } finally {
+            waitingReplies--
+        }
+    }
+
     /** 回答已经结束：后台的事做完了，开一条新回答让 Kavi 接着做。同时在答的太多就等一等。 */
     internal fun wake(convId: String, text: String, file: java.io.File? = null, files: List<java.io.File> = emptyList(), handoffTo: String = "") {
         viewModelScope.launch {
-            while (jobs.filter { (id, j) -> id != convId && j.isActive }.size >= MAX_PARALLEL) delay(3000)
+            if (restoring.value) return@launch
+            waitForSlot(convId)
             jobs[convId]?.takeIf { it.isActive }?.let { reportsOf(convId) += text; return@launch }
             val conv = _state.value.conversations.firstOrNull { it.id == convId } ?: return@launch
             if (conv.closedReason.isNotEmpty()) return@launch
@@ -409,7 +420,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         persist()
         viewModelScope.launch {
             // Chat 这条回答还没收尾，算一个；满了等一等
-            while (jobs.filter { (id, j) -> id != work.id && j.isActive }.size >= MAX_PARALLEL) delay(3000)
+            waitForSlot(work.id)
             startReply(work.id)
         }
         return work.title
@@ -443,8 +454,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** 正在进行的回答：对话 id → 回答消息 id。 */
     private val running = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    internal val restoring get() = replyEngine.restoring
+    internal val restartRequired get() = replyEngine.restartRequired
+
     /** 返回 true 表示已发出，输入框可以清空。 */
     fun send(text: String): Boolean {
+        if (restoring.value) return false
         val trimmed = text.trim()
         val atts = _state.value.pending
         val here = _state.value.currentId
@@ -538,6 +553,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 同时在答的回答最多几个：再多花费容易失控，手机也吃不消。 */
     internal fun tooMany(convId: String?): Boolean {
+        if (restoring.value) return true
         val others = jobs.filter { (id, j) -> id != convId && j.isActive }.size
         if (others < MAX_PARALLEL) return false
         _state.update { it.copy(toast = "已经有 $MAX_PARALLEL 个回答在同时进行，等其中一个写完再发，或者去那边点停止") }
@@ -620,6 +636,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal fun startReply(convId: String, modelOverride: String? = null, extraUser: String? = null) {
+        if (restoring.value) return
         val settings = _state.value.settings
         val conv = _state.value.conversations.firstOrNull { it.id == convId } ?: return
         // Kavi 结束了的对话：重新回答、接着做、改消息都不再开始新的回答
@@ -760,6 +777,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 // 拼历史要读图、转码，放到后台线程，免得界面卡
                 // 按上一条回答当初一轮轮瘦身的样子重放一遍，追问时前面那一大段和上次发的一样，缓存照样命中（见 ContextSlim.replay）
                 val history = withContext(Dispatchers.Default) { buildHistory(toolSet != null).also { h -> ContextSlim.replay(h) { com.jack.ai.data.Spill.save(wsDir, it) } } }
+                // 工具执行前后都保存，前台被杀后目标续做才能区分已完成和结果不明。
+                suspend fun checkpointGoal() {
+                    val g = goalOf(convId)?.takeIf { it.status == "active" } ?: return
+                    withContext(Dispatchers.IO) {
+                        com.jack.ai.tools.TaskCheckpoint.save(
+                            com.jack.ai.tools.TaskCheckpoint.file(getApplication<Application>().filesDir, com.jack.ai.data.Goals.workId(convId)),
+                            g.id, history, gate.spent, run = g.id)
+                    }
+                }
                 agent.run(
                     messages = history,
                     tools = toolSet,
@@ -786,16 +812,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             patchMessage(convId, reply.id) { it.copy(cost = total) }
                         }
                     },
-                    // 思路来自 deepseek-ai/deepseek-harness packages/goal/goal-round-driver/，MIT。前台也存相同断点，进程被杀后后台能接。
-                    onTools = {
-                        goalOf(convId)?.let { g ->
-                            if (g.status == "active") com.jack.ai.tools.TaskCheckpoint.save(
-                                com.jack.ai.tools.TaskCheckpoint.file(getApplication<Application>().filesDir, com.jack.ai.data.Goals.workId(convId)), g.id, history, gate.spent)
-                        }
-                    },
+                    onTools = ::checkpointGoal,
                     onRound = { flush() },
                     // 调工具前那句话挪进了进度：马上刷一下界面，不然工具跑得久（下载）时回答里一直挂着这句
-                    beforeTools = { flush() },
+                    beforeTools = { flush(); checkpointGoal() },
                     // 带工具的请求被拒（比如旧记录格式接口不认）：先去掉旧的工具调用过程再试，工具照样能用；
                     // 还不行就不用工具，改成“先搜再答”
                     interjections = { generateSequence { myInterjections.poll() }.toList() },
@@ -1083,7 +1103,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun exportFeedback(onReady: (File) -> Unit) = feedback.export(onReady)
     fun clearFeedback() = feedback.clear()
     fun exportBackup(uri: Uri) = backup.exportBackup(uri)
-    fun importBackup(uri: Uri) { snapshots.clear(); backup.importBackup(uri) }
+    fun importBackup(uri: Uri) {
+        if (waitingReplies != 0) {
+            core.toast("请等排队的回答完成后再恢复")
+            return
+        }
+        if (preparing.isNotEmpty() || deleted != null || deletedConv != null || _state.value.importing) {
+            core.toast("请等文件处理或删除撤销倒计时结束后再恢复")
+            return
+        }
+        snapshots.clear()
+        backup.importBackup(uri)
+    }
 
     // 设置和模型服务
     fun updateSettings(transform: (Settings) -> Settings) = settingsFeature.updateSettings(transform)

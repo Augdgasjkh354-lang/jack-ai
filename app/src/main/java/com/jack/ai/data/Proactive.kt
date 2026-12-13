@@ -236,7 +236,10 @@ Output only one JSON object: {"send": true or false, "kind": "a two-or-three-wor
 }
 
 class NudgeWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
-    override suspend fun doWork(): Result = try {
+    override suspend fun doWork(): Result =
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+
+    private suspend fun runAdmitted(): Result = try {
         Proactive.check(applicationContext, inputData.getString("slot").orEmpty())
         Result.success()
     } catch (e: Exception) {
