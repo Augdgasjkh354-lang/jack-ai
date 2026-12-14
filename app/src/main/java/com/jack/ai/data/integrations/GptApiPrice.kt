@@ -2,8 +2,8 @@ package com.jack.ai.data.integrations
 
 /**
  * GPT 按 OpenAI 官方 API 标准价（美元 / 百万 token）算一次请求值多少钱，给统计页看 ChatGPT 套餐划不划算。
- * 来源：developers.openai.com/api/docs/pricing（2026-11-23 查的 Standard 档）。输入超过 272K 按长上下文价。
- * 思考的 token 算在输出里（API 也是这么收的）；缓存写入费不算（自动缓存不收）。
+ * 来源：developers.openai.com/api/docs/pricing（2026-12-14 核对 Astra 档）。输入超过 272K 按长上下文价。
+ * 思考的 token 算在输出里（API 也是这么收的）；只估输入和输出的 API 价值，不含缓存写入费。
  */
 object GptApiPrice {
     /** 短上下文的输入、命中缓存的输入、输出；长上下文的三个（没有就和短的一样）。 */
@@ -13,6 +13,7 @@ object GptApiPrice {
     const val LONG_CONTEXT = 272_000
 
     private val RATES = mapOf(
+        "gpt-6.3-astra" to Rate(8.0, 0.40, 40.0, 16.0, 0.80, 60.0),
         "gpt-6.2-astra" to Rate(8.0, 0.40, 40.0, 16.0, 0.80, 60.0),
         "gpt-6.2-sol" to Rate(2.0, 0.10, 10.0, 4.0, 0.20, 15.0),
         "gpt-6-astra" to Rate(10.0, 1.0, 50.0, 20.0, 2.0, 75.0),

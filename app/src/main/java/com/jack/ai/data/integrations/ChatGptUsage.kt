@@ -2,6 +2,7 @@ package com.jack.ai.data.integrations
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.jack.ai.data.knownCacheHit
 
 /**
  * Kavi 用 ChatGPT 套餐花了多少（统计页显示）。OpenAI 没给查剩余额度的接口（Sign in with ChatGPT 的文档里只说链到
@@ -14,7 +15,7 @@ object ChatGptUsage {
     private const val MONTH = 30 * 24 * 3600_000L
 
     /** 一次请求：时间、输入、其中命中缓存、输出、按 API 价值多少美元（不认识的模型、旧版本记的是 null）。 */
-    data class Hit(val at: Long, val input: Int, val cached: Int, val output: Int, val usd: Double? = null)
+    data class Hit(val at: Long, val input: Int, val cached: Int?, val output: Int, val usd: Double? = null)
 
     data class Window(val label: String, val requests: Int, val input: Long, val cached: Long, val output: Long,
                       /** 按校准估算的已用百分比（没校准过是 null）。 */
@@ -22,7 +23,8 @@ object ChatGptUsage {
                       /** 按 OpenAI API 官方价算值多少美元（见 [GptApiPrice]）。 */
                       val usd: Double = 0.0,
                       /** 其中没算上价的请求（不认识的模型、旧版本记的）。 */
-                      val unpriced: Int = 0) {
+                      val unpriced: Int = 0,
+                      val knownInput: Long = 0) {
         val tokens: Long get() = input + output
         /** 折算成「额度单位」：没命中缓存的输入算 1，命中的算 0.1，输出算 8（大致按 GPT 的价格比例）。 */
         val units: Double get() = (input - cached).coerceAtLeast(0) + cached * 0.1 + output * 8.0
@@ -50,11 +52,7 @@ object ChatGptUsage {
         prefs = p
         limitHitAt = p.getLong("limitHitAt", 0)
         synchronized(hits) {
-            p.getString("hits", "").orEmpty().lineSequence().mapNotNull { line ->
-                val f = line.split(',')
-                val n = f.take(4).mapNotNull { it.toLongOrNull() }
-                if (n.size == 4) Hit(n[0], n[1].toInt(), n[2].toInt(), n[3].toInt(), f.getOrNull(4)?.toDoubleOrNull()) else null
-            }.forEach { hits.addLast(it) }
+            p.getString("hits", "").orEmpty().lineSequence().mapNotNull(::decodeHit).forEach { hits.addLast(it) }
         }
         caps[0] = p.getFloat("cap5h", 0f).toDouble(); caps[1] = p.getFloat("cap7d", 0f).toDouble()
         calibratedAt = p.getLong("calibratedAt", 0)
@@ -63,13 +61,32 @@ object ChatGptUsage {
     }
 
     /** 记一次请求的用量（回答结束时 Responses 接口给的）。 */
-    fun record(input: Int, cached: Int, output: Int, model: String = "", now: Long = System.currentTimeMillis()) {
+    fun record(input: Int, cached: Int?, output: Int, model: String = "", now: Long = System.currentTimeMillis()) {
         synchronized(hits) {
-            hits.addLast(Hit(now, input, cached, output, GptApiPrice.usd(model, input, cached, output)))
+            val reported = cached.knownCacheHit(input)
+            hits.addLast(Hit(now, input, reported, output, GptApiPrice.usd(model, input, reported ?: 0, output)))
             // 留 30 天：看一个月值多少钱
             while (hits.isNotEmpty() && now - hits.first().at > MONTH) hits.removeFirst()
-            prefs?.edit()?.putString("hits", hits.joinToString("\n") { "${it.at},${it.input},${it.cached},${it.output}" + (it.usd?.let { u -> ",$u" } ?: "") })?.apply()
+            prefs?.edit()?.putString("hits", hits.joinToString("\n", transform = ::encodeHit))?.apply()
         }
+    }
+
+    // 第六列区分明确的 0 和未返回；保留旧版前五列布局。旧版保存的 0 无法区分。
+    internal fun encodeHit(h: Hit): String =
+        "${h.at},${h.input},${h.cached ?: 0},${h.output},${h.usd ?: ""},${if (h.cached == null) "unknown" else "known"}"
+
+    internal fun decodeHit(line: String): Hit? {
+        val f = line.split(',')
+        val at = f.getOrNull(0)?.toLongOrNull() ?: return null
+        val input = f.getOrNull(1)?.toIntOrNull() ?: return null
+        val cached = f.getOrNull(2)?.toIntOrNull() ?: return null
+        val output = f.getOrNull(3)?.toIntOrNull() ?: return null
+        val reported = when (f.getOrNull(5)) {
+            "unknown" -> null
+            "known" -> cached
+            else -> cached.takeIf { it > 0 }
+        }
+        return Hit(at, input, reported.knownCacheHit(input), output, f.getOrNull(4)?.toDoubleOrNull())
     }
 
     /** 服务说套餐额度（或给 Kavi 设的上限）用完了。 */
@@ -101,8 +118,9 @@ object ChatGptUsage {
 
     private fun window(label: String, len: Long, now: Long): Window {
         val h = hits.filter { now - it.at <= len }
-        return Window(label, h.size, h.sumOf { it.input.toLong() }, h.sumOf { it.cached.toLong() }, h.sumOf { it.output.toLong() },
-            usd = h.sumOf { it.usd ?: 0.0 }, unpriced = h.count { it.usd == null })
+        return Window(label, h.size, h.sumOf { it.input.toLong() }, h.sumOf { (it.cached ?: 0).toLong() }, h.sumOf { it.output.toLong() },
+            usd = h.sumOf { it.usd ?: 0.0 }, unpriced = h.count { it.usd == null },
+            knownInput = h.sumOf { if (it.cached != null) it.input.toLong() else 0L })
     }
 
     /**

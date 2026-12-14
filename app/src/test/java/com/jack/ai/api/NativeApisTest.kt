@@ -113,6 +113,7 @@ class NativeApisTest {
             """data: {"type":"content_block_stop","index":2}""",
             """data: {"type":"content_block_start","index":3,"content_block":{"type":"tool_use","id":"toolu_2","name":"now","input":{}}}""",
             """data: {"type":"content_block_stop","index":3}""",
+            """data: {"type":"message_delta","delta":{},"usage":{"output_tokens":10}}""",
             """data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}""",
             """data: {"type":"message_stop"}""",
         )
@@ -213,7 +214,7 @@ class NativeApisTest {
             assertTrue(path.startsWith("POST /anthropic/v1/messages"))
             assertTrue(Json.parseToJsonElement(sentBody).jsonObject["messages"] is JsonArray)
             assertEquals(StreamEvent.Text("", "你好"), events[0])
-            assertEquals(StreamEvent.Usage(7, 2, 0), events[1])
+            assertEquals(StreamEvent.Usage(7, 2, null), events[1])
             assertEquals(StreamEvent.Finish("stop"), events[2])
         } finally { server.close() }
     }

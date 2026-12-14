@@ -1,5 +1,6 @@
 package com.jack.ai.chat
 
+import com.jack.ai.api.ResponsesApi
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
@@ -9,6 +10,8 @@ import com.jack.ai.data.isolatedIn
 import com.jack.ai.data.Settings
 import com.jack.ai.data.SkillIds
 import com.jack.ai.data.activeSkills
+import com.jack.ai.tools.RemoteChat
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -104,6 +107,70 @@ class PromptBuilderTest {
         val after = PromptBuilder.history(input(two, now = 1_760_090_000_000), tools(two)).first { it.role() == "user" }
         assertEquals(before, after)
         assertTrue(before.textContent().contains("【文件】a"))
+    }
+
+    @Test
+    fun remoteChatKeepsTheWirePrefixAcrossReloadAndFollowups() {
+        val base = Conversation(id = "remote-test", remoteMode = "chat")
+        fun remoteUser(text: String, at: Long) = user(text).copy(contextPrefix = RemoteChat.turnPrefix(base, at))
+        fun history(conv: Conversation, at: Long) = PromptBuilder.history(
+            input(conv, now = at).copy(remoteTurnNote = ""), tools(conv),
+        )
+        val at = 1_760_000_000_000
+        val c1 = base.copy(messages = listOf(remoteUser("第一问", at)))
+        val c2 = c1.copy(messages = c1.messages + bot("第一答", listOf(trailCall, trailResult)) + remoteUser("第二问", at + 60_000))
+        val loaded = Json.decodeFromString(Conversation.serializer(), Json.encodeToString(Conversation.serializer(), c2))
+        val c3 = loaded.copy(messages = loaded.messages + bot("第二答") + remoteUser("第三问", at + 120_000))
+        val h1 = history(c1, at)
+        val h2 = history(loaded, at + 60_000)
+        val h3 = history(c3, at + 120_000)
+        assertEquals(h1, h2.take(h1.size))
+        assertEquals(h2, h3.take(h2.size))
+        val firstWire = ResponsesApi.convert(h2).second
+        assertEquals(5, firstWire.size) // user、工具调用及结果、assistant、user
+        assertEquals(firstWire, ResponsesApi.convert(h3).second.take(firstWire.size))
+        assertTrue(h3.last().textContent().contains(PromptBuilder.timeNote(at + 120_000)))
+    }
+
+    @Test
+    fun remoteWorkKeepsOnlySafeHistoryAndAddsFreshNotesAfterTheRequest() {
+        val base = Conversation(id = "remote-work-test", remoteMode = "work", work = true)
+        val at = 1_760_000_000_000
+        val legacy = user("旧版消息")
+        val prior = bot("旧版回答").copy(appVersion = 1)
+        val newNote = "【Conversation folder】new.txt"
+        val retired = "【Also remembered】old note\n【Conversation folder】old.txt\nOperating other apps on the phone is turned off"
+        val stable = RemoteChat.turnPrefix(base, at)
+        val attachment = Attachment(kind = "image", name = "sample.png", path = "sample.png")
+        for (withImage in listOf(false, true)) {
+            val previous = user("原问题", *if (withImage) arrayOf(attachment) else emptyArray()).copy(contextPrefix = stable)
+            val c1 = base.copy(messages = listOf(legacy, prior, previous))
+            val h1 = PromptBuilder.history(
+                input(c1).copy(remoteTurnNote = retired, appVersion = 2, vision = withImage, imageUrl = { "data:image/png;base64,AA==" }),
+                tools(c1),
+            )
+            val next = user("追问").copy(contextPrefix = RemoteChat.turnPrefix(base, at + 60_000))
+            val c2 = c1.copy(messages = c1.messages + bot("本轮回复").copy(appVersion = 2) + next)
+            val h2 = PromptBuilder.history(
+                input(c2).copy(remoteTurnNote = newNote, appVersion = 2, vision = withImage, imageUrl = { "data:image/png;base64,AA==" }),
+                tools(c2),
+            )
+            assertEquals(h1[1], h2[1]) // 老记录不补写时间或说明
+            assertFalse(h2[1].textContent().contains("Current time:"))
+            val sent = h1.last()
+            val replayed = h2.filter { it.role() == "user" }[1]
+            assertTrue(sent.textContent().contains(retired))
+            assertTrue(sent.textContent().contains("The app was just updated"))
+            assertTrue(replayed.textContent().contains(stable.trim()))
+            assertFalse(h2.any { it.textContent().contains("old.txt") || it.textContent().contains("old note") ||
+                it.textContent().contains("turned off") || it.textContent().contains("The app was just updated") })
+            assertTrue(h2.last().textContent().endsWith(newNote))
+            if (withImage) {
+                assertEquals(replayed["content"]!!.jsonArray.toList(), sent["content"]!!.jsonArray.dropLast(1))
+            } else {
+                assertTrue(sent.textContent().startsWith(replayed.textContent() + "\n\n"))
+            }
+        }
     }
 
     @Test

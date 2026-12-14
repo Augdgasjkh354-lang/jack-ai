@@ -458,11 +458,12 @@ class Store(context: Context) {
     /** 后台调模型的用量回调：记账时写明是干什么的（统计页「后台 · 聊天时回看」），不再只写「后台」。 */
     fun usage(label: String): (Endpoint, Int, Int?, Int) -> Unit = { e, p, h, c -> addUsage(e, p, h, c, label = "后台 · $label") }
 
-    fun addUsage(ep: Endpoint, prompt: Int, cacheHit: Int?, completion: Int, label: String = "", prefix: String = "", exact: Double? = null): Double? = synchronized(LOCK) {
+    fun addUsage(ep: Endpoint, prompt: Int, cacheHit: Int?, completion: Int, label: String = "", prefix: String = "", exact: Double? = null, sessionKey: String? = null): Double? = synchronized(LOCK) {
         val now = System.currentTimeMillis()
         val date = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date(now))
         val price = Pricing.priceAt(ep, now)
-        val hit = cacheHit ?: 0
+        val reportedHit = cacheHit.knownCacheHit(prompt)
+        val hit = reportedHit ?: 0
         // 服务直接给了这次的花费（OpenRouter）就用它：本地单价是拉模型列表时的快照，也不含缓存写入的溢价
         val cost = exact ?: price?.let { Pricing.cost(it, prompt, hit, completion) }
         val list = loadUnlocked("usage.json", UsageDay.serializer()).toMutableList()
@@ -475,14 +476,19 @@ class Store(context: Context) {
             completion = base.completion + completion, requests = base.requests + 1,
             cost = base.cost + (cost ?: 0.0),
             unpriced = base.unpriced + if (cost == null) 1 else 0,
-            hitKnown = base.hitKnown || cacheHit != null,
+            hitKnown = base.hitKnown || reportedHit != null,
+            cacheSample = base.cacheSample.add(prompt, reportedHit),
         )
         if (i >= 0) list[i] = new else list += new
         atomicWrite("usage.json", json.encodeToString(ListSerializer(UsageDay.serializer()), list.takeLast(800)))
         // 最近每一次请求单独记一笔（用量页看缓存命中）
         val recent = loadUnlocked("usage_recent.json", UsageRecord.serializer())
+        val session = sessionKey?.takeIf { it.isNotBlank() }?.let {
+            java.security.MessageDigest.getInstance("SHA-256").digest(it.toByteArray(Charsets.UTF_8))
+                .take(12).joinToString("") { b -> "%02x".format(b) }
+        }
         atomicWrite("usage_recent.json", json.encodeToString(ListSerializer(UsageRecord.serializer()),
-            (recent + UsageRecord(now, ep.key, label, prompt, cacheHit, completion, cost, prefix)).takeLast(RECENT_REQUESTS)))
+            (recent + UsageRecord(now, ep.key, label, prompt, reportedHit, completion, cost, prefix, session, reported = true)).takeLast(RECENT_REQUESTS)))
         checkBudget(list, date.take(7))
         Quota.add(app, (prompt + completion).toLong(), now)
         cost

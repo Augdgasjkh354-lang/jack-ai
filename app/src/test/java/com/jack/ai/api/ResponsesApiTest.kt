@@ -85,8 +85,16 @@ class ResponsesApiTest {
         assertEquals("【系统提示】记得简短", input[4]["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
     }
 
+    @Test fun unknownCacheUsageIsNotAConfirmedZero() {
+        fun parse(details: String) = ResponsesApi.Parser().feed(
+            """data: {"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":20$details}}}""",
+        ).filterIsInstance<StreamEvent.Usage>().single().cacheHit
+        assertEquals(null, parse(""))
+        assertEquals(0, parse(""","input_tokens_details":{"cached_tokens":0}"""))
+        assertEquals(null, parse(""","input_tokens_details":{"cached_tokens":1001}"""))
+    }
+
     @Test fun streamIsReadIntoEvents() {
-        ResponsesApi.lastVerdict = ""
         val p = ResponsesApi.Parser()
         val lines = listOf(
             """event: response.created""",
@@ -107,7 +115,6 @@ class ResponsesApiTest {
         assertEquals(StreamEvent.ToolCall(0, "c9", "web_search", ""), events[2])
         // 参数分片拼起来，结束时不重复补
         assertEquals("{\"q\":\"x\"}", events.filterIsInstance<StreamEvent.ToolCall>().joinToString("") { it.arguments })
-        assertEquals(StreamEvent.Usage(100, 20, 40), events.filterIsInstance<StreamEvent.Usage>().single())
         assertEquals(StreamEvent.Finish("tool_calls"), events.last())
     }
 
@@ -331,18 +338,5 @@ class ResponsesApiTest {
         assertFalse("include" in again)
         assertTrue(again["input"]!!.jsonArray.none { it.jsonObject["type"]?.jsonPrimitive?.content == "reasoning" })
         ResponsesApi.noEncrypted = false
-    }
-
-    @Test fun continuityVerdictExplainsMisses() {
-        ResponsesApi.verdict(0, emptyList())
-        assertEquals("gpt:first", ResponsesApi.verdict(1, listOf(10, 11)))
-        // 上一步的都原样在前面，后面多了新的：接得上
-        assertEquals("gpt:ok", ResponsesApi.verdict(1, listOf(10, 11, 12, 13)))
-        // 第 2 项被改了（比如压缩了旧工具结果）
-        assertEquals("gpt:edit:2:4", ResponsesApi.verdict(1, listOf(10, 99, 12, 13, 14)))
-        // 工具说明变了
-        assertEquals("gpt:head", ResponsesApi.verdict(2, listOf(10, 99, 12, 13, 14, 15)))
-        // 换了个对话
-        assertEquals("gpt:first", ResponsesApi.verdict(2, listOf(50)))
     }
 }

@@ -50,6 +50,7 @@ import com.jack.ai.ChatViewModel
 import com.jack.ai.UiState
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Pricing
+import com.jack.ai.data.CacheSample
 import com.jack.ai.data.UsageDay
 import com.jack.ai.data.costYuan
 import com.jack.ai.data.modelLabel
@@ -76,13 +77,15 @@ private val List<UsageDay>.money get() = sumOf { it.costYuan() ?: 0.0 }
 fun hitPercent(hit: Long, total: Long): String =
     if (total <= 0) "0.00%" else String.format(java.util.Locale.US, "%.2f%%", hit * 100.0 / total)
 
-/** 缓存命中率；服务都没返回命中数时是「未提供」。 */
-private fun hitRate(l: List<UsageDay>): String {
-    val known = l.filter { it.hitKnown || it.cacheHit > 0 }
-    val prompt = known.sumOf { it.prompt }
-    if (known.isEmpty() || prompt == 0L) return "未提供"
-    return hitPercent(known.sumOf { it.cacheHit }, prompt)
+/** 命中率只用有明确命中数的输入作分母，同时显示这个子集覆盖了多少。 */
+internal fun cacheRate(cache: CacheSample, total: Long): String = when {
+    cache.input <= 0 -> "未提供"
+    cache.input < total -> "${hitPercent(cache.hit, cache.input)}（覆盖 ${hitPercent(cache.input, total)}）"
+    else -> hitPercent(cache.hit, cache.input)
 }
+
+private fun hitRate(l: List<UsageDay>): String =
+    cacheRate(l.fold(CacheSample()) { a, day -> a + day.cacheSample }, l.sumOf { it.prompt })
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -439,7 +442,7 @@ private fun RecentRequestsCard() {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("最近的请求", style = MaterialTheme.typography.titleSmall)
-            Text("命中越高越省钱。同一个对话里接着聊，正常应该大部分命中。", style = MaterialTheme.typography.bodySmall, color = colors.outline)
+            Text("命中率按返回的输入用量计算。未返回的数据不按零命中算。", style = MaterialTheme.typography.bodySmall, color = colors.outline)
             androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("全部", "对话", "后台", "子 agent").forEachIndexed { i, name ->
                     val n = if (i == 0) all0.size else all0.count { requestKind(it.label) == i }
@@ -447,14 +450,16 @@ private fun RecentRequestsCard() {
                 }
             }
             (if (all) list else list.take(10)).forEachIndexed { idx, r ->
-                val rate = r.hit?.let { h -> if (r.prompt > 0) h * 100.0 / r.prompt else 0.0 }
-                // 命中低的：和同一个对话的上一次请求比开头，说清是哪一段变了
-                val why = if (rate == null || rate >= 60 || r.label.isBlank()) null else if (r.prefix?.startsWith("gpt:") == true) gptMissReason(r.prefix) else {
-                    val prev = list.drop(idx + 1).firstOrNull { it.label == r.label }
-                    when (val c = prev?.let { com.jack.ai.api.PrefixPrint.firstChange(it.prefix, r.prefix) }) {
-                        null -> if (prev == null) "这个对话的第一次请求" else "开头和上一次一样：${if (r.model.contains("gpt", ignoreCase = true)) "ChatGPT" else "服务"}那边没找到缓存（缓存过期，或者被分到了别的服务器）"
-                        "" -> null
-                        else -> "$c 和上一次不一样，从那里往后都没命中"
+                val hit = r.reportedHit
+                val rate = hit?.let { it * 100.0 / r.prompt }
+                // 只比较同一会话和模型的样本。指纹相同不能证明整个前缀相同。
+                val why = when {
+                    rate == null || rate >= 60 -> null
+                    r.session == null || r.prefix.startsWith("gpt:") -> null
+                    else -> {
+                        val prev = list.drop(idx + 1).firstOrNull { it.session == r.session && it.model == r.model }
+                        prev?.let { com.jack.ai.api.PrefixPrint.firstChange(it.prefix, r.prefix) }
+                            ?.takeIf { it.isNotBlank() }?.let { "$it 与前一条记录不同，可能影响命中" }
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -463,7 +468,7 @@ private fun RecentRequestsCard() {
                         Text(fmt.format(java.util.Date(r.at)) + " · " + modelLabel(r.model) + " · 输入 ${tokens(r.prompt.toLong())} · 输出 ${tokens(r.completion.toLong())}",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant, maxLines = 1)
                     }
-                    Text(r.hit?.let { "命中 " + hitPercent(it.toLong(), r.prompt.toLong()) } ?: "未返回", style = MaterialTheme.typography.labelLarge,
+                    Text(hit?.let { "命中 " + hitPercent(it.toLong(), r.prompt.toLong()) } ?: "未返回", style = MaterialTheme.typography.labelLarge,
                         color = when { rate == null -> colors.outline; rate >= 60 -> colors.primary; else -> colors.error })
                 }
                 why?.let { Text("↳ $it", style = MaterialTheme.typography.bodySmall, color = colors.error) }
@@ -616,7 +621,7 @@ private fun ChatGptUsageCard() {
                     }
                     Text(
                         "${w.requests} 次 · ${com.jack.ai.data.Quota.short(w.tokens)} token" +
-                            (if (w.input > 0) " · 缓存 ${hitPercent(w.cached.toLong(), w.input.toLong())}" else "") +
+                            (if (w.input > 0) " · 缓存 ${cacheRate(CacheSample(w.knownInput, w.cached), w.input)}" else "") +
                             (if (w.usd > 0) " · 值 ${usdText(w.usd)}" else ""),
                         style = MaterialTheme.typography.bodySmall.tabular, color = colors.onSurfaceVariant,
                     )
@@ -679,28 +684,9 @@ private fun GptValue(m: com.jack.ai.data.integrations.ChatGptUsage.Window, since
         val notes = buildList {
             if (days != null && days < 30) add("才记了 $days 天，按这个速度一个月约 ${usdText(m.usd * 30 / days)}")
             if (m.unpriced > 0) add("${m.unpriced} 次没算进去（旧版本记的，或者模型不在价目表里）")
-            add("价格按 OpenAI API 标准档，命中缓存的输入按缓存价；只算 Kavi 这边用的")
+            add("按 OpenAI API 标准档估算，未返回命中数的按普通输入价，不含显式写入缓存费；只算 Kavi 这边用的")
         }
         Text(notes.joinToString("。") + "。", style = MaterialTheme.typography.labelSmall, color = colors.outline)
-    }
-}
-
-/** GPT 的请求没命中：Kavi 发的和上一步接不接得上（见 ResponsesApi.verdict）。 */
-private fun gptMissReason(v: String): String? {
-    val p = v.removePrefix("gpt:").split(':')
-    return when (p[0]) {
-        "first" -> "这个对话的第一次请求"
-        "ok" -> "和上一步完全接得上（Kavi 没改动前面的内容）：是 ChatGPT 那边没命中（缓存还没写好，或者分到了别的服务器）"
-        "model" -> "这一步换了模型（每个模型的缓存各管各的），从开头起都没命中；接着用同一个模型就会命中"
-        "head" -> "工具说明、系统提示或思考强度和上一步不一样（比如刚打开了一个技能），从开头起都没命中"
-        "ws" -> "常连接：只发了新内容，前面的对话留在 ChatGPT 那边；这里没命中是 ChatGPT 没算缓存"
-        "wslost" -> "和 ChatGPT 的常连接" + when (p.getOrNull(1)) {
-            "token" -> "因为登录令牌到期换了"; "age" -> "连满了一小时"; "stopped" -> "因为上一步被停下或出错"
-            "swap" -> "让给了别的对话（同时开着的对话、子 agent 太多，连接不够用）"
-            else -> "被断开了（切到后台、网络切换或手机省电）"
-        } + "，重新连上后只能从头发一遍，这一次没命中；接下来的会接着命中"
-        "edit" -> "Kavi 改动了上一步发过的第 ${p.getOrNull(1)} 项（共 ${p.getOrNull(2)} 项，多半是压缩了旧的工具结果），从那里往后没命中"
-        else -> null
     }
 }
 

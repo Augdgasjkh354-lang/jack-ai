@@ -98,6 +98,8 @@ object PromptBuilder {
         /** 现在 App 的版本号；0 表示不知道，不提醒更新。 */
         val appVersion: Int = 0,
         val imageUrl: (String) -> String? = Attachments::imageDataUrl,
+        /** 远程本轮的临时上下文；不进历史，放在本轮正文后，不能当成下一轮的权限或数据。 */
+        val remoteTurnNote: String? = null,
     )
 
     /**
@@ -115,12 +117,19 @@ object PromptBuilder {
         if (system.isNotBlank()) list += msg("system", system)
         // 这个对话自己的背景放在第一条用户消息前面（为什么见 conversationParts）
         var context = conversationContext(settings, conv, project, tools, memories, input.chatMemory, input.projectMemory, input.workMemory)
+        val lastUser = conv.messages.lastOrNull { it.role == "user" }
+        fun turnNote() = updateNote(conv, input.appVersion) + (input.remoteTurnNote ?: input.contextNote) +
+            mentionNote(lastUser?.content.orEmpty(), skills, settings.readyMails)
         for (m in Compression.liveMessages(conv)) {
             if (m.error != null) continue
             if (m.role == "user") {
                 var message = userMessage(m, input.vision, input.imageUrl, input.fileIds)
                 if (m.contextPrefix != null) message = prefixUser(message, m.contextPrefix)
                 if (context.isNotEmpty()) { message = prefixUser(message, context); context = "" }
+                if (m === lastUser && m.contextPrefix != null && input.remoteTurnNote != null && input.extraUser == null) {
+                    val note = turnNote().trim()
+                    if (note.isNotEmpty()) message = appendUserNote(message, note)
+                }
                 list += message
             } else if (m.content.isNotBlank()) {
                 val trail = if (withTools && !flat) m.trail.mapNotNull { t ->
@@ -143,9 +152,8 @@ object PromptBuilder {
             }
         }
         if (input.extraUser != null) list += msg("user", context + input.extraUser).also { context = "" }
-        val lastText = conv.messages.lastOrNull { it.role == "user" }?.content.orEmpty()
-        if (input.extraUser != null || conv.messages.lastOrNull { it.role == "user" }?.contextPrefix == null) {
-            stampLastUser(list, input.now, updateNote(conv, input.appVersion) + input.contextNote + mentionNote(lastText, skills, settings.readyMails))
+        if (input.extraUser != null || lastUser?.contextPrefix == null) {
+            stampLastUser(list, input.now, turnNote())
         }
         return list
     }
@@ -639,6 +647,17 @@ object PromptBuilder {
             }))
             else -> JsonObject(m + ("content" to JsonPrimitive(note + c.text())))
         }
+
+    /** 保留原用户消息的开头和角色；图片消息也不挪动已有的段。 */
+    private fun appendUserNote(m: JsonObject, note: String): JsonObject {
+        val text = "【Current context from Kavi】(for the user request above, not a separate request)\n" + note
+        val c = m["content"]
+        val content = if (c is JsonArray) buildJsonArray {
+            c.forEach { add(it) }
+            add(buildJsonObject { put("type", "text"); put("text", text) })
+        } else JsonPrimitive(c.text() + "\n\n" + text)
+        return JsonObject(m + ("content" to content))
+    }
 
     /**
      * 用户在消息里用 @ 点名的技能和邮箱（输入框「+」菜单里插进来的「@技能名」「@邮箱地址」）。

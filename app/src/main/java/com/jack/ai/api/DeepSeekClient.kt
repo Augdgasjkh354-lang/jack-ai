@@ -35,6 +35,7 @@ import com.jack.ai.data.Endpoint
 import com.jack.ai.data.Price
 import com.jack.ai.data.Pricing
 import com.jack.ai.data.ThinkLevel
+import com.jack.ai.data.knownCacheHit
 
 sealed interface StreamEvent {
     data class Text(val reasoning: String, val content: String) : StreamEvent
@@ -245,6 +246,7 @@ class DeepSeekClient(
                 // 收到过用量没有、已经生成了多少字：传到一半断了又没收到用量，服务那边多半已经扣了钱，估一笔记上（见下面的 catch）
                 var usageSent = false
                 var generated = 0
+                var compatUsage: StreamEvent.Usage? = null
                 try {
                     response.use { resp ->
                         // ChatGPT 套餐：响应头里要是带了额度信息，记下来给统计页
@@ -296,9 +298,9 @@ class DeepSeekClient(
                             (obj["usage"] as? JsonObject)?.let { u ->
                                 val p = (u["prompt_tokens"] as? JsonPrimitive)?.intOrNull ?: 0
                                 val c = (u["completion_tokens"] as? JsonPrimitive)?.intOrNull ?: 0
-                                if (p > 0) usageSent = true
-                                if (p > 0 && trySendBlocking(StreamEvent.Usage(p, c, cacheHitOf(u), prefix = PrefixPrint.of(ep.model, thinking.effort, messages, tools),
-                                        exactCost = exactCostOf(ep, u))).isFailure) return
+                                // 兼容服务可能在多个分片里报告累计用量，只记最后一份。
+                                if (p > 0) compatUsage = StreamEvent.Usage(p, c, cacheHitOf(u).knownCacheHit(p),
+                                    exactCost = exactCostOf(ep, u))
                             }
                             // 有的服务在最后的用量块里写 "choices": null
                             val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject ?: continue
@@ -333,10 +335,19 @@ class DeepSeekClient(
                         }
                         if (!finished) throw IOException("回答中途断开")
                     }
+                    compatUsage?.let {
+                        val usage = it.copy(prefix = PrefixPrint.of(ep.model, thinking.effort, messages, tools))
+                        if (trySendBlocking(usage).isFailure) return
+                    }
                     close()
                 } catch (e: Exception) {
-                    // 网断了（不是服务报错，也不是用户停下）：已经写了一些字却没收到用量，估一笔
-                    if (e is IOException && !call.isCanceled() && !usageSent && generated > 0) trySendBlocking(estimatedUsage(messages, generated))
+                    val usage = compatUsage
+                    if (usage != null && !call.isCanceled()) {
+                        // 中断时也保留已收到的最后一份，避免实际用量被重试抹掉。
+                        trySendBlocking(usage)
+                    } else if (e is IOException && !call.isCanceled() && !usageSent && generated > 0) {
+                        trySendBlocking(estimatedUsage(messages, generated))
+                    }
                     close(e)
                 }
             }
@@ -417,7 +428,8 @@ class DeepSeekClient(
             val obj = json.parseToJsonElement(text ?: "{}").jsonObject
             (obj["usage"] as? JsonObject)?.let { u ->
                 fun n(k: String) = (u[k] as? JsonPrimitive)?.intOrNull ?: 0
-                onUsage?.invoke(ep, n("prompt_tokens"), cacheHitOf(u), n("completion_tokens"))
+                val prompt = n("prompt_tokens")
+                onUsage?.invoke(ep, prompt, cacheHitOf(u).knownCacheHit(prompt), n("completion_tokens"))
             }
             val msg = ((obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject)?.get("message") as? JsonObject
             msg?.get("content").str().ifBlank { throw ApiException("模型没有返回内容") }
