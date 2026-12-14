@@ -8,6 +8,7 @@ import com.jack.ai.api.ApiException
 import com.jack.ai.chat.Agent
 import com.jack.ai.chat.ContextSlim
 import com.jack.ai.chat.PromptBuilder
+import com.jack.ai.chat.DeepSeekReplay
 import com.jack.ai.chat.StopReport
 import com.jack.ai.tools.ToolHost
 import com.jack.ai.tools.ToolSession
@@ -746,6 +747,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val skills = settings.activeSkills()
         // 思考内容只有 DeepSeek 要求原样发回；其他服务不发，免得不认识这个字段报错
         val thinkingOn = ep.deepseek && thinking.effort != null
+        val replayScope = if (thinkingOn) DeepSeekReplay.scope(ep) else null
         val images = ep.vision
         // 记忆按对话拍快照，聊天中途不变，保住前缀缓存（见 MemorySnapshots）
         val snap = snapshots.get(conv.id, conv.summaryUntilId, System.currentTimeMillis()) {
@@ -766,7 +768,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         var promptInput = PromptBuilder.Input(settings, conv, project, memories, skills, vision = images, sendReasoning = thinkingOn,
             appVersion = reply.appVersion,
             extraUser = extraUser, chatMemory = snap.chatMemory, projectMemory = snap.projectMemory,
-            workMemory = snap.workMemory)
+            workMemory = snap.workMemory, deepSeekReplayScope = replayScope)
         fun buildHistory(withTools: Boolean, flat: Boolean = false): MutableList<JsonObject> =
             PromptBuilder.history(promptInput, if (withTools) toolSet else null, flat)
 
@@ -841,7 +843,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             session.modelName = com.jack.ai.data.modelLabel(model)
             session.unlocked.addAll(unlockedStart)
             val level = thinking
-            val agent = Agent({ msgs, t -> client.stream(ep, msgs, level, settings.temperature, t, avoidUncertainReplay = true) }, sendReasoning = thinkingOn, splitNotes = true)
+            var lastRequestHadTools = false
+            var terminal: kotlinx.serialization.json.JsonObject? = null
+            val agent = Agent({ msgs, t ->
+                lastRequestHadTools = !t.isNullOrEmpty()
+                client.stream(ep, msgs, level, settings.temperature, t, avoidUncertainReplay = true)
+            }, sendReasoning = thinkingOn, splitNotes = true)
             // 插话队列就是这条活队列本身：上一条回答收尾时还没读到的插话，由这一条接着处理（回答结束时没用上的还会重发成新消息）。
             // 这里不能 clear()：上一条回答在收尾、新回答还没开始跑的窗口里，用户发的话会被 send() 当成插话塞进队列，clear 会把它静默丢掉
             val myInterjections = interjectionsOf(convId)
@@ -937,6 +944,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     },
                     onTools = { flush(); checkpointGoal(); checkpointReply(convId, reply.id, "ready") },
                     onRound = { flush() },
+                    onFinish = { end ->
+                        if (replayScope != null && lastRequestHadTools && agent.terminalUnmodified && !agent.truncated) terminal = end
+                    },
                     // 调工具前那句话挪进了进度：马上刷一下界面，不然工具跑得久（下载）时回答里一直挂着这句
                     beforeTools = { flush(); checkpointGoal() },
                     // 带工具的请求被拒（比如旧记录格式接口不认）：先去掉旧的工具调用过程再试，工具照样能用；
@@ -1014,7 +1024,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val ended = System.currentTimeMillis()
                 patchMessage(convId, reply.id) { m ->
                     val interrupted = cancelled && m.replyStage in setOf("request", "tool")
-                    m.copy(content = m.content.trimEnd(), searches = m.searches.map { if (it.pending) it.copy(pending = false) else it },
+                    val shown = m.content.trimEnd()
+                    val exactEnd = if (!cancelled && m.error == null) {
+                        DeepSeekReplay.capture(replayScope, terminal, shown, m.reasoning, m.trail, trimmedDisplay = true)
+                    } else null
+                    m.copy(content = shown, searches = m.searches.map { if (it.pending) it.copy(pending = false) else it },
+                        deepSeekReplayEnd = exactEnd,
                         replyStage = if (m.replyStage == "review" || interrupted) "review" else "",
                         error = if (interrupted) "已停止。上一步可能已执行或计费，请核对后再继续。" else m.error,
                         durationMs = (ended - m.createdAt).coerceAtLeast(0))

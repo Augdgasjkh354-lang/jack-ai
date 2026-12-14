@@ -97,6 +97,18 @@ data class ChatMessage(
     val altIndex: Int = 0,
     /** 非空表示回答仍有待核对的执行边界。旧记录留空，不猜测以前的回答是否中断。 */
     val replyStage: String = "",
+    /** DeepSeek 工具轮的最后一条回复在已有正文、思考中的范围；旧记录没有这个标记。 */
+    val deepSeekReplayEnd: DeepSeekReplayEnd? = null,
+)
+
+/** 只保存重放所需的范围、末尾空白和校验，不再另外存一份正文、思考或凭据。 */
+@Serializable
+data class DeepSeekReplayEnd(
+    val scope: String,
+    val contentStart: Int,
+    val reasoningStart: Int,
+    val trailingWhitespace: String,
+    val fingerprint: String,
 )
 
 /** 当前装的 App 的版本号（每次打包加一）。 */

@@ -7,6 +7,7 @@ import com.jack.ai.KaviApp
 import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.chat.Agent
 import com.jack.ai.chat.ContextSlim
+import com.jack.ai.chat.DeepSeekReplay
 import com.jack.ai.chat.PromptBuilder
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Attachments
@@ -125,6 +126,7 @@ object RemoteChat {
         var offered = toolSet
         val thinking = level
         val thinkingOn = ep.deepseek && thinking.effort != null
+        val replayScope = if (thinkingOn) DeepSeekReplay.scope(ep) else null
         val memories = if (s.memoryEnabled && conv.globalAllowed(project)) store.loadMemories() else emptyList()
         // 时钟和固定的远程渠道说明随用户消息保存；文件、回忆和权限状态只反映当前这一轮。
         val note = if (chat) "" else {
@@ -133,7 +135,8 @@ object RemoteChat {
                 (if (s.remotePhone) "" else "【Remote phone control】Operating other apps on the phone is turned off for remote use.\n")
         }
         val input = PromptBuilder.Input(s, conv, project, memories, skills, vision = ep.vision, sendReasoning = thinkingOn,
-            remoteTurnNote = com.jack.ai.data.Persona.fill(note, s), appVersion = com.jack.ai.data.appVersion(ctx))
+            remoteTurnNote = com.jack.ai.data.Persona.fill(note, s), appVersion = com.jack.ai.data.appVersion(ctx),
+            deepSeekReplayScope = replayScope)
         // 按旧轮次当时的样子重放瘦身后的工具结果（见 ContextSlim.replay）。
         val history = PromptBuilder.history(input, toolSet).also { h -> ContextSlim.replay(h) { Spill.save(wsDir, it) } }
 
@@ -167,8 +170,11 @@ object RemoteChat {
         }
 
         val client2 = DeepSeekClient()
+        var lastRequestHadTools = false
+        var terminal: kotlinx.serialization.json.JsonObject? = null
         val agent = Agent({ msgs, t ->
             checkNextStep()
+            lastRequestHadTools = !t.isNullOrEmpty()
             client2.stream(ep, msgs, thinking, s.temperature, t, avoidUncertainReplay = true)
         }, sendReasoning = thinkingOn, splitNotes = true)
         fun allSteps() = agent.notes.map { it.text } + steps
@@ -204,6 +210,9 @@ object RemoteChat {
                             store.loadSettings().let { !it.remotePhone || !it.phoneApps.containsAll(s.phoneApps) }
                         ) "手机上的远程操作授权已变更，请停止操作。"
                         else replyEngine.execute(ctx, s, session, gate, name, args)
+                    },
+                    onFinish = { end ->
+                        if (replayScope != null && lastRequestHadTools && agent.terminalUnmodified && !agent.truncated) terminal = end
                     },
                     images = { session.takeImages() },
                     retool = { tools(session.unlocked.toSet()).also { offered = it } },
@@ -242,9 +251,12 @@ object RemoteChat {
             runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
                 actualKey?.let(catalog::receipt), deferDelivery = !networkAllowed()) }
             val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
-            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = actualKey ?: model,
-                trail = agent.trail.toList(), files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
-                appVersion = com.jack.ai.data.appVersion(ctx))
+            val reasoning = agent.reasoning.toString()
+            val trail = agent.trail.toList()
+            val exactEnd = if (error == null && !stopped && notices.isEmpty()) DeepSeekReplay.capture(replayScope, terminal, body, reasoning, trail) else null
+            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = reasoning, model = actualKey ?: model,
+                trail = trail, files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
+                appVersion = com.jack.ai.data.appVersion(ctx), deepSeekReplayEnd = exactEnd)
             val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
             saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()))
             // App 里也能看到这一轮

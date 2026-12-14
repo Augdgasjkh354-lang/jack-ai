@@ -100,6 +100,7 @@ object PromptBuilder {
         val imageUrl: (String) -> String? = Attachments::imageDataUrl,
         /** 远程本轮的临时上下文；不进历史，放在本轮正文后，不能当成下一轮的权限或数据。 */
         val remoteTurnNote: String? = null,
+        val deepSeekReplayScope: String? = null,
     )
 
     /**
@@ -144,7 +145,10 @@ object PromptBuilder {
                         else JsonObject(t - "reasoning_content")
                     }
                 }
-                list += buildJsonObject {
+                val exactEnd = if (withTools && !flat && thinkingOn && (m.trail.isEmpty() || usable && trail.size == m.trail.size)) {
+                    input.deepSeekReplayScope?.let { DeepSeekReplay.message(m, it) }
+                } else null
+                list += exactEnd ?: buildJsonObject {
                     put("role", "assistant")
                     put("content", m.content)
                     if (usable && thinkingOn && m.reasoning.isNotEmpty()) put("reasoning_content", m.reasoning)
