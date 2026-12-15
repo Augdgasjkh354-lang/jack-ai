@@ -32,7 +32,24 @@ class ChatGptUsageTest {
         assertNull(ChatGptUsage.windows(5L)[0].percent)
     }
 
+    @Test fun legacyRowsAndConfirmedZeroRetainSeparateCoverage() {
+        val t0 = 1_000_000_000_000L
+        val legacy = ChatGptUsage.decodeHit("$t0,9000,0,21,0.001")!!
+        val confirmed = ChatGptUsage.Hit(t0, 1000, 0, 20)
+        assertNull(legacy.cached)
+        assertEquals(0.001, legacy.usd!!, 0.0)
+        assertEquals(confirmed, ChatGptUsage.decodeHit(ChatGptUsage.encodeHit(confirmed)))
+        ChatGptUsage.record(legacy.input, legacy.cached, legacy.output, now = t0)
+        ChatGptUsage.record(confirmed.input, confirmed.cached, confirmed.output, now = t0)
+        val window = ChatGptUsage.windows(t0).first()
+        assertEquals(10_000L, window.input)
+        assertEquals(1000L, window.knownInput)
+        assertEquals(0L, window.cached)
+    }
+
     @Test fun valueFollowsOfficialApiPrices() {
+        assertEquals(0.0516, GptApiPrice.usd("gpt-6.3-astra", 10_000, 9000, 1000)!!, 1e-9)
+        assertEquals(4.8, GptApiPrice.usd("gpt-6.3-astra", 300_000, 0, 0)!!, 1e-9)
         // GPT-6.1 Sol：10 万输入（6 万命中）、1 万输出 = 4 万×2 + 6 万×0.1 + 1 万×10 = 0.186 美元
         assertEquals(0.186, GptApiPrice.usd("gpt-6.1-sol", 100_000, 60_000, 10_000)!!, 1e-9)
         // 超过 272K 按长上下文价

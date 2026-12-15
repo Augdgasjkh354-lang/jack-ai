@@ -7,6 +7,7 @@ import com.jack.ai.KaviApp
 import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.chat.Agent
 import com.jack.ai.chat.ContextSlim
+import com.jack.ai.chat.DeepSeekReplay
 import com.jack.ai.chat.PromptBuilder
 import com.jack.ai.data.Attachment
 import com.jack.ai.data.Attachments
@@ -111,8 +112,10 @@ object RemoteChat {
                 if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
             }.onFailure { notices += "文件「${f.name}」没取到：${it.message}" }.getOrNull()
         }
-        val user = ChatMessage(id = userId, role = "user", content = m.text, attachments = atts)
-        conv = conv.copy(messages = conv.messages + user, updatedAt = System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        val user = ChatMessage(id = userId, role = "user", content = m.text, attachments = atts,
+            createdAt = now, contextPrefix = turnPrefix(conv, now))
+        conv = conv.copy(messages = conv.messages + user, updatedAt = now)
         saveConv(store, conv)
 
         val skills = s.activeSkills().filter { !chat || it.id == SkillIds.WEB }
@@ -123,20 +126,18 @@ object RemoteChat {
         var offered = toolSet
         val thinking = level
         val thinkingOn = ep.deepseek && thinking.effort != null
+        val replayScope = if (thinkingOn) DeepSeekReplay.scope(ep) else null
         val memories = if (s.memoryEnabled && conv.globalAllowed(project)) store.loadMemories() else emptyList()
-        val note = if (chat) {
-            "【Remote Chat】{user} is on another device. Answer here. If a task needs actions, suggest opening a new Work conversation; do not claim to transfer it.\n"
-        } else {
+        // 时钟和固定的远程渠道说明随用户消息保存；文件、回忆和权限状态只反映当前这一轮。
+        val note = if (chat) "" else {
             runCatching { ContextNote.build(ctx, store, conv, skills.map { it.id }.toSet()) }.getOrDefault("") +
                 (if (s.memoryEnabled) runCatching { com.jack.ai.data.memory.DeepRecall.note(ctx, s, m.text, s.spaceOf(conv)) }.getOrDefault("") else "") +
-                "【Remote】{user} is asking from another device (iPhone or computer) through the Kavi remote site, not on this phone. " +
-                "Files you create are sent to that device. Anything that needs confirmation is asked on that device." +
-                (if (conv.work) " Ask questions in text. Do not promise automatic resumption or local goal tracking." else "") +
-                (if (s.remotePhone) "" else " Operating other apps on the phone is turned off for remote use.") + "\n"
+                (if (s.remotePhone) "" else "【Remote phone control】Operating other apps on the phone is turned off for remote use.\n")
         }
         val input = PromptBuilder.Input(s, conv, project, memories, skills, vision = ep.vision, sendReasoning = thinkingOn,
-            contextNote = com.jack.ai.data.Persona.fill(note, s), appVersion = com.jack.ai.data.appVersion(ctx))
-        // 按当初一轮轮瘦身的样子重放一遍（和手机上的对话一样，见 ContextSlim.replay），追问时缓存照样命中
+            remoteTurnNote = com.jack.ai.data.Persona.fill(note, s), appVersion = com.jack.ai.data.appVersion(ctx),
+            deepSeekReplayScope = replayScope)
+        // 按旧轮次当时的样子重放瘦身后的工具结果（见 ContextSlim.replay）。
         val history = PromptBuilder.history(input, toolSet).also { h -> ContextSlim.replay(h) { Spill.save(wsDir, it) } }
 
         val session = ToolSession(host, s, conv, project, skills, object : ToolUi {
@@ -169,8 +170,11 @@ object RemoteChat {
         }
 
         val client2 = DeepSeekClient()
+        var lastRequestHadTools = false
+        var terminal: kotlinx.serialization.json.JsonObject? = null
         val agent = Agent({ msgs, t ->
             checkNextStep()
+            lastRequestHadTools = !t.isNullOrEmpty()
             client2.stream(ep, msgs, thinking, s.temperature, t, avoidUncertainReplay = true)
         }, sendReasoning = thinkingOn, splitNotes = true)
         fun allSteps() = agent.notes.map { it.text } + steps
@@ -207,13 +211,17 @@ object RemoteChat {
                         ) "手机上的远程操作授权已变更，请停止操作。"
                         else replyEngine.execute(ctx, s, session, gate, name, args)
                     },
+                    onFinish = { end ->
+                        if (replayScope != null && lastRequestHadTools && agent.terminalUnmodified && !agent.truncated) terminal = end
+                    },
                     images = { session.takeImages() },
                     retool = { tools(session.unlocked.toSet()).also { offered = it } },
                     // 长任务压掉旧的大段工具结果（全文存进对话文件夹，要细看读回来）
                     slim = { msgs -> ContextSlim.slim(msgs) { Spill.save(wsDir, it) } },
                     onUsage = { ev ->
                         actualKey = (ev.endpoint ?: ep).key
-                        store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens, label = "远程", exact = ev.exactCost)
+                        store.addUsage(ev.endpoint ?: ep, ev.promptTokens, ev.cacheHit, ev.completionTokens,
+                            label = "远程", prefix = ev.prefix.orEmpty(), exact = ev.exactCost, sessionKey = convId)
                             ?.let(gate::add)
                     },
                     avoidUncertainReplay = true,
@@ -243,9 +251,12 @@ object RemoteChat {
             runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
                 actualKey?.let(catalog::receipt), deferDelivery = !networkAllowed()) }
             val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
-            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = agent.reasoning.toString(), model = actualKey ?: model,
-                trail = agent.trail.toList(), files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
-                appVersion = com.jack.ai.data.appVersion(ctx))
+            val reasoning = agent.reasoning.toString()
+            val trail = agent.trail.toList()
+            val exactEnd = if (error == null && !stopped && notices.isEmpty()) DeepSeekReplay.capture(replayScope, terminal, body, reasoning, trail) else null
+            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = reasoning, model = actualKey ?: model,
+                trail = trail, files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
+                appVersion = com.jack.ai.data.appVersion(ctx), deepSeekReplayEnd = exactEnd)
             val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
             saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()))
             // App 里也能看到这一轮
@@ -256,6 +267,15 @@ object RemoteChat {
                 if (com.jack.ai.MainActivity.visible) (ctx.applicationContext as KaviApp).chatViewModel.mergeInbox()
             }
         }
+    }
+
+    /** 只持久化不随授权、设置或文件变化的渠道信息。旧记录不补写。 */
+    internal fun turnPrefix(conv: Conversation, now: Long): String = PromptBuilder.timeNote(now) + if (conv.isChat()) {
+        "【Remote Chat】The user is on another device. Answer here. If a task needs actions, suggest opening a new Work conversation; do not claim to transfer it.\n"
+    } else {
+        "【Remote】The user is asking from another device (iPhone or computer) through the Kavi remote site, not on this phone. " +
+            "Files you create are sent to that device. Anything that needs confirmation is asked on that device." +
+            (if (conv.work) " Ask questions in text. Do not promise automatic resumption or local goal tracking." else "") + "\n"
     }
 
     private fun RemoteFile.isImage() = type.startsWith("image/") || Regex("\\.(png|jpe?g|gif|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)

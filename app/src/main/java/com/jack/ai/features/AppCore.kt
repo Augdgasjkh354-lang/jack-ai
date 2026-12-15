@@ -5,6 +5,7 @@ import com.jack.ai.AskWidget
 import com.jack.ai.KaviApp
 import com.jack.ai.RemoteService
 import com.jack.ai.UiState
+import com.jack.ai.data.knownCacheHit
 import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Endpoint
@@ -158,14 +159,15 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
         pendingSpend.incrementAndGet()
         scope.launch(Dispatchers.IO) {
             val title = state.value.conversations.firstOrNull { it.id == convId }?.title.orEmpty()
-            val cost = store.addUsage(ep, prompt, hit, completion, label = "对话「${title.take(12)}」" + (if (tag.isNotEmpty()) " · $tag" else ""), prefix = prefix.orEmpty(), exact = exact)
+            val cost = store.addUsage(ep, prompt, hit, completion, label = "对话「${title.take(12)}」" + (if (tag.isNotEmpty()) " · $tag" else ""), prefix = prefix.orEmpty(), exact = exact, sessionKey = "local:$convId")
             updateConvQuiet(convId) {
                 it.copy(
                     spentTokens = it.spentTokens + prompt + completion,
                     requests = it.requests + 1,
                     spentPrompt = it.spentPrompt + prompt,
-                    spentHit = it.spentHit + (hit ?: 0),
+                    spentHit = it.spentHit + (hit.knownCacheHit(prompt) ?: 0),
                     spentCompletion = it.spentCompletion + completion,
+                    cacheSample = it.cacheSample.add(prompt, hit),
                     spentCost = it.spentCost + (cost ?: 0.0),
                     unpriced = it.unpriced || cost == null,
                 )

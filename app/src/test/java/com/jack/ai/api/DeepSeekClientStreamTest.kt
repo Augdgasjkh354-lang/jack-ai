@@ -76,6 +76,26 @@ class DeepSeekClientStreamTest {
         )
     }
 
+    @Test
+    fun cumulativeUsageIsRecordedOnceAndUsesTheFinalSnapshot() {
+        val events = collect(
+            """
+            data: {"choices":[{"delta":{"content":"你好"}}],"usage":{"prompt_tokens":1000,"completion_tokens":1,"prompt_cache_hit_tokens":500}}
+
+            data: {"choices":[{"finish_reason":"stop","delta":{}}]}
+
+            data: {"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":900}}}
+
+            data: [DONE]
+
+            """.trimIndent(),
+        )
+        val usage = events.filterIsInstance<StreamEvent.Usage>().single()
+        assertEquals(1000, usage.promptTokens)
+        assertEquals(2, usage.completionTokens)
+        assertEquals(900, usage.cacheHit)
+    }
+
     /** 服务器发了半句就没动静、连接也不断：到点自己断开报错，不干等。 */
     @Test(timeout = 10_000)
     fun stalledMidStreamFailsFast() {

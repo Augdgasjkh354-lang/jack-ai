@@ -37,6 +37,9 @@ class Agent(
     /** 最后一轮是不是写到长度上限被截断了。 */
     var truncated = false
         private set
+    /** onFinish 是否保留了模型原样输出（没有把误写成正文的工具调用改成提醒）。 */
+    internal var terminalUnmodified = false
+        private set
 
     /**
      * 第一轮还没出字就被接口拒绝（400）时怎么补救：返回换过的消息和工具，返回 null 就不补救、直接报错。
@@ -96,6 +99,7 @@ class Agent(
         /** 计费请求无法确认结果时，不因断流或切网重新提交。 */
         avoidUncertainReplay: Boolean = false,
     ) {
+        terminalUnmodified = false
         // 补过图片的消息位置：新图来了就把旧的换成一句话，免得每轮都重发
         val imageAt = mutableListOf<Int>()
         var currentTools = tools
@@ -224,6 +228,7 @@ class Agent(
                 }
                 val nudge = if (currentTools != null) beforeFinish?.invoke(content.toString()) else null
                 if (nudge == null) {
+                    terminalUnmodified = leaked == null
                     onFinish(buildJsonObject {
                         put("role", "assistant"); put("content", roundContent.toString())
                         if (sendReasoning && roundReasoning.isNotEmpty()) put("reasoning_content", roundReasoning.toString())

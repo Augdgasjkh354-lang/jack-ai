@@ -97,6 +97,18 @@ data class ChatMessage(
     val altIndex: Int = 0,
     /** 非空表示回答仍有待核对的执行边界。旧记录留空，不猜测以前的回答是否中断。 */
     val replyStage: String = "",
+    /** DeepSeek 工具轮的最后一条回复在已有正文、思考中的范围；旧记录没有这个标记。 */
+    val deepSeekReplayEnd: DeepSeekReplayEnd? = null,
+)
+
+/** 只保存重放所需的范围、末尾空白和校验，不再另外存一份正文、思考或凭据。 */
+@Serializable
+data class DeepSeekReplayEnd(
+    val scope: String,
+    val contentStart: Int,
+    val reasoningStart: Int,
+    val trailingWhitespace: String,
+    val fingerprint: String,
 )
 
 /** 当前装的 App 的版本号（每次打包加一）。 */
@@ -182,6 +194,8 @@ data class Conversation(
     val memReviewedAt: Long = 0,
     /** 远程对话首次指定的模式；null 是旧版远程或本机对话。 */
     val remoteMode: String? = null,
+    /** 只累计新版可确认覆盖范围的输入与命中。旧版的 spentHit 仍保留。 */
+    val cacheSample: CacheSample = CacheSample(),
 )
 
 /** 项目：一组对话共享同一份说明和资料。 */
@@ -770,7 +784,20 @@ data class ToolStat(val name: String, val calls: Int = 0, val failures: Int = 0)
 @Serializable
 data class ToolError(val at: Long, val name: String, val args: String, val result: String, val rejected: Boolean = false)
 
-/** 最近的一次请求：用量页列出来，看缓存有没有命中。hit 为 null 表示服务没返回命中数。 */
+/** 可确认命中的输入子集。旧统计没有覆盖范围，不能从总输入反推。 */
+@Serializable
+data class CacheSample(val input: Long = 0, val hit: Long = 0) {
+    operator fun plus(other: CacheSample) = CacheSample(input + other.input, hit + other.hit)
+
+    fun add(prompt: Int, cached: Int?): CacheSample {
+        val n = cached.knownCacheHit(prompt) ?: return this
+        return CacheSample(input + prompt, hit + n)
+    }
+}
+
+internal fun Int?.knownCacheHit(input: Int): Int? = this?.takeIf { input > 0 && it in 0..input }
+
+/** 最近的一次请求：命中数缺失时 hit 为 null，明确为零则保留。 */
 @Serializable
 data class UsageRecord(
     val at: Long,
@@ -782,7 +809,13 @@ data class UsageRecord(
     val cost: Double? = null,
     /** 请求开头的指纹（PrefixPrint），旧记录没有。 */
     val prefix: String = "",
-)
+    /** 本地会话摘要，不以标题、正文或账号归组。 */
+    val session: String? = null,
+    /** 旧版的零可能只是接口没返回字段。 */
+    val reported: Boolean = false,
+) {
+    val reportedHit: Int? get() = hit.knownCacheHit(prompt)?.takeIf { reported || it > 0 }
+}
 
 /** 每天每个模型用了多少 token。 */
 @Serializable
@@ -800,6 +833,7 @@ data class UsageDay(
     val unpriced: Int = 0,
     /** 服务有没有返回缓存命中数。 */
     val hitKnown: Boolean = false,
+    val cacheSample: CacheSample = CacheSample(),
 )
 
 /** 这一天这个模型花了多少钱（元）；完全不知道价格时返回 null。 */

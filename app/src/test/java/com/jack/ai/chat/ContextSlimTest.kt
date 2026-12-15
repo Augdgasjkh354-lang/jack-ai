@@ -1,5 +1,6 @@
 package com.jack.ai.chat
 
+import com.jack.ai.data.Spill
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
@@ -60,6 +61,36 @@ class ContextSlimTest {
         assertTrue(content(m[0]).startsWith(ContextSlim.STUB))
         assertTrue("压狠了也要留着全文在哪个文件", "网页-1.txt" in content(m[0]))
         assertEquals("最近几条模型正要用，原样留着", recent, m.takeLast(ContextSlim.KEEP_RECENT).map { content(it) })
+    }
+
+    @Test
+    fun evaluatePreviewBeforeLongReadEntersHistoryWithoutLosingTheOriginal() {
+        // 仅对照候选形态；现有入口仍先发送原文，不在这里改变工具行为。
+        val raw = List(7) { i ->
+            "测试材料 $i\n" + "段落。\n".repeat(1930) +
+                "依据： https://example.com/evidence-$i \n" + "正文。".repeat(400) + "结论 $i"
+        }
+        val before = raw.dropLast(1).map(::tool)
+        assertTrue(before.sumOf { content(it).length } <= ContextSlim.BUDGET)
+        val current = raw.map(::tool).toMutableList()
+        assertTrue(current.sumOf { content(it).length } > ContextSlim.BUDGET)
+        assertEquals(1, ContextSlim.slim(current))
+        assertTrue(before.first() != current.first())
+
+        val dir = kotlin.io.path.createTempDirectory("kavi-tool-result").toFile()
+        try {
+            val previews = raw.mapIndexed { i, text ->
+                val ref = checkNotNull(Spill.save(dir, text))
+                val preview = ContextSlim.shrink(text, ref)
+                assertEquals(text, Spill.file(dir, ref)?.readText())
+                assertTrue("中间证据链接还在", "https://example.com/evidence-$i" in preview)
+                assertTrue(preview.length < 2_000)
+                tool(preview)
+            }.toMutableList()
+            val prior = previews.dropLast(1)
+            assertEquals(0, ContextSlim.slim(previews))
+            assertEquals(prior, previews.take(prior.size))
+        } finally { dir.deleteRecursively() }
     }
 
     @Test

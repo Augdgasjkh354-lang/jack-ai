@@ -1,5 +1,6 @@
 package com.jack.ai.api
 
+import com.jack.ai.data.knownCacheHit
 import com.jack.ai.data.Endpoint
 import com.jack.ai.data.ThinkLevel
 import kotlinx.serialization.json.Json
@@ -62,7 +63,8 @@ private val json = Json { ignoreUnknownKeys = true }
 
 private fun JsonElement?.obj(): JsonObject? = this as? JsonObject
 private fun JsonElement?.arr(): JsonArray? = this as? JsonArray
-private fun JsonElement?.int(): Int = (this as? JsonPrimitive)?.intOrNull ?: 0
+private fun JsonElement?.optionalInt(): Int? = (this as? JsonPrimitive)?.intOrNull
+private fun JsonElement?.int(): Int = optionalInt() ?: 0
 
 /** OpenAI 格式的 content（字符串、分段数组或 null）拆成文字和图片。 */
 private sealed interface Part {
@@ -248,7 +250,7 @@ internal object AnthropicApi {
         override var finished = false
         override var sawData = false
         private var input = 0
-        private var cacheRead = 0
+        private var cacheRead: Int? = null
         private var cacheWrite = 0
         private var output = 0
         private var sawToolUse = false
@@ -294,7 +296,8 @@ internal object AnthropicApi {
                     usage(o["usage"].obj())
                     val reason = o["delta"].obj()?.get("stop_reason").str()
                     val events = mutableListOf<StreamEvent>()
-                    if (input + cacheRead + cacheWrite > 0) events += StreamEvent.Usage(input + cacheRead + cacheWrite, output, cacheRead)
+                    val prompt = input + (cacheRead ?: 0) + cacheWrite
+                    if (reason.isNotEmpty() && prompt > 0) events += StreamEvent.Usage(prompt, output, cacheRead.knownCacheHit(prompt))
                     if (reason.isNotEmpty()) events += StreamEvent.Finish(when (reason) {
                         "end_turn", "stop_sequence" -> "stop"
                         "max_tokens", "model_context_window_exceeded" -> "length"
@@ -312,7 +315,7 @@ internal object AnthropicApi {
         private fun usage(u: JsonObject?) {
             if (u == null) return
             u["input_tokens"].int().takeIf { it > 0 }?.let { input = it }
-            u["cache_read_input_tokens"].int().takeIf { it > 0 }?.let { cacheRead = it }
+            u["cache_read_input_tokens"].optionalInt()?.let { cacheRead = it.takeIf { n -> n >= 0 } }
             u["cache_creation_input_tokens"].int().takeIf { it > 0 }?.let { cacheWrite = it }
             u["output_tokens"].int().takeIf { it > 0 }?.let { output = it }
         }
@@ -462,8 +465,9 @@ internal object GeminiApi {
                 throw ApiException("Gemini 拒绝回答这次请求（$it）", serviceCode = it)
             }
             o["usageMetadata"].obj()?.let { u ->
-                usage = StreamEvent.Usage(u["promptTokenCount"].int(), u["candidatesTokenCount"].int() + u["thoughtsTokenCount"].int(),
-                    u["cachedContentTokenCount"].int())
+                val prompt = u["promptTokenCount"].int()
+                usage = StreamEvent.Usage(prompt, u["candidatesTokenCount"].int() + u["thoughtsTokenCount"].int(),
+                    u["cachedContentTokenCount"].optionalInt().knownCacheHit(prompt))
             }
             val events = mutableListOf<StreamEvent>()
             val cand = o["candidates"].arr()?.firstOrNull().obj() ?: return events
@@ -534,50 +538,16 @@ internal object ResponsesApi {
     /** 服务端不认加密思考（include / encrypted_content）：这次进程里不再要、也不再带回去。 */
     @Volatile var noEncrypted = false
 
-    /**
-     * 接续检查：上一次请求发出去的（开头 + 每一项的哈希）。这一次的开头一样、而且原样以上一次的所有项开头，
-     * 才算「接得上」；接得上还没命中，就是 ChatGPT 那边的事（缓存还没写好、分到了别的服务器）。
-     * 结论记在 [lastVerdict]，回答结束时随用量一起记下来，统计页据此说明为什么没命中。
-     */
-    private var lastHead = 0
-    private var lastModel = ""
-    private var lastItems: List<Int> = emptyList()
-    @Volatile var lastVerdict: String = ""
-
-    /** 这一次和上一次比：gpt:first（新对话）/ gpt:ok（接得上）/ gpt:head（工具、系统提示、模型或思考强度变了）/ gpt:edit:第几项:共几项。 */
-    internal fun verdict(head: Int, items: List<Int>, model: String = ""): String = synchronized(this) {
-        val prev = lastItems
-        val v = when {
-            prev.isEmpty() || items.isEmpty() || prev.first() != items.first() -> "gpt:first"
-            model.isNotEmpty() && lastModel.isNotEmpty() && model != lastModel -> "gpt:model"
-            head != lastHead -> "gpt:head"
-            items.size < prev.size -> "gpt:edit:${items.size + 1}:${prev.size}"
-            else -> prev.indices.firstOrNull { prev[it] != items[it] }?.let { "gpt:edit:${it + 1}:${prev.size}" } ?: "gpt:ok"
-        }
-        lastHead = head; lastItems = items; lastModel = model
-        v
-    }
-
     /** 服务端不认 prompt_cache_key：这次进程里不再发。 */
     @Volatile var noCacheKey = false
 
-    /**
-     * 缓存的路由键，一个对话一个：系统提示（前 4000 字）加对话的第一项。同一个对话每一步都一样，
-     * 不同对话、子 agent、后台调用（第一项不同）各用各的。
-     *
-     * 以前整个 App 共用一个（只看系统提示）：OpenAI 文档说一个键每分钟大约 15 次，超了就分到别的机器；
-     * 子 agent、后台调用一起跑时很容易超。Codex 也是一个对话一个键（它用对话 id）。
-     */
+    /** 基于请求开头的一致性提示，不作为会话身份，也不代表服务端命中。 */
     fun cacheKey(instructions: String, first: String = ""): String {
         val md = java.security.MessageDigest.getInstance("SHA-1").digest((instructions.take(4000) + "\u0000" + first).toByteArray())
         return "kavi-" + md.take(8).joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * ChatGPT 套餐这条线按请求头 session-id 决定请求落到哪台机器（Codex 源码 client.rs 的注释原话：
-     * 「ChatGPT derives cache affinity from the Responses session-id header」），只在请求体里放 prompt_cache_key 基本不管用。
-     * 别人实测：不带几乎不命中，带上九成五以上（OpenHands #6363、clodex #324）。值和 prompt_cache_key 一样。
-     */
+    /** 传输分组使用的请求头；实际命中只看服务返回的用量。 */
     const val SESSION_HEADER = "session-id"
 
     /** 请求方：OpenAI 文档说接入方的名字会当作 originator（Codex 发的是它自己的名字）。 */
@@ -628,11 +598,6 @@ internal object ResponsesApi {
                 put("summary", "auto")
             }
         }
-        // 开头：模型、思考、工具、系统提示；每一项：input 里系统提示后面的（第一项是对话的第一条消息，用来认是不是同一个对话）
-        val sent = body["input"].arr().orEmpty()
-        val items = sent.drop(if (instructions.isNotBlank() && !useInstructions) 1 else 0).map { it.toString().hashCode() }
-        val head = listOf(ep.model, body["reasoning"].toString(), body["tools"].toString(), instructions).hashCode()
-        lastVerdict = verdict(head, items, ep.model)
         val headers = mapOf("Authorization" to "Bearer $token", SESSION_HEADER to session, "originator" to ORIGINATOR)
         return NativeRequest(ep.baseUrl.trimEnd('/') + "/responses", headers, body.toString())
     }
@@ -774,11 +739,11 @@ internal object ResponsesApi {
 
         private fun usage(u: JsonObject?): StreamEvent.Usage? {
             val input = u?.get("input_tokens").int().takeIf { it > 0 } ?: return null
-            val cached = u?.get("input_tokens_details").obj()?.get("cached_tokens").int() ?: 0
+            val cached = u?.get("input_tokens_details").obj()?.get("cached_tokens").optionalInt().knownCacheHit(input)
             val output = u?.get("output_tokens").int() ?: 0
             // 统计页的「ChatGPT 套餐」：Kavi 自己记花了多少（OpenAI 不给查剩余额度）
             com.jack.ai.data.integrations.ChatGptUsage.record(input, cached, output, model)
-            return StreamEvent.Usage(input, output, cached, prefix = lastVerdict.ifEmpty { null })
+            return StreamEvent.Usage(input, output, cached)
         }
     }
 
