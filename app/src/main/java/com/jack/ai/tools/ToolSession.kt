@@ -7,6 +7,8 @@ import android.app.Application
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import com.jack.ai.api.ApiException
+import com.jack.ai.api.StudioImages
+import com.jack.ai.data.AppStudio
 import com.jack.ai.api.TavilyClient
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Flashcard
@@ -147,7 +149,11 @@ class ToolSession(
     val images = java.util.concurrent.CopyOnWriteArrayList<String>()
     fun takeImages(): List<String> = images.toList().also { images.clear() }
 
-    internal val studioImages = com.jack.ai.api.StudioImages()
+    internal val studioImages = StudioImages {
+        if (!interactive || remote) null else AppStudio.bound(app, conv.id)?.let {
+            StudioImages.Draft(it.entry, it.revision)
+        }
+    }
     internal fun studioImageBlockReason(): String? =
         if (!interactive || remote) "只允许在本机工作室专属对话中向模型返回截图。" else studioImages.blockReason()
 
@@ -157,9 +163,9 @@ class ToolSession(
         return listOfNotNull(ep.model, host).joinToString(" · ")
     }
 
-    internal fun queueStudioImages(label: String, urls: List<String>) {
+    internal fun queueStudioImages(label: String, urls: List<String>, studio: AppStudio, revision: String) {
         studioImageBlockReason()?.let { error(it) }
-        studioImages.queue(label, urls)
+        studioImages.queue(label, urls, StudioImages.Draft(studio.entry, revision))
         sawExternal = true
         scanResult = true
     }

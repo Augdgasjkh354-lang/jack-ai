@@ -127,15 +127,16 @@ class DeepSeekClient(
         avoidUncertainReplay: Boolean = false,
         studio: StudioImages? = null,
     ): Flow<StreamEvent> {
-        val screenshots = studio?.take(messages)
-        if (ep.fallbacks.isEmpty() && screenshots == null) {
+        if (ep.fallbacks.isEmpty() && studio?.hasPending() != true) {
             studio?.caller = ep
             return streamOne(ep, messages, thinking, temperature, tools, avoidUncertainReplay = avoidUncertainReplay)
         }
         return kotlinx.coroutines.flow.flow {
             // 只有本次请求的临时副本带图。固定到发起截图的模型，即使备用模型顺序已变也不转发。
-            val input = screenshots?.second ?: messages
-            val order = screenshots?.let { listOf(it.first) } ?: Failover.order(ep)
+            val delivery = studio?.take(messages)
+            val input = delivery?.second ?: messages
+            val screenshots = delivery?.first
+            val order = screenshots?.let { listOf(it) } ?: Failover.order(ep)
             for ((i, cand) in order.withIndex()) {
                 var started = false
                 try {

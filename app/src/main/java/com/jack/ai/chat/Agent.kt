@@ -304,8 +304,15 @@ class Agent(
                     put("content", result)
                 }
                 messages += toolMsg
-                if (c.name == "app_studio") studio?.bind(messages.lastIndex, c.id)
                 trail += toolMsg.toString()
+                if (c.name == "app_studio" && studio != null) {
+                    val index = messages.lastIndex
+                    val record = trail.lastIndex
+                    studio.bind(index, c.id) { stale ->
+                        messages[index] = stale
+                        trail[record] = stale.toString()
+                    }
+                }
                 onTools()
             }
             val shots = images()

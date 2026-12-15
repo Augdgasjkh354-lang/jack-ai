@@ -4,6 +4,7 @@ import com.jack.ai.chat.Agent
 import com.jack.ai.data.Endpoint
 import com.jack.ai.data.SkillTools
 import com.jack.ai.data.ThinkLevel
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.MockResponse
@@ -12,6 +13,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class StudioImagesTest {
+    private val draft = StudioImages.Draft(java.io.File("app/web/index.html"), "v1")
     private val png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     private val url = "data:image/png;base64,$png"
     private val frames = listOf("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mP4z8AAAAMBAQD3A0FDAAAAAElFTkSuQmCC", url)
@@ -27,13 +29,13 @@ class StudioImagesTest {
             site.enqueue(call("text"))
             site.enqueue(MockResponse().setBody("data: [DONE]\n\n"))
             val ep = Endpoint(site.url("/").toString(), "test", "deepseek-flash", true, true, true)
-            val shots = StudioImages()
+            val shots = StudioImages { draft }
             val client = DeepSeekClient()
             val history = mutableListOf(parse("""{"role":"user","content":"检查草稿"}"""))
             val agent = Agent({ msgs, t -> client.stream(ep, msgs, ThinkLevel.OFF, 1f, t, true, shots) })
             var checks = 0
             agent.run(history, tools, { 3 }, { _, _ ->
-                if (checks++ == 0) shots.queue("自动横屏", frames)
+                if (checks++ == 0) shots.queue("自动横屏", frames, draft)
                 "检查通过"
             }, onTools = { assertFalse(history.toString().contains(png)) }, studio = shots)
             assertEquals(2, checks)
@@ -49,16 +51,76 @@ class StudioImagesTest {
         }
     }
 
+    @Test(timeout = 15000) fun sameBatchEditDropsOldTrialAndTestButDeliversNewCheck() = runBlocking {
+        MockWebServer().use { site ->
+            site.enqueue(MockResponse().setBody("data: [DONE]\n\n"))
+            val ep = Endpoint(site.url("/").toString(), "test", "vision", true, true, true)
+            var current = draft
+            val shots = StudioImages { current }.apply { caller = ep }
+            val client = DeepSeekClient()
+            val agent = Agent({ msgs, t ->
+                if (msgs.isEmpty()) flowOf(
+                    StreamEvent.ToolCall(0, "trial", "app_studio", """{"action":"check","source":"trial"}"""),
+                    StreamEvent.ToolCall(1, "before", "app_studio", """{"action":"check","screenshot":true}"""),
+                    StreamEvent.ToolCall(2, "edit", "app_studio", """{"action":"replace"}"""),
+                    StreamEvent.ToolCall(3, "after", "app_studio", """{"action":"check","screenshot":true}"""),
+                ) else client.stream(ep, msgs, ThinkLevel.OFF, 1f, t, true, shots)
+            })
+            val history = mutableListOf<JsonObject>()
+            agent.run(history, tools, { 3 }, { _, args ->
+                if (parse(args)["action"].str() == "replace") current = draft.copy(revision = "v2")
+                else shots.queue(parse(args)["source"].str(), listOf(if (current == draft) url else frames.first()), current)
+                "完成"
+            }, studio = shots)
+            val wire = parse(site.takeRequest().body.readUtf8()).getValue("messages").jsonArray.map { it.jsonObject }
+            assertFalse(wire.toString().contains(png))
+            for (i in 1..2) {
+                assertTrue(wire[i]["content"].str().contains("截图未发送"))
+                assertEquals(wire[i], history[i])
+                assertEquals(wire[i], parse(agent.trail[i]))
+            }
+            assertEquals("完成", wire[3]["content"].str())
+            assertEquals("after", wire.last()["tool_call_id"].str())
+            assertTrue(wire.last().toString().contains("拍摄时草稿 #"))
+            assertEquals(frames.first(), wire.last().getValue("content").jsonArray.last().jsonObject.getValue("image_url").jsonObject["url"].str())
+            assertFalse(history.toString().contains("base64") || agent.trail.toString().contains("base64"))
+            assertFalse(shots.hasPending())
+        }
+    }
+
     private val transcript = listOf(
         parse("""{"role":"user","content":"看图"}"""),
         parse("""{"role":"assistant","tool_calls":[{"id":"visual","function":{"name":"app_studio","arguments":"{}"}}]}"""),
         parse("""{"role":"tool","tool_call_id":"visual","content":"检查通过"}"""),
     )
-    private fun captured(ep: Endpoint): List<JsonObject> = StudioImages().apply {
-        caller = ep
-        queue("自动横屏", frames)
-        bind(transcript.lastIndex, "visual")
-    }.take(transcript)!!.second
+    @Test(timeout = 15000) fun recheckBindingOnCollectionEvenWhenRevisionLooksIdentical() = runBlocking {
+        MockWebServer().use { site ->
+            site.enqueue(MockResponse().setBody("data: [DONE]\n\n"))
+            val ep = Endpoint(site.url("/").toString(), "test", "vision", false, true, true)
+            var current = draft
+            val shots = StudioImages { current }.apply {
+                caller = ep
+                queue("试用", frames, draft)
+                bind(transcript.lastIndex, "visual")
+            }
+            val request = DeepSeekClient().stream(ep, transcript, ThinkLevel.OFF, 1f, tools, true, shots)
+            current = draft.copy(entry = java.io.File("another/web/index.html"))
+            request.collect {}
+            val wire = parse(site.takeRequest().body.readUtf8()).getValue("messages").jsonArray
+            assertEquals(transcript.size, wire.size)
+            assertTrue(wire.last().jsonObject["content"].str().contains("重新授权"))
+            assertFalse(wire.toString().contains("base64"))
+            assertNull(shots.take(transcript))
+        }
+    }
+
+    private fun captured(ep: Endpoint): List<JsonObject> = runBlocking {
+        StudioImages { draft }.apply {
+            caller = ep
+            queue("自动横屏", frames, draft)
+            bind(transcript.lastIndex, "visual")
+        }.take(transcript)!!.second
+    }
 
     @Test fun nativeConvertersAttachStudioFramesOnlyAndPreserveOldToolContracts() {
         val ep = Endpoint("https://api.anthropic.com", "fake", "claude-opus-5", false, true, true)
@@ -98,17 +160,17 @@ class StudioImagesTest {
         assertTrue("fallbacks" in parse(AnthropicApi.request(ep, legacy, ThinkLevel.OFF, tools, true).body))
     }
 
-    @Test fun changingActionsCannotResetTheAnswerFrameBudget() {
-        val shots = StudioImages().apply { caller = Endpoint("https://invalid", "test", "vision", true, true, true) }
-        assertThrows(IllegalArgumentException::class.java) { shots.queue("过多", List(5) { url }) }
+    @Test fun changingActionsCannotResetTheAnswerFrameBudget() = runBlocking<Unit> {
+        val shots = StudioImages { draft }.apply { caller = Endpoint("https://invalid", "test", "vision", true, true, true) }
+        assertThrows(IllegalArgumentException::class.java) { shots.queue("过多", List(5) { url }, draft) }
         repeat(8) { i ->
-            shots.queue("不同参数 $i", List(4) { url })
+            shots.queue("不同参数 $i", List(4) { url }, draft)
             shots.bind(transcript.lastIndex, "visual")
             assertNotNull(shots.take(transcript))
             assertNull(shots.take(transcript))
         }
         assertNotNull(shots.blockReason())
-        assertThrows(IllegalStateException::class.java) { shots.queue("超限", listOf(url)) }
+        assertThrows(IllegalStateException::class.java) { shots.queue("超限", listOf(url), draft) }
     }
 
     @Test(timeout = 15000) fun interruptedImageResponseNeverRetriesWithoutTheFrame() = runBlocking {
@@ -118,12 +180,12 @@ class StudioImagesTest {
             site.enqueue(MockResponse().setBody("data: {\"choices\":[{\"delta\":{\"content\":\"收到\"}}]}\n\n"))
             site.enqueue(MockResponse().setBody("data: [DONE]\n\n"))
             val ep = Endpoint(site.url("/").toString(), "fake", "vision", true, true, true)
-            val shots = StudioImages()
+            val shots = StudioImages { draft }
             val client = DeepSeekClient()
             val agent = Agent({ msgs, t -> client.stream(ep, msgs, ThinkLevel.OFF, 1f, t, guard, shots) })
             val failure = runCatching {
                 agent.run(mutableListOf(), tools, { 3 }, { _, _ ->
-                    shots.queue("试用", listOf(url))
+                    shots.queue("试用", listOf(url), draft)
                     "试用画面"
                 }, studio = shots, avoidUncertainReplay = guard)
             }.exceptionOrNull()
@@ -143,16 +205,16 @@ class StudioImagesTest {
             site.enqueue(MockResponse().setResponseCode(429).setBody("""{"error":{"message":"$url"}}"""))
             val fallback = Endpoint(site.url("/").toString(), "test", "visual-model", false, true, false)
             val ep = fallback.copy(model = "text-model", key = "text", vision = false, fallbacks = listOf(fallback))
-            val shots = StudioImages()
+            val shots = StudioImages { draft }
             assertNotNull(shots.blockReason())
             shots.caller = ep
-            assertThrows(IllegalStateException::class.java) { shots.queue("试用", listOf(url)) }
+            assertThrows(IllegalStateException::class.java) { shots.queue("试用", listOf(url), draft) }
             val client = DeepSeekClient()
             val agent = Agent({ msgs, t -> client.stream(ep, msgs, ThinkLevel.OFF, 1f, t, true, shots) })
             val failure = runCatching {
                 agent.run(mutableListOf(), tools, { 3 }, { _, _ ->
                     assertEquals(fallback, shots.caller)
-                    shots.queue("试用", listOf(url))
+                    shots.queue("试用", listOf(url), draft)
                     Failover.succeeded(ep, ep) // 下一次普通请求将走主模型
                     "试用画面"
                 }, studio = shots, avoidUncertainReplay = true)

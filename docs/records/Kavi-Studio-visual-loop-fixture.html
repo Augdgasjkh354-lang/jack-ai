@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kavi 工作室视觉对照页</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; font: 16px system-ui; }
+#grid { display: grid; width: 100vw; height: 100vh; grid-template: 1fr 1fr / 1fr 1fr; gap: 2px; background: #151515; }
+#grid > * { width: 100%; height: 100%; min-width: 0; min-height: 0; }
+button { position: absolute; top: 8px; left: 8px; }
+</style>
+<button id="go">触发动画</button>
+<div id="grid">
+  <div id="panel"></div>
+  <svg aria-label="SVG"><rect id="tile" width="100%" height="100%"/></svg>
+  <canvas id="flat" width="32" height="32" aria-label="Canvas 2D"></canvas>
+  <canvas id="cube" width="32" height="32" aria-label="WebGL"></canvas>
+</div>
+<script>
+const flatCtx = flat.getContext("2d");
+const webgl = cube.getContext("webgl", {preserveDrawingBuffer: true});
+let opened = 0;
+let reset;
+function fill(active) {
+  const hex = active ? "#00ff00" : "#ff0000";
+  panel.style.background = hex;
+  tile.setAttribute("fill", hex);
+  flatCtx.fillStyle = hex;
+  flatCtx.fillRect(0, 0, 32, 32);
+  if (webgl) {
+    webgl.clearColor(active ? 0 : 1, active ? 1 : 0, 0, 1);
+    webgl.clear(webgl.COLOR_BUFFER_BIT);
+  }
+}
+fill(false);
+go.onclick = () => {
+  clearTimeout(reset);
+  opened = performance.now();
+  fill(true);
+  reset = setTimeout(() => fill(false), 250);
+};
+</script>
+</html>

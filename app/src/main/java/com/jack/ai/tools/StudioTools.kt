@@ -2,7 +2,9 @@ package com.jack.ai.tools
 
 import android.content.Context
 import com.jack.ai.data.AppStudio
+import com.jack.ai.data.ThemeMode
 import com.jack.ai.ui.PageCheck
+import com.jack.ai.ui.StudioCaptureAt
 import com.jack.ai.ui.StudioTrial
 import com.jack.ai.ui.StudioVisualOptions
 import com.jack.ai.ui.StudioVisualRegion
@@ -18,11 +20,13 @@ import org.json.JSONObject
 import java.io.File
 
 internal suspend fun AppStudio.checkDraft(ctx: Context, script: String = ""): String =
-    checkStudioDraft(ctx, script).first
+    checkStudioDraft(ctx, script).summary
+
+private data class StudioCheck(val summary: String, val visual: StudioVisualResult?, val revision: String)
 
 private suspend fun AppStudio.checkStudioDraft(
-    ctx: Context, script: String, options: StudioVisualOptions? = null,
-): Pair<String, StudioVisualResult?> = withContext(Dispatchers.IO) {
+    ctx: Context, script: String, options: StudioVisualOptions? = null, themeMode: ThemeMode = ThemeMode.SYSTEM,
+): StudioCheck = withContext(Dispatchers.IO) {
     val (token, page) = preview(ctx)
     val dir = page.parentFile!!
     try {
@@ -38,7 +42,7 @@ private suspend fun AppStudio.checkStudioDraft(
                if(!window.jack)throw Error('应用接口不可用');
                return document.querySelectorAll('button,input,a,canvas').length"""
         }
-        val r = PageCheck.runStudio(ctx, dir, page, test, options)
+        val r = PageCheck.runStudio(ctx, dir, page, test, options, themeMode)
         val response = JSONObject(r.scriptResult ?: "{}")
         val ok = r.failed.isEmpty() && r.log.none { it.startsWith("[error]") || it.contains("20 秒还没加载完") } &&
             response.has("ok") && response.opt("ok") != false && !response.has("error")
@@ -47,16 +51,16 @@ private suspend fun AppStudio.checkStudioDraft(
             appendLine(r.info)
             appendLine("脚本结果：${r.scriptResult?.take(600)}")
             (r.failed + r.log).take(12).forEach { appendLine(it) }
+            if (options != null) appendLine(r.visualError?.let { "视觉未验证，截图失败：$it" }
+                ?: r.visual?.info ?: "视觉未验证，没有取得截图")
         }
         result(token, ok, summary)
-        val visual = r.visual
-        val detail = r.visualError?.let { "截图失败：$it" } ?: visual?.info
-        (if (detail == null) summary else "$summary$detail") to visual
+        StudioCheck(summary, r.visual, token)
     } catch (e: Exception) {
         if (e is kotlinx.coroutines.CancellationException) throw e
         val msg = "检查未通过：${e.message}"
         result(token, false, msg)
-        msg to null
+        StudioCheck(msg, null, token)
     } finally {
         dir.parentFile!!.deleteRecursively()
     }
@@ -106,19 +110,19 @@ internal suspend fun ToolSession.studioTool(args: JsonObject): String = withCont
                         rejected.incrementAndGet()
                         return@withContext "未授权发送真机试用截图，图片未提交给模型。若还需要，请用户重新选取。"
                     }
-                    check(studio.revision == revision && AppStudio.bound(app, conv.id)?.home == studio.home) {
+                    check(studio.revision == revision && AppStudio.bound(app, conv.id)?.entry == studio.entry) {
                         "试用草稿或绑定已改变，请重新选取"
                     }
-                    queueStudioImages("用户授权试用 · 当前 WebView", result.images)
+                    queueStudioImages("用户授权试用 · 选定 WebView", result.images, studio, revision)
                     succeeded.incrementAndGet()
                     "来源：用户授权的真机试用（不是自动检查，不执行脚本）。\n${result.info}"
                 } else {
                     require(source == "test") { "source 只能是 test 或 trial" }
                     if (options != null) studioImageBlockReason()?.let { return@withContext it }
-                    val (summary, visual) = studio.checkStudioDraft(app, script, options)
+                    val (summary, visual, revision) = studio.checkStudioDraft(app, script, options, settings.themeMode)
                     if (visual != null) queueStudioImages(
                         if (options?.landscape == true) "隔离自动测试 · 横屏" else "隔离自动测试 · 竖屏",
-                        visual.images,
+                        visual.images, studio, revision,
                     )
                     if (summary.startsWith("检查通过") && (options == null || visual != null)) succeeded.incrementAndGet()
                     summary
@@ -132,7 +136,7 @@ internal suspend fun ToolSession.studioTool(args: JsonObject): String = withCont
     }
 }
 
-private val studioVisualParameters = setOf("wait_ms", "frames", "interval_ms", "orientation", "region")
+private val studioVisualParameters = setOf("wait_ms", "frames", "interval_ms", "orientation", "region", "capture_at")
 
 internal fun studioVisualOptions(args: JsonObject): StudioVisualOptions? {
     val screenshot = args["screenshot"]?.let {
@@ -165,5 +169,6 @@ internal fun studioVisualOptions(args: JsonObject): StudioVisualOptions? {
         intervalMs = number(args, "interval_ms", 100..3000, 500).toLong(),
         landscape = landscape,
         region = region,
+        captureAt = StudioCaptureAt.parse(args["capture_at"].text().ifEmpty { "after_script" }),
     )
 }
