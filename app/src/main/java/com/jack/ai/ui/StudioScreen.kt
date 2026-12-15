@@ -58,6 +58,7 @@ internal fun StudioScreen(studio: AppStudio, onBack: () -> Unit, develop: () -> 
                     files = studio.files(prepareDraft = false)
                     report = studio.log
                     if (!studio.ready || studio.revision != tested) tested = ""
+                    StudioTrial.clearIfChanged(studio)
                 }
             } catch (e: Exception) {
                 status = e.message ?: "操作失败"
@@ -92,11 +93,18 @@ internal fun StudioScreen(studio: AppStudio, onBack: () -> Unit, develop: () -> 
             LazyColumn(Modifier.weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item { Text(MiniApps.title(studio.entry), style = MaterialTheme.typography.headlineSmall) }
                 item { Text("正在使用 · ${label(current)}") }
-                item { Text("修改只写入草稿。检查和试用从空数据开始，不会调用真实模型。", style = MaterialTheme.typography.bodyMedium) }
+                item { Text("修改只写入草稿。检查和试用从空数据开始。先点「让 Kavi 改」建立开发对话，试用时可选择截图给 AI。", style = MaterialTheme.typography.bodyMedium) }
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Button(onClick = develop, enabled = !busy) { Text("让 Kavi 改") }
                         OutlinedButton(onClick = { perform { studio.checkDraft(ctx); "检查已完成" } }, enabled = !busy) { Text("运行检查") }
+                    }
+                }
+                if (StudioTrial.pendingFor(studio)) item {
+                    Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Text("试用截图已授权一次。5 分钟内点「让 Kavi 改」，请它查看试用截图。", Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodyMedium)
+                        TextButton(onClick = { StudioTrial.revoke(studio) }) { Text("撤销") }
                     }
                 }
                 item {
@@ -111,10 +119,11 @@ internal fun StudioScreen(studio: AppStudio, onBack: () -> Unit, develop: () -> 
                     Row {
                         TextButton(onClick = { perform {
                             val sample = studio.preview(ctx)
-                            if (!studio.ready) {
+                            if (!studio.ready || sample.first != studio.revision) {
                                 sample.second.parentFile!!.parentFile!!.deleteRecursively()
                                 error("请先通过运行检查")
                             }
+                            StudioTrial.open(ctx, studio, sample.first, sample.second)
                             trial = sample
                             ""
                         } }, enabled = !busy) { Text("试用草稿") }
@@ -180,6 +189,7 @@ internal fun StudioScreen(studio: AppStudio, onBack: () -> Unit, develop: () -> 
     }
     trial?.let { (token, file) ->
         AppViewerResult(file) { ok ->
+            StudioTrial.close(file)
             tested = if (ok) token else ""
             status = if (ok) "试用结束，满意后可采用新版" else "试用未完成或出现错误，请重新检查"
             trial = null

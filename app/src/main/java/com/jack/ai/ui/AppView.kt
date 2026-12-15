@@ -237,7 +237,8 @@ internal fun withShim(html: String, before: String = "", after: String = ""): St
 
 private const val GAME_SDK = """<meta name="kavi-sdk" content="1">"""
 
-internal fun runtimePage(ctx: android.content.Context, file: File, installed: Boolean, inline: Boolean): String {
+@JvmOverloads
+internal fun runtimePage(ctx: android.content.Context, file: File, installed: Boolean, inline: Boolean, diagnostics: Boolean = false): String {
     val html = runCatching { file.readText() }.getOrDefault("<p>小工具文件已被删除</p>")
     val policy = if (installed) """<meta http-equiv="Content-Security-Policy" content="default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-src 'none'; object-src 'none'; form-action 'none'; worker-src blob:">""" else ""
     val flags = if (inline) "" else "<script>window.kaviFull=true</script>"
@@ -245,7 +246,8 @@ internal fun runtimePage(ctx: android.content.Context, file: File, installed: Bo
         val js = ctx.assets.open("games/sdk-v1.js").bufferedReader().use { it.readText() }
         "<script>$js</script>"
     } else ""
-    return withShim(html, policy + flags, sdk)
+    val probe = if (diagnostics) StudioDiagnostics.script else ""
+    return withShim(html, policy + flags + probe, sdk)
 }
 
 /**
@@ -254,10 +256,15 @@ internal fun runtimePage(ctx: android.content.Context, file: File, installed: Bo
  */
 @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
-fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560, paused: Boolean = false, onReady: () -> Unit = {}, onError: (String) -> Unit = {}) {
+fun AppWebView(
+    file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560,
+    paused: Boolean = false, onReady: () -> Unit = {},
+    onTrialView: ((Pair<WebView, List<String>>?) -> Unit)? = null, onError: (String) -> Unit = {},
+) {
     var heightPx by remember(file.path) { mutableIntStateOf(0) }
     val context = LocalContext.current
     val installed = MiniApps.installed(context, file)
+    val trialView = onTrialView?.takeIf { !inline && MiniApps.preview(context, file) }
     val source = remember(file) { if (installed) com.jack.ai.data.AppStudio(file).source() else file }
     val dir = source.parentFile!!
     val home = file.parentFile!!.parentFile!!
@@ -268,7 +275,7 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
             return@produceState
         }
         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            runtimePage(context, source, installed, inline)
+            runtimePage(context, source, installed, inline, diagnostics = trialView != null)
         }
     }
     val content = page ?: return
@@ -342,15 +349,36 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                     }
                 }
                 webViewClient = object : WebViewClient() {
+                    private val failures = if (trialView != null) mutableListOf<String>() else null
+                    private fun failure(request: WebResourceRequest, reason: String) {
+                        if (failures != null && failures.size < 8) {
+                            failures += "资源$reason：" + StudioDiagnostics.resource(request.url.toString())
+                        }
+                    }
+                    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, response: WebResourceResponse) {
+                        failure(request, " HTTP ${response.statusCode}")
+                    }
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                        failure(request, "错误 ${error.errorCode}")
+                        super.onReceivedError(view, request, error)
+                    }
                     // 网页进程没了（崩溃或内存紧被收回，和 Kavi 浏览器共用一个进程）：丢掉这个网页窗口，不接住的话整个 App 会被系统关掉
                     override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                        trialView?.invoke(null)
                         browser = null
                         device = null
                         api.close()
                         onError("页面已被系统回收，请重新打开")
                         return view.dropAfterRendererGone()
                     }
-                    override fun onPageFinished(view: WebView, url: String) { onReady() }
+                    override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                        failures?.clear()
+                        trialView?.invoke(null)
+                    }
+                    override fun onPageFinished(view: WebView, url: String) {
+                        if (view === browser && url.startsWith(base)) trialView?.invoke(view to failures.orEmpty())
+                        onReady()
+                    }
                     override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) { canBack = view.canGoBack() }
                     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
                         val url = request.url
@@ -388,10 +416,10 @@ fun AppWebView(file: File, modifier: Modifier = Modifier, inline: Boolean = true
                     }
                     false
                 }
-                loadDataWithBaseURL(base, content, "text/html", "utf-8", null)
+                loadDataWithBaseURL(base, content, "text/html", "utf-8", if (trialView != null) base else null)
             }
         },
-        onRelease = { browser = null; it.destroy() },
+        onRelease = { trialView?.invoke(null); browser = null; it.destroy() },
     )
 }
 

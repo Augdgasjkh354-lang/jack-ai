@@ -26,6 +26,32 @@ class LoopGuardTest {
         assertNotNull(h.check("web_search", """{"query":"x"}"""))
     }
 
+    @Test
+    fun studioCanRecheckAfterEditsButUnchangedDraftStillStops() {
+        val guard = LoopGuard()
+        val check = """{"action":"check","frames":2}"""
+        repeat(7) { i ->
+            assertNull(guard.check("app_studio", check))
+            assertNull(guard.check("app_studio", """{"action":"write","text":"$i"}"""))
+            guard.studioChanged()
+        }
+        repeat(4) { i ->
+            assertNull(guard.check("app_studio", check))
+            guard.check("app_studio", """{"action":"read","path":"$i.js"}""")
+        }
+        assertNotNull(guard.check("app_studio", check))
+
+        // 交替重写同一内容也不能绕过总次数上限：重置只针对 check，不重置 write。
+        val same = LoopGuard()
+        val write = """{"action":"write","text":"same"}"""
+        repeat(4) {
+            assertNull(same.check("app_studio", write))
+            same.studioChanged()
+            assertNull(same.check("app_studio", check))
+        }
+        assertNotNull(same.check("app_studio", write))
+    }
+
     /** 往下翻、读屏幕这类：参数相同但结果在变，翻多少次都不拦。 */
     @Test
     fun statefulToolsWithChangingResultsAreNeverBlocked() {

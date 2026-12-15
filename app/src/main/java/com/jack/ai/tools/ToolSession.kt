@@ -147,6 +147,23 @@ class ToolSession(
     val images = java.util.concurrent.CopyOnWriteArrayList<String>()
     fun takeImages(): List<String> = images.toList().also { images.clear() }
 
+    internal val studioImages = com.jack.ai.api.StudioImages()
+    internal fun studioImageBlockReason(): String? =
+        if (!interactive || remote) "只允许在本机工作室专属对话中向模型返回截图。" else studioImages.blockReason()
+
+    internal fun studioImageRecipient(): String {
+        val ep = studioImages.caller ?: return "当前模型"
+        val host = runCatching { java.net.URI(ep.baseUrl).host }.getOrNull()
+        return listOfNotNull(ep.model, host).joinToString(" · ")
+    }
+
+    internal fun queueStudioImages(label: String, urls: List<String>) {
+        studioImageBlockReason()?.let { error(it) }
+        studioImages.queue(label, urls)
+        sawExternal = true
+        scanResult = true
+    }
+
     /** 搜索结果的编号接着往下排，引用时不重号。 */
     internal var sourceCount = 0
 
@@ -387,6 +404,8 @@ class ToolSession(
             succeeded.get() == before || Verify.failed(result) -> ToolStatus.FAILED
             else -> ToolStatus.OK
         }
+        if (name == "app_studio" && status == ToolStatus.OK && args?.get("action").text() in setOf("write", "replace"))
+            loop.studioChanged()
         withContext(Dispatchers.IO) {
             runCatching { host.store.addToolStat(name, status == ToolStatus.FAILED) }
             // 没做成的连同完整结果记下来，self_check 能翻
