@@ -246,8 +246,12 @@ internal fun runtimePage(ctx: android.content.Context, file: File, installed: Bo
         val js = ctx.assets.open("games/sdk-v1.js").bufferedReader().use { it.readText() }
         "<script>$js</script>"
     } else ""
+    val ai = if (installed && !inline) {
+        val js = ctx.assets.open("games/ai-v1.js").bufferedReader().use { it.readText() }
+        "<script>$js</script>"
+    } else ""
     val probe = if (diagnostics) StudioDiagnostics.script else ""
-    return withShim(html, policy + flags + probe, sdk)
+    return withShim(html, policy + flags + probe, ai + sdk)
 }
 
 /** 自动检查和试用按同一视口规则、透明底和资源策略绘制；页面来源、设备接口和存档由各自宿主决定。 */
@@ -308,6 +312,7 @@ fun AppWebView(
     var canBack by remember { mutableStateOf(false) }
     var browser by remember { mutableStateOf<WebView?>(null) }
     var bridge by remember { mutableStateOf<AppBridge?>(null) }
+    var aiBridge by remember { mutableStateOf<StudioAiBridge?>(null) }
     val records = remember(file) { if (installed) AppRecords(File(home, "records.db")) else null }
     var device by remember { mutableStateOf<GameDevice?>(null) }
     val registered = device
@@ -320,6 +325,7 @@ fun AppWebView(
         val web = browser ?: return@LaunchedEffect
         bridge?.active = !paused && !background
         if (paused || background) {
+            aiBridge?.reset()
             web.evaluateJavascript("window.dispatchEvent(new Event('kaviPause'));document.querySelectorAll('audio,video').forEach(m=>m.pause())", null)
             web.onPause()
         } else {
@@ -336,7 +342,7 @@ fun AppWebView(
             }
         }
         owner.lifecycle.addObserver(observer)
-        onDispose { owner.lifecycle.removeObserver(observer); bridge?.close(); records?.close() }
+        onDispose { owner.lifecycle.removeObserver(observer); aiBridge?.close(); bridge?.close(); records?.close() }
     }
     androidx.activity.compose.BackHandler(enabled = !inline && canBack) { browser?.goBack() }
     // 网页报的是 CSS 像素，加了 viewport 之后它就等于 dp
@@ -356,10 +362,19 @@ fun AppWebView(
                 }
                 records?.let { addJavascriptInterface(it, "AppRecords") }
                 val api = AppBridge(file, { heightPx = it }, onError,
-                    if (installed && !File(home, "copy").exists() && !MiniApps.originalWind(file)) null else ctx.applicationContext
+                    // 只有内置原版能继续用旧小游戏接口。工作室正式版和试用不能绕过逐次授权及预算。
+                    if (installed && (MiniApps.preview(ctx, file) || !MiniApps.originalWind(file))) null else ctx.applicationContext
                 ) { js -> if (browser === web) web.evaluateJavascript(js, null) }
                 bridge = api
                 addJavascriptInterface(api, "JackBridge")
+                val modelBridge = if (installed && !inline && !MiniApps.preview(ctx, file)) {
+                    StudioAiBridge.install(web, base.trimEnd('/'), home.name, MiniApps.title(file)) {
+                        browser === web && web.isAttachedToWindow && api.active &&
+                            owner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
+                    }
+                } else null
+                aiBridge = modelBridge
+                web.tag = modelBridge
                 webChromeClient = object : WebChromeClient() {
                     override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                         if (m.messageLevel() == ConsoleMessage.MessageLevel.ERROR) onError("${m.message()}（第 ${m.lineNumber()} 行）".take(300))
@@ -385,11 +400,13 @@ fun AppWebView(
                         trialView?.invoke(null)
                         browser = null
                         device = null
+                        modelBridge?.close()
                         api.close()
                         onError("页面已被系统回收，请重新打开")
                         return view.dropAfterRendererGone()
                     }
                     override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                        modelBridge?.reset()
                         failures?.clear()
                         trialView?.invoke(null)
                     }
@@ -432,7 +449,11 @@ fun AppWebView(
                 loadDataWithBaseURL(base, content, "text/html", "utf-8", if (trialView != null) base else null)
             }
         },
-        onRelease = { trialView?.invoke(null); browser = null; it.destroy() },
+        onRelease = { web ->
+            (web.tag as? StudioAiBridge)?.close()
+            if (browser === web) { trialView?.invoke(null); browser = null }
+            web.destroy()
+        },
     )
 }
 

@@ -12,6 +12,7 @@ import com.jack.ai.data.browser.HistoryEntry
 import com.jack.ai.data.browser.PricePoint
 import com.jack.ai.data.browser.SiteNote
 import com.jack.ai.data.integrations.McpServer
+import com.jack.ai.data.integrations.GptApiPrice
 
 private val LOCK = Any()
 /** 设置的「读 → 改 → 写」都在这把锁里（见 [Store.updateSettings]）。 */
@@ -466,6 +467,8 @@ class Store(context: Context) {
         val hit = reportedHit ?: 0
         // 服务直接给了这次的花费（OpenRouter）就用它：本地单价是拉模型列表时的快照，也不含缓存写入的溢价
         val cost = exact ?: price?.let { Pricing.cost(it, prompt, hit, completion) }
+        // 套餐、代理和手填单价都按原规则记账。标准 API 折算只作对比，不参与预算。
+        val reference = if (ep.deepseek) null else GptApiPrice.usd(ep.model, prompt, hit, completion)
         val list = loadUnlocked("usage.json", UsageDay.serializer()).toMutableList()
         val i = list.indexOfFirst { it.date == date && it.model == ep.key }
         val old = if (i >= 0) list[i] else UsageDay(date, ep.key, costed = true)
@@ -478,6 +481,8 @@ class Store(context: Context) {
             unpriced = base.unpriced + if (cost == null) 1 else 0,
             hitKnown = base.hitKnown || reportedHit != null,
             cacheSample = base.cacheSample.add(prompt, reportedHit),
+            apiReferenceUsd = base.apiReferenceUsd + (reference ?: 0.0),
+            apiReferenceRequests = base.apiReferenceRequests + if (reference != null) 1 else 0,
         )
         if (i >= 0) list[i] = new else list += new
         atomicWrite("usage.json", json.encodeToString(ListSerializer(UsageDay.serializer()), list.takeLast(800)))
@@ -488,7 +493,7 @@ class Store(context: Context) {
                 .take(12).joinToString("") { b -> "%02x".format(b) }
         }
         atomicWrite("usage_recent.json", json.encodeToString(ListSerializer(UsageRecord.serializer()),
-            (recent + UsageRecord(now, ep.key, label, prompt, reportedHit, completion, cost, prefix, session, reported = true)).takeLast(RECENT_REQUESTS)))
+            (recent + UsageRecord(now, ep.key, label, prompt, reportedHit, completion, cost, prefix, session, reported = true, apiReferenceUsd = reference)).takeLast(RECENT_REQUESTS)))
         checkBudget(list, date.take(7))
         Quota.add(app, (prompt + completion).toLong(), now)
         cost

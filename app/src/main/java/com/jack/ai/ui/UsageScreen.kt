@@ -50,6 +50,7 @@ import com.jack.ai.ChatViewModel
 import com.jack.ai.UiState
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Pricing
+import com.jack.ai.data.integrations.GptApiPrice
 import com.jack.ai.data.CacheSample
 import com.jack.ai.data.UsageDay
 import com.jack.ai.data.costYuan
@@ -231,6 +232,10 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("本月按模型", style = MaterialTheme.typography.titleSmall)
+                    if (monthList.any { GptApiPrice.isAstra63(it.model) } ||
+                        state.settings.providers.any { p -> p.models.any { GptApiPrice.isAstra63(it.id) } }) {
+                        Text(astraReferenceText(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                    }
                     if (monthList.isEmpty()) Text("本月还没有用量", color = colors.outline)
                     monthList.groupBy { it.model }.forEach { (m, l) ->
                         val priced = l.any { it.costYuan() != null }
@@ -244,6 +249,10 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
                             }
                             Text(if (priced) yuan(l.money) else "未计价", color = colors.primary)
                         }
+                        val n = l.sumOf { it.apiReferenceRequests }
+                        if (n > 0) Text("API 参考 " + usdText(l.sumOf { it.apiReferenceUsd }) +
+                            " · 覆盖 $n/${l.sumOf { it.requests }} 次，不计入支出",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
             }
@@ -471,6 +480,14 @@ private fun RecentRequestsCard() {
                     Text(hit?.let { "命中 " + hitPercent(it.toLong(), r.prompt.toLong()) } ?: "未返回", style = MaterialTheme.typography.labelLarge,
                         color = when { rate == null -> colors.outline; rate >= 60 -> colors.primary; else -> colors.error })
                 }
+                // 旧记录只有逐次明细能重算，不能用月累计输入套长上下文价。
+                val reference = r.apiReferenceUsd ?: GptApiPrice.usd(r.model, r.prompt, hit ?: 0, r.completion)
+                if (reference != null) {
+                    val recorded = r.cost?.let { "记账 " + yuan(it) } ?: "账单未计价"
+                    val note = if (hit == null) " · 未知命中按普通输入" else ""
+                    Text("$recorded · API 参考 ${usdText(reference)}$note",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
                 why?.let { Text("↳ $it", style = MaterialTheme.typography.bodySmall, color = colors.error) }
             }
             if (list.size > 10) TextButton(onClick = { all = !all }) { Text(if (all) "收起" else "全部 ${list.size} 次") }
@@ -653,8 +670,19 @@ private fun ChatGptUsageCard() {
     ) { pcts -> usage.calibrate(pcts); refresh++; calibrating = false }
 }
 
+/** 使用与请求折算相同的价格表，不再单独维护界面上的单价。 */
+internal fun astraReferenceText(): String {
+    val r = GptApiPrice.rateOf(GptApiPrice.ASTRA_63) ?: return ""
+    fun rates(a: Double, b: Double, c: Double) = listOf(a, b, c).joinToString(" / ") { it.toString().removeSuffix(".0") }
+    return "GPT-6.3 Astra · API 标准价（美元 / 百万 Token）\n" +
+        "普通输入 / 缓存命中 / 输出：${rates(r.input, r.cached, r.output)}\n" +
+        "单次输入超过 ${tokens(GptApiPrice.LONG_CONTEXT.toLong())}：${rates(r.longInput, r.longCached, r.longOutput)}\n" +
+        "折算不含缓存写入费，未返回命中数按普通输入。套餐不另扣款。"
+}
+
 /** 美元金额，后面带约合人民币。 */
 private fun usdText(usd: Double): String {
+    if (usd > 0 && usd < 0.01) return if (usd < 0.000001) "<$0.000001" else String.format(Locale.US, "$%.6f", usd)
     val f = if (usd < 1) "%.3f" else "%.2f"
     return "$" + String.format(java.util.Locale.US, f, usd) + "（约 ¥" + String.format(java.util.Locale.US, "%.2f", usd * com.jack.ai.data.Pricing.USD_TO_CNY) + "）"
 }

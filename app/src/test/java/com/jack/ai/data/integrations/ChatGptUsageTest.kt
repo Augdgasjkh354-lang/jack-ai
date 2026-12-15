@@ -47,6 +47,20 @@ class ChatGptUsageTest {
         assertEquals(0L, window.cached)
     }
 
+    @Test fun astraPriceInStatsRecognizesProviderKeysAndUsesTheWholeRequestTier() {
+        val names = listOf("c:account:gpt-6.3-astra", "openai/gpt-6.3-astra-2026-12-11", " GPT-6.3 Astra ", "6.3astra")
+        for (name in names) {
+            assertEquals(true, GptApiPrice.isAstra63(name))
+            // 272000 输入含 2000 命中，输出 1000；只多一个输入，整次请求都切档。
+            assertEquals(2.2008, GptApiPrice.usd(name, 272_000, 2000, 1000)!!, 1e-9)
+            assertEquals(4.381616, GptApiPrice.usd(name, 272_001, 2000, 1000)!!, 1e-9)
+        }
+        assertNull(GptApiPrice.rateOf("c:account:gpt-6.3-astra-mini"))
+        assertNull(GptApiPrice.usd("gpt-6.3-astra", -1, 0, 0))
+        val text = com.jack.ai.ui.astraReferenceText()
+        assertEquals(true, "8 / 0.4 / 40" in text && "16 / 0.8 / 60" in text)
+    }
+
     @Test fun valueFollowsOfficialApiPrices() {
         assertEquals(0.0516, GptApiPrice.usd("gpt-6.3-astra", 10_000, 9000, 1000)!!, 1e-9)
         assertEquals(4.8, GptApiPrice.usd("gpt-6.3-astra", 300_000, 0, 0)!!, 1e-9)

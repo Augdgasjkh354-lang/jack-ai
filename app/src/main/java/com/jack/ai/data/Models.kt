@@ -656,7 +656,7 @@ val CHATGPT_PRICE = Price(0.0, 0.0, 0.0)
 /** 自定义模型在设置里存成 "c:服务id:模型id"，内置 DeepSeek 模型直接存模型名。 */
 fun customModelKey(providerId: String, modelId: String) = "c:$providerId:$modelId"
 
-private fun parseCustomKey(key: String): Pair<String, String>? {
+internal fun parseCustomKey(key: String): Pair<String, String>? {
     if (!key.startsWith("c:")) return null
     val rest = key.substring(2)
     val i = rest.indexOf(':')
@@ -813,6 +813,8 @@ data class UsageRecord(
     val session: String? = null,
     /** 旧版的零可能只是接口没返回字段。 */
     val reported: Boolean = false,
+    /** 按请求发生时的 GPT 标准 API 价折算，和本次记账的 cost 分开。 */
+    val apiReferenceUsd: Double? = null,
 ) {
     val reportedHit: Int? get() = hit.knownCacheHit(prompt)?.takeIf { reported || it > 0 }
 }
@@ -834,6 +836,9 @@ data class UsageDay(
     /** 服务有没有返回缓存命中数。 */
     val hitKnown: Boolean = false,
     val cacheSample: CacheSample = CacheSample(),
+    /** 按每次请求的上下文长度分别折算。旧数据缺少分档依据，不能整天套用长上下文价。 */
+    val apiReferenceUsd: Double = 0.0,
+    val apiReferenceRequests: Int = 0,
 )
 
 /** 这一天这个模型花了多少钱（元）；完全不知道价格时返回 null。 */
