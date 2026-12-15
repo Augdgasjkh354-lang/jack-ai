@@ -126,11 +126,11 @@ internal object AnthropicApi {
         return if (Regex("""/v1$""").containsMatchIn(base)) "$base/$path" else "$base/v1/$path"
     }
 
-    fun headers(ep: Endpoint): Map<String, String> = buildMap {
+    fun headers(ep: Endpoint, allowFallback: Boolean = true): Map<String, String> = buildMap {
         put("x-api-key", ep.apiKey)
         if (isAnthropicCloud(ep)) {
             put("anthropic-version", "2026-10-21")
-            if (refusalFallback(ep.model)) put("anthropic-beta", "server-side-fallback-2026-07-01")
+            if (allowFallback && refusalFallback(ep.model)) put("anthropic-beta", "server-side-fallback-2026-07-01")
         } else {
             // 别家的 Anthropic 兼容地址多半只认老版本号，有的认 Bearer
             put("anthropic-version", "2023-06-01")
@@ -144,6 +144,8 @@ internal object AnthropicApi {
 
     fun request(ep: Endpoint, messages: List<JsonObject>, thinking: ThinkLevel, tools: JsonArray?, stream: Boolean, maxTokens: Int? = null): NativeRequest {
         val cloud = isAnthropicCloud(ep)
+        // 试用画面只授权给本次调用模型，不主动请求供应商转交其他模型。
+        val allowFallback = messages.none { it[STUDIO_CAPTURE] == JsonPrimitive(true) }
         val (system, turns) = convert(messages)
         val body = buildJsonObject {
             put("model", ep.model)
@@ -171,10 +173,10 @@ internal object AnthropicApi {
             if (cloud) {
                 // 自动缓存：同一对话的前缀下次直接命中，便宜不少
                 putJsonObject("cache_control") { put("type", "ephemeral") }
-                if (refusalFallback(ep.model)) put("fallbacks", "default")
+                if (allowFallback && refusalFallback(ep.model)) put("fallbacks", "default")
             }
         }
-        return NativeRequest(url(ep.baseUrl, "messages"), headers(ep), body.toString())
+        return NativeRequest(url(ep.baseUrl, "messages"), headers(ep, allowFallback), body.toString())
     }
 
     /**
@@ -356,8 +358,9 @@ internal object GeminiApi {
     fun headers(ep: Endpoint) = mapOf("x-goog-api-key" to ep.apiKey)
 
     fun request(ep: Endpoint, messages: List<JsonObject>, thinking: ThinkLevel, temperature: Float, tools: JsonArray?, stream: Boolean, jsonMode: Boolean = false): NativeRequest {
-        val (system, contents) = convert(messages)
         val model = ep.model.removePrefix("models/")
+        val generation = model.substringAfter("gemini-", "").takeWhile(Char::isDigit).toIntOrNull() ?: 0
+        val (system, contents) = convert(messages, nativeImages = generation >= 3)
         val gen3 = "gemini-3" in model
         val body = buildJsonObject {
             if (system.isNotBlank()) putJsonObject("systemInstruction") { putJsonArray("parts") { add(buildJsonObject { put("text", system) }) } }
@@ -391,7 +394,7 @@ internal object GeminiApi {
         return NativeRequest("${base(ep.baseUrl)}/models/$model:$action", headers(ep), body.toString())
     }
 
-    fun convert(messages: List<JsonObject>): Pair<String, List<JsonObject>> {
+    fun convert(messages: List<JsonObject>, nativeImages: Boolean = false): Pair<String, List<JsonObject>> {
         val system = StringBuilder()
         var leading = true
         val names = mutableMapOf<String, String>()
@@ -432,12 +435,14 @@ internal object GeminiApi {
                     leading = false
                     val id = m["tool_call_id"].str()
                     val images = partsFor(m["content"]).filter { "inlineData" in it }
+                    val attach = nativeImages && m[STUDIO_CAPTURE] == JsonPrimitive(true)
                     turns += "user" to listOf(buildJsonObject {
                         putJsonObject("functionResponse") {
                             put("name", names[id] ?: "tool")
                             putJsonObject("response") { put("content", textOf(m["content"]).ifBlank { "（空）" }) }
+                            if (attach && images.isNotEmpty()) put("parts", JsonArray(images))
                         }
-                    }) + images
+                    }) + if (attach) emptyList() else images
                 }
             }
         }
@@ -609,7 +614,7 @@ internal object ResponsesApi {
 
     /**
      * OpenAI 格式的对话 → (instructions, input)。开头的 system 合成 instructions，中途的 system 当用户那边的提示；
-     * 助手的工具调用拆成 function_call，工具结果是 function_call_output（里面的图片另起一条用户消息带上）。
+     * 助手的工具调用拆成 function_call，工具结果是 function_call_output（工作室截图用多模态 output；旧工具仍另起一条用户消息带图）。
      */
     fun convert(messages: List<JsonObject>): Pair<String, List<JsonObject>> {
         val system = StringBuilder()
@@ -654,13 +659,17 @@ internal object ResponsesApi {
                 }
                 "tool" -> {
                     leading = false
+                    val studio = m[STUDIO_CAPTURE] == JsonPrimitive(true)
                     items += buildJsonObject {
                         put("type", "function_call_output")
                         put("call_id", AnthropicApi.toolId(m["tool_call_id"].str()))
-                        put("output", textOf(m["content"]).ifBlank { "（空）" })
+                        if (studio) put("output", JsonArray(inputParts(m["content"])))
+                        else put("output", textOf(m["content"]).ifBlank { "（空）" })
                     }
-                    val images = inputParts(m["content"]).filter { it["type"].str() == "input_image" }
-                    if (images.isNotEmpty()) items += message("user", listOf(inputText("（上面工具返回的图片）")) + images)
+                    if (!studio) {
+                        val images = inputParts(m["content"]).filter { it["type"].str() == "input_image" }
+                        if (images.isNotEmpty()) items += message("user", listOf(inputText("（上面工具返回的图片）")) + images)
+                    }
                 }
             }
         }

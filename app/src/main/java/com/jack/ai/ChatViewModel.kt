@@ -206,7 +206,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.conversations.any { it.id == id }) { select(requireNotNull(id)); return }
         val c = Conversation(title = "开发 · " + com.jack.ai.data.MiniApps.title(studio.entry),
             skillTools = setOf(com.jack.ai.data.SkillIds.APP),
-            systemPrompt = "这是应用工作室专属开发对话。只用 app_studio 改此应用。先 context，再按需 read、replace、write。依赖全部本地化，保留入口和已有数据格式。新增快照字段可在 manifest.json 的 dataDefaults 给出默认值。不要清库。交付前 check 用 script 实测改动，失败先修复再检查。只能交付草稿，提醒用户回工作室试用和采用。",
+            systemPrompt = "这是应用工作室专属开发对话。只用 app_studio 改此应用。先 context，再按需 read、replace、write。依赖全部本地化，保留入口和已有数据格式。新增快照字段可在 manifest.json 的 dataDefaults 给出默认值。不要清库。交付前 check 用 script 实测改动，失败先修复再检查。调整界面或游戏画面时，用截图实际看一遍，按画面发现的问题修复后再截图；模型不支持图片时明确说明。只能交付草稿，提醒用户回工作室试用和采用。",
             messages = listOf(ChatMessage(role = "assistant", content = "想给这个应用增加什么功能？我会在草稿中修改和测试，试用满意后再由你采用。")))
         com.jack.ai.data.SafeFile.writeText(studio.chat, c.id)
         _state.update { it.copy(conversations = listOf(c) + it.conversations) }
@@ -847,7 +847,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             var terminal: kotlinx.serialization.json.JsonObject? = null
             val agent = Agent({ msgs, t ->
                 lastRequestHadTools = !t.isNullOrEmpty()
-                client.stream(ep, msgs, level, settings.temperature, t, avoidUncertainReplay = true)
+                client.stream(ep, msgs, level, settings.temperature, t, avoidUncertainReplay = true, studio = session.studioImages)
             }, sendReasoning = thinkingOn, splitNotes = true)
             // 插话队列就是这条活队列本身：上一条回答收尾时还没读到的插话，由这一条接着处理（回答结束时没用上的还会重发成新消息）。
             // 这里不能 clear()：上一条回答在收尾、新回答还没开始跑的窗口里，用户发的话会被 send() 当成插话塞进队列，clear 会把它静默丢掉
@@ -955,6 +955,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     notices = { generateSequence { myReports.poll() }.toList() },
                     steerPending = { myInterjections.isNotEmpty() },
                     images = { session.takeImages() },
+                    studio = session.studioImages,
                     // use_skill 打开了新技能：下一轮把它的工具加上
                     retool = { PromptBuilder.toolSet(settings, skills, conv, project, session.unlocked.toSet()) },
                     slim = { msgs -> ContextSlim.slim(msgs) { com.jack.ai.data.Spill.save(wsDir, it) } },

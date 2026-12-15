@@ -40,6 +40,16 @@ class LoopGuard {
         return "你已经用完全相同的参数调用 $name ${maxOf(streak, total)} 次了，结果不会变。不要再重复：换个方法，或者直接告诉用户卡在哪里、需要什么。"
     }
 
+    /** 只有成功写入新草稿才能重新测；相同参数的连续调用和同一版的总次数仍按原规则限制。 */
+    @Synchronized
+    internal fun studioChanged() {
+        counts.keys.removeAll { key ->
+            key.startsWith("app_studio|") && runCatching {
+                (Json.parseToJsonElement(key.substringAfter('|')) as? JsonObject)?.get("action").text() == "check"
+            }.getOrDefault(false)
+        }
+    }
+
     /** 工具跑完后记下结果（只有有状态的工具用得上）。 */
     @Synchronized
     fun record(name: String, argsText: String, result: String) {

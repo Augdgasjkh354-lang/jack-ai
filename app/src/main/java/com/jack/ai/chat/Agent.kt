@@ -98,6 +98,7 @@ class Agent(
         onFinish: (JsonObject) -> Unit = {},
         /** 计费请求无法确认结果时，不因断流或切网重新提交。 */
         avoidUncertainReplay: Boolean = false,
+        studio: com.jack.ai.api.StudioImages? = null,
     ) {
         terminalUnmodified = false
         // 补过图片的消息位置：新图来了就把旧的换成一句话，免得每轮都重发
@@ -163,6 +164,12 @@ class Agent(
                     interjections().forEach { text -> steerMessage(text).let { messages += it; trail += it.toString() } }
                     onText()
                     continue
+                }
+                // 工作室图片只交给调用模型一次；明确拒绝后不能丢图继续，也不能把服务回显写进历史。
+                if (e is com.jack.ai.api.StudioImages.Rejected) {
+                    if (avoidUncertainReplay && (received || e.uncertain))
+                        throw com.jack.ai.tools.TaskCheckpoint.Blocked(com.jack.ai.tools.TaskCheckpoint.UNCONFIRMED_REQUEST, e)
+                    throw e
                 }
                 if (avoidUncertainReplay && (received || !com.jack.ai.api.safeToResend(e)))
                     throw com.jack.ai.tools.TaskCheckpoint.Blocked(com.jack.ai.tools.TaskCheckpoint.UNCONFIRMED_REQUEST, e)
@@ -297,6 +304,7 @@ class Agent(
                     put("content", result)
                 }
                 messages += toolMsg
+                if (c.name == "app_studio") studio?.bind(messages.lastIndex, c.id)
                 trail += toolMsg.toString()
                 onTools()
             }

@@ -63,6 +63,7 @@ open class MiniAppActivity : ComponentActivity() {
             if (MiniApps.preview(this, file)) trial = file.parentFile!!.parentFile
             else studio = com.jack.ai.data.AppStudio(file).also { it.running(true) }
         }
+        val preview = if (trial != null && file != null) StudioTrial.session(file) else null
         val game = file != null && runCatching { MiniApps.game(file) }.getOrDefault(false)
         if (file != null && MiniApps.landscape(file)) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         else if (game) requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
@@ -83,6 +84,7 @@ open class MiniAppActivity : ComponentActivity() {
                         var paused by remember { mutableStateOf(false) }
                         var error by remember { mutableStateOf<String?>(null) }
                         var reload by remember { mutableIntStateOf(0) }
+                        var trialWeb by remember(reload) { mutableStateOf<Pair<android.webkit.WebView, List<String>>?>(null) }
                         fun pause() { paused = true; compact = false }
                         androidx.activity.compose.BackHandler(game && !paused) { pause() }
                         Scaffold(topBar = {
@@ -90,6 +92,9 @@ open class MiniAppActivity : ComponentActivity() {
                                 title = { Text(if (trial == null) title else "试用 · $title", maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis) },
                                 navigationIcon = { IconButton(onClick = { finish() }) { Icon(Icons.Default.Close, "关闭") } },
                                 actions = {
+                                    if (preview != null && !paused) {
+                                        trialWeb?.let { (web, failures) -> key(web) { StudioTrialButton(preview, web, failures) { finish() } } }
+                                    }
                                     if (inApp && trial == null && MiniApps.visible(this@MiniAppActivity, file)) {
                                         TextButton(onClick = {
                                             if (!pin(this@MiniAppActivity, file)) android.widget.Toast.makeText(this@MiniAppActivity, "无法放到桌面", android.widget.Toast.LENGTH_SHORT).show()
@@ -112,6 +117,7 @@ open class MiniAppActivity : ComponentActivity() {
                                 }
                                 Box(Modifier.weight(1f)) {
                                     key(reload) { AppWebView(file, Modifier.fillMaxSize(), inline = false, paused = paused,
+                                        onTrialView = if (preview == null) null else { web -> trialWeb = web },
                                         onReady = { if (trial != null && !trialFailed) setResult(RESULT_OK) },
                                         onError = {
                                             error = it

@@ -7,6 +7,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -124,18 +125,33 @@ class DeepSeekClient(
         temperature: Float,
         tools: JsonArray? = null,
         avoidUncertainReplay: Boolean = false,
+        studio: StudioImages? = null,
     ): Flow<StreamEvent> {
-        if (ep.fallbacks.isEmpty()) return streamOne(ep, messages, thinking, temperature, tools, avoidUncertainReplay = avoidUncertainReplay)
+        val screenshots = studio?.take(messages)
+        if (ep.fallbacks.isEmpty() && screenshots == null) {
+            studio?.caller = ep
+            return streamOne(ep, messages, thinking, temperature, tools, avoidUncertainReplay = avoidUncertainReplay)
+        }
         return kotlinx.coroutines.flow.flow {
-            val order = Failover.order(ep)
+            // 只有本次请求的临时副本带图。固定到发起截图的模型，即使备用模型顺序已变也不转发。
+            val input = screenshots?.second ?: messages
+            val order = screenshots?.let { listOf(it.first) } ?: Failover.order(ep)
             for ((i, cand) in order.withIndex()) {
                 var started = false
                 try {
-                    streamOne(cand, messages, if (cand.reasoning) thinking else ThinkLevel.OFF, temperature, tools, avoidUncertainReplay = avoidUncertainReplay).collect { ev ->
+                    studio?.caller = cand
+                    val upstream = streamOne(cand, input, if (cand.reasoning) thinking else ThinkLevel.OFF, temperature,
+                        tools, avoidUncertainReplay = avoidUncertainReplay || screenshots != null)
+                    // 只处理上游传输错误，不吞掉下游的插话、停止或消费异常。
+                    val response = if (screenshots == null) upstream else upstream.catch { e ->
+                        if (e is kotlinx.coroutines.CancellationException || e !is Exception) throw e
+                        throw StudioImages.Rejected(e, uncertain = started || !safeToResend(e))
+                    }
+                    response.collect { ev ->
                         started = true
                         emit(if (ev is StreamEvent.Usage && cand.key != ep.key) ev.copy(endpoint = cand) else ev)
                     }
-                    Failover.succeeded(ep, cand)
+                    if (screenshots == null) Failover.succeeded(ep, cand)
                     return@flow
                 } catch (e: Throwable) {
                     if (started || i == order.lastIndex || !Failover.worthSwitching(e) || (avoidUncertainReplay && !safeToResend(e))) throw e
