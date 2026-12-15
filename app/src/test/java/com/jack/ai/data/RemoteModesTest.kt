@@ -28,7 +28,9 @@ class RemoteModesTest {
         assertTrue(Conversation(id = "local").isChat())
         assertFalse(Conversation(id = "local", work = true).isChat())
         assertFalse(Conversation(id = INBOX_ID).isChat())
-        for (c in listOf(chat, work, legacy)) {
+        // 固定写入前的时间戳：默认值会读墙钟，默认 Json 可能恰好省略同毫秒的 updatedAt。
+        val fixtures = listOf(chat, work, legacy).mapIndexed { index, c -> c.copy(updatedAt = index + 1L) }
+        for (c in fixtures) {
             val saved = Json.decodeFromString(Conversation.serializer(), Json.encodeToString(Conversation.serializer(), c))
             for (mode in listOf("chat", "work", null, "unknown")) {
                 val next = RemoteModes.conversation(saved, msg.copy(mode = mode))

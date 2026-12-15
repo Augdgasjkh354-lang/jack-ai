@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.os.Build
 import android.os.SystemClock
 import android.util.Base64
 import android.view.View
@@ -16,8 +17,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.jack.ai.data.ThemeMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -53,17 +57,16 @@ object PageCheck {
         return f.takeIf { it.path.startsWith(root.path + File.separator) && it.isFile }
     }
 
-    /** 测试脚本包一层：可以 await，返回值转成 JSON 存起来，出错记下错误。 */
-    internal fun wrap(script: String): String =
-        "window.__jackCheck=undefined;(async()=>{try{const v=await (async()=>{\n$script\n})();" +
-            "window.__jackCheck=JSON.stringify({ok:v===undefined?null:v})}catch(e){window.__jackCheck=JSON.stringify({error:String(e&&e.stack||e)})}})();"
+    internal fun wrap(script: String, marker: Boolean = false): String = studioScriptWrapper(script, marker)
 
     private val studioRenderer = Mutex()
 
-    internal suspend fun runStudio(ctx: Context, dir: File, page: File, script: String, options: StudioVisualOptions?): Result =
+    internal suspend fun runStudio(
+        ctx: Context, dir: File, page: File, script: String, options: StudioVisualOptions?, themeMode: ThemeMode,
+    ): Result =
         if (options == null) runPage(ctx, dir, page, script, 800, 1, 500, true, null)
         else studioRenderer.withLock {
-            runPage(ctx, dir, page, script, options.waitMs, options.frames, options.intervalMs, true, options)
+            runPage(ctx, dir, page, script, options.waitMs, options.frames, options.intervalMs, true, options, themeMode)
         }
 
     /** 兼容 check_page 的拼图结果。 */
@@ -72,10 +75,12 @@ object PageCheck {
 
     @SuppressLint("SetJavaScriptEnabled")
     /** [frames] 张截图、每隔 [intervalMs] 拍一张（看动画、游戏到底动没动），并排拼成一张。 */
-    private suspend fun runPage(ctx: Context, dir: File, page: File, script: String?, waitMs: Long, frames: Int, intervalMs: Long, trial: Boolean, options: StudioVisualOptions?): Result = withContext(Dispatchers.Main) {
+    private suspend fun runPage(ctx: Context, dir: File, page: File, script: String?, waitMs: Long, frames: Int, intervalMs: Long, trial: Boolean, options: StudioVisualOptions?, themeMode: ThemeMode = ThemeMode.SYSTEM): Result = withContext(Dispatchers.Main) {
         val log = mutableListOf<String>()
         val failed = mutableListOf<String>()
         val loaded = CompletableDeferred<Unit>()
+        val setupStart = SystemClock.elapsedRealtime()
+        var pageCommitMs: Long? = null
         val landscape = options?.landscape == true
         val cssW = if (landscape) CSS_H else CSS_W
         val cssH = if (landscape) CSS_W else CSS_H
@@ -85,14 +90,18 @@ object PageCheck {
         val host = if (trial) "a-${dir.parentFile!!.name}.jack.local" else HOST
         val records = if (trial) AppRecords(File(dir.parentFile, "records.db")) else null
         val main = android.os.Handler(android.os.Looper.getMainLooper())
-        val api = if (trial) AppBridge(page, {}, { message ->
-            main.post { if (log.size < MAX_LOG) log += "[error] ${message.take(500)}" }
-        }) else null
         var surface: StudioRenderSurface? = null
         var webView: WebView? = null
         var rendererGone = false
+        // 不传 ctx，禁止问线上模型；只把拒绝回给页面，让工作室脚本走离线分支。
+        val api = if (trial) AppBridge(page, {}, { message ->
+            main.post { if (log.size < MAX_LOG) log += "[error] ${message.take(500)}" }
+        }, eval = { reply -> if (!rendererGone) webView?.evaluateJavascript(reply, null) }) else null
         try {
-            if (options != null) surface = StudioRenderSurface(ctx.applicationContext, pxW, pxH, 320)
+            if (options != null) surface = StudioRenderSurface(
+                ctx.applicationContext, pxW, pxH, 320,
+                studioBackdrop(themeMode, ctx.resources.configuration.uiMode),
+            )
             val w = (surface?.webView() ?: WebView(ctx.applicationContext)).also { webView = it }
             if (trial) {
                 w.addJavascriptInterface(api!!, "JackBridge")
@@ -100,12 +109,14 @@ object PageCheck {
             }
             suspend fun js(code: String): String = suspendCancellableCoroutine { c -> w.evaluateJavascript(code) { if (c.isActive) c.resume(it ?: "null") } }
             fun str(raw: String) = runCatching { (Json.parseToJsonElement(raw) as? JsonPrimitive)?.content }.getOrNull().orEmpty()
-            w.settings.javaScriptEnabled = true
-            w.settings.domStorageEnabled = true
-            w.settings.allowFileAccess = false
-            w.settings.allowContentAccess = false
-            w.settings.useWideViewPort = true
-            w.setBackgroundColor(Color.WHITE)
+            if (trial) w.configureMiniApp(installed = true) else {
+                w.settings.javaScriptEnabled = true
+                w.settings.domStorageEnabled = true
+                w.settings.allowFileAccess = false
+                w.settings.allowContentAccess = false
+                w.settings.useWideViewPort = true
+                w.setBackgroundColor(Color.WHITE)
+            }
             w.webChromeClient = object : WebChromeClient() {
                 override fun onConsoleMessage(m: ConsoleMessage): Boolean {
                     if (log.size < MAX_LOG) {
@@ -131,6 +142,7 @@ object PageCheck {
                     }
                     val f = resolve(root, url.path.orEmpty())
                         ?: return WebResourceResponse("text/plain", "utf-8", 404, "Not Found", null, "".byteInputStream())
+                    if (trial) return WebResourceResponse(miniAppMime(f), null, f.inputStream())
                     val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
                         ?: when (f.extension.lowercase()) { "js", "mjs" -> "application/javascript"; "json" -> "application/json"; else -> "application/octet-stream" }
                     return WebResourceResponse(mime, "utf-8", f.inputStream())
@@ -140,6 +152,9 @@ object PageCheck {
                 }
                 override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, resp: WebResourceResponse) {
                     if (failed.size < 20) failed += "${if (trial) StudioDiagnostics.resource(request.url.toString()) else request.url}：HTTP ${resp.statusCode}"
+                }
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    if (options != null && pageCommitMs == null) pageCommitMs = SystemClock.elapsedRealtime() - setupStart
                 }
                 override fun onPageFinished(view: WebView, url: String) { loaded.complete(Unit) }
                 // 页面里点链接跳去别处：不跟
@@ -153,58 +168,111 @@ object PageCheck {
                 val html = withContext(Dispatchers.IO) { runtimePage(ctx, page, true, false, diagnostics = true) }
                 w.loadDataWithBaseURL("https://$host/", html, "text/html", "utf-8", null)
             } else w.loadUrl("https://$HOST/" + page.relativeTo(root).path.replace(File.separatorChar, '/'))
-            if (withTimeoutOrNull(20_000) { loaded.await() } == null) log += "[warning] 20 秒还没加载完，按现在的样子检查"
+            val loadCompleted = withTimeoutOrNull(20_000) { loaded.await() } != null
+            val loadMs = SystemClock.elapsedRealtime() - setupStart
+            if (!loadCompleted) log += "[warning] 20 秒还没加载完，按现在的样子检查"
             check(!rendererGone) { "工作室网页渲染进程已退出" }
-            if (trial) withTimeoutOrNull(1200) { js(StudioDiagnostics.start) }
+            if (trial && options == null) withTimeoutOrNull(1200) { js(StudioDiagnostics.start) }
             delay(waitMs.coerceIn(0, 10_000))
             check(!rendererGone) { "工作室网页渲染进程已退出" }
+
+            suspend fun captureFrames(renderer: StudioRenderSurface, visual: StudioVisualOptions): Pair<StudioVisualResult?, String?> {
+                try {
+                    if (visual.captureAt == StudioCaptureAt.SCRIPT_MARKER) {
+                        val marker = withTimeoutOrNull(15_000) {
+                            var r = str(js(STUDIO_MARKER_QUERY))
+                            while (r.isEmpty()) {
+                                delay(16)
+                                r = str(js(STUDIO_MARKER_QUERY))
+                            }
+                            r
+                        }
+                        check(marker == "mark") { "没有收到 studioCapture() 标记；未拍摄误导性的结束画面" }
+                    }
+                    val images = ArrayList<String>(visual.frames)
+                    val actual = ArrayList<Long>(visual.frames)
+                    val start = SystemClock.elapsedRealtime()
+                    repeat(visual.frames) { k ->
+                        if (k > 0) delay((start + k * visual.intervalMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+                        check(!rendererGone) { "工作室网页渲染进程已退出" }
+                        val dims = if (visual.region != null) {
+                            val raw = str(withTimeoutOrNull(1500) {
+                                js("JSON.stringify([(window.visualViewport&&visualViewport.width)||innerWidth,(window.visualViewport&&visualViewport.height)||innerHeight])")
+                            } ?: "null")
+                            org.json.JSONArray(raw)
+                        } else null
+                        images += renderer.capture(w, visual.region, dims?.getDouble(0) ?: 0.0, dims?.getDouble(1) ?: 0.0)
+                        actual += SystemClock.elapsedRealtime() - start
+                    }
+                    val orientation = if (landscape) "横屏" else "竖屏"
+                    val sync = if (Build.VERSION.SDK_INT < 29) " · 旧版系统仅以绘制回调同步" else ""
+                    val stamp = "隔离自动测试 · $orientation · ${visual.captureAt.label} · 帧回读完成 +${actual.joinToString(" / +")} ms$sync"
+                    return StudioVisualResult(images, stamp) to null
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    return null to (e.message ?: "无法取得测试渲染帧")
+                }
+            }
+
+            val renderer = surface
+            val during = options != null && renderer != null && options.captureAt != StudioCaptureAt.AFTER_SCRIPT
             var scriptResult: String? = null
+            var captured: Pair<StudioVisualResult?, String?> = null to null
             if (!script.isNullOrBlank()) {
-                scriptResult = withTimeoutOrNull(15_000) {
-                    js(wrap(script))
-                    var r = ""
-                    while (r.isEmpty()) { delay(100); r = str(js("window.__jackCheck||''")) }
-                    r
-                } ?: "{\"error\":\"测试脚本 15 秒没跑完\"}"
-                delay(400)
+                if (during) {
+                    withTimeoutOrNull(700) { js(StudioDiagnostics.start) }
+                    coroutineScope {
+                        val started = withTimeoutOrNull(1500) {
+                            js(wrap(script, marker = options.captureAt == StudioCaptureAt.SCRIPT_MARKER) + "void 0;")
+                            true
+                        } == true
+                        if (started) {
+                            val framesJob = async { captureFrames(renderer, options) }
+                            scriptResult = withTimeoutOrNull(15_000) {
+                                var r = str(js("window.__jackCheck||''"))
+                                while (r.isEmpty()) { delay(100); r = str(js("window.__jackCheck||''")) }
+                                r
+                            } ?: "{\"error\":\"测试脚本 15 秒没跑完\"}"
+                            captured = framesJob.await()
+                        } else {
+                            scriptResult = "{\"error\":\"测试脚本无法启动\"}"
+                            captured = null to "无法启动测试脚本，本次未截图"
+                        }
+                    }
+                } else {
+                    scriptResult = withTimeoutOrNull(15_000) {
+                        js(wrap(script))
+                        var r = ""
+                        while (r.isEmpty()) { delay(100); r = str(js("window.__jackCheck||''")) }
+                        r
+                    } ?: "{\"error\":\"测试脚本 15 秒没跑完\"}"
+                    // 保持旧检查的脚本收尾节奏；动态模式不走这段等待。
+                    delay(400)
+                }
             }
             check(!rendererGone) { "工作室网页渲染进程已退出" }
+            if (!during && options != null && renderer != null) {
+                withTimeoutOrNull(700) { js(StudioDiagnostics.start) }
+                captured = captureFrames(renderer, options)
+                // 在拍摄后补短采样，不推迟这一帧。
+                delay(180)
+            }
             val info = str(withTimeoutOrNull(3000) { js("JSON.stringify({title:document.title,width:document.documentElement.scrollWidth,height:document.documentElement.scrollHeight,text:(document.body&&document.body.innerText||'').length})") } ?: "null")
                 .let { runCatching { Json.parseToJsonElement(it) as JsonObject }.getOrNull() }
                 ?.let { o -> fun v(k: String) = (o[k] as? JsonPrimitive)?.content.orEmpty()
                     "标题「${v("title")}」，页面 ${v("width")}×${v("height")}（目标屏幕宽 $cssW），正文 ${v("text")} 字" + if ((v("width").toIntOrNull() ?: 0) > cssW + 4) "；比屏幕宽，会出现横向滚动" else "" }
                 .orEmpty()
             if (trial) {
-                val renderer = surface
-                val images = mutableListOf<String>()
-                val actual = mutableListOf<Long>()
-                val error = if (options != null && renderer != null) try {
-                    suspend fun viewport(): org.json.JSONArray {
-                        val raw = str(withTimeoutOrNull(1500) {
-                            js("JSON.stringify([(window.visualViewport&&visualViewport.width)||innerWidth,(window.visualViewport&&visualViewport.height)||innerHeight])")
-                        } ?: "null")
-                        return org.json.JSONArray(raw)
-                    }
-                    val start = SystemClock.elapsedRealtime()
-                    repeat(options.frames) { k ->
-                        if (k > 0) delay((start + k * options.intervalMs - SystemClock.elapsedRealtime()).coerceAtLeast(0))
-                        check(!rendererGone) { "工作室网页渲染进程已退出" }
-                        val dims = if (options.region != null) viewport() else null
-                        images += renderer.capture(w, options.region, dims?.getDouble(0) ?: 0.0, dims?.getDouble(1) ?: 0.0)
-                        actual += SystemClock.elapsedRealtime() - start
-                    }
-                    null
-                } catch (e: Exception) {
-                    if (e is kotlinx.coroutines.CancellationException) throw e
-                    e.message ?: "无法取得测试渲染帧"
-                } else null
+                val (visual, error) = captured
                 val d = StudioDiagnostics.parse(if (rendererGone) "null" else withTimeoutOrNull(1500) { js(StudioDiagnostics.read) } ?: "null")
-                val visual = images.takeIf { error == null && it.isNotEmpty() }?.let {
-                    StudioVisualResult(it.toList(), "隔离自动测试 · ${if (landscape) "横屏" else "竖屏"} · 帧回读完成时间 +${actual.joinToString(" / +")} ms")
+                val load = if (options == null) "" else {
+                    val engine = WebView.getCurrentWebViewPackage()?.versionName ?: "未知版本"
+                    "WebView $engine；首个可见提交 ${pageCommitMs?.let { "+${it} ms" } ?: "未收到"}；" +
+                        if (loadCompleted) "页面加载回调 +${loadMs} ms" else "页面加载回调超时"
                 }
                 return@withContext Result(
                     log + d.errors.map { "[error] $it" }, (failed + d.failed).distinct(),
-                    listOf(info, d.summary).filter { it.isNotBlank() }.joinToString("\n"),
+                    listOf(info, d.summary, load).filter { it.isNotBlank() }.joinToString("\n"),
                     scriptResult, null, false, visual, error,
                 )
             }
@@ -244,7 +312,9 @@ object PageCheck {
             api?.close()
             records?.close()
             surface?.close()
-            if (!rendererGone) webView?.let {
+            val closedView = webView
+            webView = null
+            if (!rendererGone) closedView?.let {
                 (it.parent as? android.view.ViewGroup)?.removeView(it)
                 it.stopLoading()
                 it.destroy()

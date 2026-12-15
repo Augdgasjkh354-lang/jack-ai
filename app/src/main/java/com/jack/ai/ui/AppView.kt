@@ -250,11 +250,36 @@ internal fun runtimePage(ctx: android.content.Context, file: File, installed: Bo
     return withShim(html, policy + flags + probe, sdk)
 }
 
+/** 自动检查和试用按同一视口规则、透明底和资源策略绘制；页面来源、设备接口和存档由各自宿主决定。 */
+@SuppressLint("SetJavaScriptEnabled")
+internal fun WebView.configureMiniApp(installed: Boolean) {
+    settings.javaScriptEnabled = true
+    if (installed) {
+        settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
+        settings.useWideViewPort = false // 按容器的 CSS 宽度排版，不启用桌面宽视口
+    }
+    settings.domStorageEnabled = true
+    settings.allowFileAccess = false
+    settings.allowContentAccess = false
+    settings.setGeolocationEnabled(false)
+    settings.mediaPlaybackRequiresUserGesture = true
+    setBackgroundColor(android.graphics.Color.TRANSPARENT)
+}
+
+internal fun miniAppMime(file: File): String = when (val ext = file.extension.lowercase()) {
+    "js", "mjs" -> "text/javascript"
+    "css" -> "text/css"
+    "wasm" -> "application/wasm"
+    "svg" -> "image/svg+xml"
+    "json" -> "application/json"
+    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+}
+
 /**
  * 显示一个小工具。inline 时高度跟着网页内容走（最高 maxHeightDp，超出就在里面滚动）；全屏时铺满。
  * 联网只放行几个前端库 CDN；点外部链接用浏览器打开；不能读手机文件。
  */
-@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+@SuppressLint("ClickableViewAccessibility")
 @Composable
 fun AppWebView(
     file: File, modifier: Modifier = Modifier, inline: Boolean = true, maxHeightDp: Int = 560,
@@ -321,14 +346,7 @@ fun AppWebView(
         modifier = sized,
         factory = { ctx ->
             WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                if (installed) settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.setGeolocationEnabled(false)
-                settings.mediaPlaybackRequiresUserGesture = true
-                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                configureMiniApp(installed)
                 val web = this
                 browser = web
                 if (installed && content.contains(GAME_SDK)) {
@@ -387,12 +405,7 @@ fun AppWebView(
                             val path = url.path.orEmpty().removePrefix("/")
                             val resource = runCatching { File(dir, path).canonicalFile }.getOrNull()
                             if (resource != null && path.split('/').none { it.startsWith(".") } && resource.path.startsWith(dir.canonicalPath + "/") && resource.isFile) {
-                                val type = when (resource.extension.lowercase()) {
-                                    "js", "mjs" -> "text/javascript"
-                                    "css" -> "text/css"
-                                    "wasm" -> "application/wasm"
-                                    else -> android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(resource.extension.lowercase()) ?: "application/octet-stream"
-                                }
+                                val type = miniAppMime(resource)
                                 runCatching { resource.inputStream() }.getOrNull()?.let { return WebResourceResponse(type, null, it) }
                             }
                         }
