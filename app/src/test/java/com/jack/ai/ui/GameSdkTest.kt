@@ -13,28 +13,29 @@ import org.robolectric.RobolectricTestRunner
 class GameSdkTest {
     private val ctx = ApplicationProvider.getApplicationContext<Application>()
 
+    private fun optedIn() = MiniApps.start(ctx, "SDK fixture").apply {
+        writeText("""<!doctype html><html><head><meta name="kavi-sdk" content="1"></head><body></body></html>""")
+    }
+
     @Test fun sdkOnlyLoadsInOptedInIndependentApps() {
-        val file = MiniApps.wind(ctx)
+        val file = optedIn()
         val marker = "window.KaviGame=Object.freeze("
         assertTrue(runtimePage(ctx, file, true, false).contains(marker))
         assertFalse(runtimePage(ctx, file, false, false).contains(marker))
         assertFalse(runtimePage(ctx, MiniApps.ledger(ctx), true, false).contains(marker))
     }
 
-    @Test fun updateKeepsEntryAndSaveButNeverInheritsBuiltinModelAccess() {
-        val file = MiniApps.wind(ctx)
-        assertTrue(MiniApps.originalWind(file))
+    @Test fun updateKeepsEntryAndSave() {
+        val file = optedIn()
         val studio = AppStudio(file)
         val progress = MiniApps.data(file).apply { parentFile!!.mkdirs(); writeText("42") }
-        studio.edit("trade.js", "console.log('test')")
+        studio.edit("main.js", "console.log('test')")
         val (token, trial) = studio.preview(ctx)
-        assertFalse(MiniApps.originalWind(trial))
+        assertTrue(trial.isFile)
         studio.result(token, true, "通过")
         studio.publish(token)
-        assertEquals(file, MiniApps.wind(ctx))
+        assertTrue(file in MiniApps.list(ctx))
         assertEquals("42", progress.readText())
-        assertFalse(MiniApps.originalWind(file))
-        studio.switch(0)
-        assertTrue(MiniApps.originalWind(file))
+        assertTrue(runtimePage(ctx, file, true, false).contains("window.KaviGame=Object.freeze("))
     }
 }

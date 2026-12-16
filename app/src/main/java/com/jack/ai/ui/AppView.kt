@@ -356,14 +356,14 @@ fun AppWebView(
                 val web = this
                 browser = web
                 if (installed && content.contains(GAME_SDK)) {
-                    val native = GameDevice(web, MiniApps.originalWind(file))
+                    val native = GameDevice(web, false)
                     device = native
                     addJavascriptInterface(native, "KaviDevice")
                 }
                 records?.let { addJavascriptInterface(it, "AppRecords") }
                 val api = AppBridge(file, { heightPx = it }, onError,
-                    // 只有内置原版能继续用旧小游戏接口。工作室正式版和试用不能绕过逐次授权及预算。
-                    if (installed && (MiniApps.preview(ctx, file) || !MiniApps.originalWind(file))) null else ctx.applicationContext
+                    // 独立应用只能通过工作室授权接口调用模型。
+                    if (installed) null else ctx.applicationContext
                 ) { js -> if (browser === web) web.evaluateJavascript(js, null) }
                 bridge = api
                 addJavascriptInterface(api, "JackBridge")

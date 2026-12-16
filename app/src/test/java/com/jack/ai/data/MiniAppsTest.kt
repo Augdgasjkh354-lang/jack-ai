@@ -49,16 +49,18 @@ class MiniAppsTest {
         assertTrue(copy in MiniApps.list(ctx))
     }
 
-    @Test fun windFindsTheMostRecentInstalledCopyWithoutUsingChatGames() {
-        val wind = MiniApps.wind(ctx)
-        val second = MiniApps.start(ctx, "另一份")
-        File(second.parentFile!!.parentFile, "wind-v1").createNewFile()
-        val chat = File(Workspace.dir(ctx, "other").apply { mkdirs() }, "index.html").apply { writeText("game") }
-        listOf(wind, second, chat).forEachIndexed { i, file ->
-            MiniApps.recent(file).apply { parentFile!!.mkdirs(); createNewFile(); setLastModified((i + 1) * 10000L) }
+    @Test fun retiredBuiltinsCanBeRemovedWithTheirSavesWithoutTouchingOtherGames() {
+        val retired = listOf("wind-v1", "shuangliu-life").map { marker ->
+            MiniApps.start(ctx, marker).also { File(it.parentFile!!.parentFile, marker).createNewFile() }
         }
-        assertEquals(listOf(chat, second, wind), MiniApps.list(ctx).filter { it in listOf(chat, second, wind) })
-        assertEquals(second, MiniApps.wind(ctx))
+        val other = MiniApps.start(ctx, "折柳簿")
+        (retired + other).forEach { SafeFile.writeText(MiniApps.data(it), "42") }
+        assertTrue(retired.all { MiniApps.isRetiredBundledGame(ctx, it) && it in MiniApps.list(ctx) })
+        assertFalse(MiniApps.isRetiredBundledGame(ctx, other))
+        assertTrue(retired.all { AppStudio(it).remove() })
+        assertTrue(retired.none { it.exists() || MiniApps.data(it).exists() })
+        assertEquals("42", MiniApps.data(other).readText())
+        assertTrue(other in MiniApps.list(ctx))
     }
 
     @Test fun recordsArePagedAndPersistAfterClose() {
