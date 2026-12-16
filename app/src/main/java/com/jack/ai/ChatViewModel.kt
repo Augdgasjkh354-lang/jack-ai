@@ -340,10 +340,20 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearAll() {
         viewModelScope.launch {
+            if (restoring.value) return@launch
+            if (_state.value.settings.remoteOn ||
+                RemoteService.activity.value.link != com.jack.ai.data.integrations.RemoteLink.OFF) {
+                core.toast("请先在设置里关闭远程连接，再清空本机聊天记录")
+                return@launch
+            }
             val disk = try {
-                withContext(core.ioSerial) { store.conversationsForDeletion() }
+                withContext(core.ioSerial) {
+                    val live = store.conversationsForDeletion()
+                    store.clearRemoteHistory()
+                    live
+                }
             } catch (_: java.io.IOException) {
-                core.toast("部分对话暂时读不出来，未清空。请检查存储后重试")
+                core.toast("未能确认已完整清空。请检查存储，再重新打开 Kavi 核对")
                 return@launch
             }
             if (restoring.value) return@launch

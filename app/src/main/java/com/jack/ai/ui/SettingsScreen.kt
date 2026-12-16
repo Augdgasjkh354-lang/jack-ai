@@ -609,7 +609,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清空全部聊天记录？") },
-            text = { Text("所有对话都会被永久删除，无法恢复。") },
+            text = { Text("会删除这台手机里的聊天记录（含远程对话副本）。远程站点的记录和已有备份不变。") },
             confirmButton = { TextButton(onClick = { vm.clearAll(); confirmClear = false }) { Text("清空") } },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
         )

@@ -22,6 +22,9 @@ private class CachedConv(val modified: Long, val length: Long, val conv: Convers
 private val pendingRepairs = HashSet<File>()
 private const val PREV_INTERVAL = 60 * 60 * 1000L
 
+@kotlinx.serialization.Serializable
+private data class RemoteHistoryFence(val epoch: String = "", val erased: Set<String> = emptySet())
+
 /** 聊天记录和项目存成手机里的 JSON 文件，设置存在 SharedPreferences。 */
 class Store(context: Context) {
     companion object {
@@ -351,7 +354,63 @@ class Store(context: Context) {
     }
     /** 远程连接的对话（从站点来的）：单独存一份，带着工具调用过程，下一轮接着用；App 里看到的是收件箱合进来的副本。 */
     fun loadRemoteConvs() = load("remote_convs.json", Conversation.serializer())
-    fun saveRemoteConvs(list: List<Conversation>) = save("remote_convs.json", Conversation.serializer(), list)
+    private val remoteFenceFile get() = File(app.noBackupFilesDir, "remote-history-fence.json")
+
+    private fun remoteFence(): RemoteHistoryFence = if (remoteFenceFile.exists()) try {
+        json.decodeFromString(RemoteHistoryFence.serializer(), SafeFile.readText(remoteFenceFile))
+    } catch (e: Exception) {
+        throw java.io.IOException("无法核对本机远程清理记录", e)
+    } else RemoteHistoryFence()
+
+    private fun remoteReceipt(id: String) = com.jack.ai.tools.TaskCheckpoint.keyOf(id)
+
+    /** 已清理的用户请求只有凭据、没有原文；旧请求即使再次下发也不能重新执行。 */
+    internal fun admitRemoteHistory(userId: String): String? = synchronized(LOCK) {
+        val fence = remoteFence()
+        fence.epoch.takeUnless { remoteReceipt(userId) in fence.erased }
+    }
+
+    /** 断开前已开始的操作结束较迟时，防止清理前的实例重新写回远程正文或收件箱。 */
+    internal fun writeRemoteHistory(epoch: String, c: Conversation, inbox: InboxItem? = null): Boolean = synchronized(LOCK) {
+        if (remoteFence().epoch != epoch) return@synchronized false
+        val list = loadRemoteConvs()
+        save("remote_convs.json", Conversation.serializer(), if (list.any { it.id == c.id })
+            list.map { if (it.id == c.id) c else it } else list + c)
+        if (inbox != null) addInbox(inbox)
+        true
+    }
+
+    /** 只改本机。不向站点发请求、不改外部备份。先保存防重凭据，再移除正文。 */
+    internal fun clearRemoteHistory() = synchronized(LOCK) {
+        if (loadSettings().remoteOn) throw java.io.IOException("请先关闭远程连接，再清空本机聊天记录")
+        val archives = dir.listFiles()?.filter { it.name == "remote_convs.json" || it.name.startsWith("remote_convs.json.") }
+            ?: throw java.io.IOException("无法读取本机远程记录")
+        val mainNames = setOf("remote_convs.json", "remote_convs.json.bak", "remote_convs.json.prev")
+        val old = remoteFence()
+        val receipts = old.erased.toMutableSet()
+        for (archive in archives.filter { it.name in mainNames }) {
+            val rows = try { json.decodeFromString(ListSerializer(Conversation.serializer()), SafeFile.readText(archive)) }
+            catch (e: Exception) { throw java.io.IOException("远程记录暂不可核对，未清理", e) }
+            for (conversation in rows) for (message in conversation.messages) {
+                if (message.role == "user") receipts += remoteReceipt(message.id)
+            }
+        }
+        SafeFile.writeText(remoteFenceFile, json.encodeToString(RemoteHistoryFence.serializer(), RemoteHistoryFence(newId(), receipts)))
+        val inbox = loadUnlocked("inbox.json", InboxItem.serializer())
+        if (inbox.any { it.remote }) save("inbox.json", InboxItem.serializer(), inbox.filterNot { it.remote })
+        // 旧副本里也不能保留已删除的远程正文，其他任务的副本继续保留。
+        val previousInbox = File(dir, "inbox.json.prev")
+        if (previousInbox.isFile) {
+            val previous = try { json.decodeFromString(ListSerializer(InboxItem.serializer()), SafeFile.readText(previousInbox)) }
+            catch (e: Exception) { throw java.io.IOException("收件箱旧副本暂不可核对", e) }
+            if (previous.any { it.remote }) SafeFile.writeText(previousInbox, json.encodeToString(
+                ListSerializer(InboxItem.serializer()), previous.filterNot { it.remote }))
+        }
+        archives.forEach { java.nio.file.Files.deleteIfExists(it.toPath()) }
+        val outbox = File(app.noBackupFilesDir, "remote-replies")
+        if (outbox.exists() && !outbox.deleteRecursively()) throw java.io.IOException("未能清理本机远程待发回执")
+        Unit
+    }
     fun loadProjects() = load("projects.json", Project.serializer())
     fun saveProjects(list: List<Project>) = save("projects.json", Project.serializer(), list)
 

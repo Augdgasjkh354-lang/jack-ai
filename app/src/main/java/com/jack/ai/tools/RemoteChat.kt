@@ -92,6 +92,10 @@ object RemoteChat {
             return@coroutineScope
         }
         val convId = "remote-" + m.conv
+        // 先记住清理代次，再读正文，避免跨过清理却拿到上一代的旧快照。
+        fun turnId(role: String) = java.util.UUID.nameUUIDFromBytes("$convId/${m.id}/$role".toByteArray()).toString()
+        val userId = turnId("user")
+        val historyEpoch = store.admitRemoteHistory(userId) ?: return@coroutineScope
         val stored = store.loadRemoteConvs().firstOrNull { it.id == convId }
         val resolved = RemoteModes.conversation(stored, m)
         if (resolved == null) {
@@ -100,8 +104,6 @@ object RemoteChat {
         }
         var conv: Conversation = resolved
         // 站点消息编号在同一对话内固定。已落盘的轮次即使重连后再收到，也不能再次调用工具。
-        fun turnId(role: String) = java.util.UUID.nameUUIDFromBytes("$convId/${m.id}/$role".toByteArray()).toString()
-        val userId = turnId("user")
         val answerId = turnId("assistant")
         if (conv.messages.any { it.id == userId }) {
             if (conv.messages.none { it.id == answerId }) {
@@ -131,7 +133,7 @@ object RemoteChat {
         val user = ChatMessage(id = userId, role = "user", content = m.text, attachments = atts,
             createdAt = now, contextPrefix = turnPrefix(conv, now))
         conv = conv.copy(messages = conv.messages + user, updatedAt = now)
-        saveConv(store, conv)
+        if (!store.writeRemoteHistory(historyEpoch, conv)) return@coroutineScope
 
         val skills = s.activeSkills().filter { !chat || it.id == SkillIds.WEB }
         val project: com.jack.ai.data.Project? = null
@@ -268,11 +270,11 @@ object RemoteChat {
             // 最后一次进度上传或文件上传可能长期阻塞，先在手机保存可核对的终态。
             val warning = runCatching {
                 val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
-                saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked,
-                    updatedAt = System.currentTimeMillis()))
-                store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
-                    result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
-                    work = conv.work, remoteMode = conv.remoteMode))
+                if (!store.writeRemoteHistory(historyEpoch, latest.copy(messages = latest.messages + answer,
+                        skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()),
+                    InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
+                        result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
+                        work = conv.work, remoteMode = conv.remoteMode))) return@withContext
             }.exceptionOrNull()?.let { "手机端未能完整保存这条回答，请先保留网页结果。" }
             // 旧站点也能工作：等最后一次进度写完，不能让迟到的进度盖住最终回复。
             pusher.join()
@@ -319,8 +321,4 @@ object RemoteChat {
 
     private fun RemoteFile.isImage() = type.startsWith("image/") || Regex("\\.(png|jpe?g|gif|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)
 
-    private fun saveConv(store: com.jack.ai.data.Store, c: Conversation) = synchronized(this) {
-        val list = store.loadRemoteConvs()
-        store.saveRemoteConvs(if (list.any { it.id == c.id }) list.map { if (it.id == c.id) c else it } else list + c)
-    }
 }
