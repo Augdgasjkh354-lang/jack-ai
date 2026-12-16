@@ -633,6 +633,7 @@ object Routines {
         val store = Store(ctx)
         val s = store.loadSettings()
         val source = r.projectScope(store.loadProjects())
+        Quota.requireAvailable(ctx, s)
         val ep = s.backgroundEndpoint() ?: return Outcome("needs_setup", com.jack.ai.tools.NO_KEY)
         val client = DeepSeekClient()
         val tavily = TavilyClient()
@@ -682,6 +683,7 @@ object Routines {
         var okCalls = 0
         var failedCalls = 0
         fun checkPolicy() {
+            Quota.requireAvailable(ctx, store.loadSettings())
             if (!r.sourceProjects.isNullOrEmpty() && r.projectScope(store.loadProjects())?.id != source?.id)
                 throw TaskCheckpoint.Blocked("任务的项目隐私范围已变更，请核对后继续。")
             val policy = BackgroundPolicy.evaluate(ctx)
@@ -982,6 +984,13 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             RunLog.finish(ctx, run, "review", error = "执行被中断，待核对进度和用量")
             throw e
         } catch (e: Exception) {
+            if (e is Quota.Reached) {
+                val why = e.message.orEmpty()
+                RunLog.finish(ctx, run, "waiting", note = why)
+                store.addInbox(r.inbox("本次未继续：$why。此前已完成的步骤不会自动重跑。", answerId = ticket.run))
+                Routines.notify(ctx, r.id, "额度已用完，任务未继续", why, openChat = r.convId)
+                return Result.success()
+            }
             if (e is com.jack.ai.tools.TaskCheckpoint.Delivered) {
                 RunLog.finish(ctx, run, "ok")
                 return Result.success()
@@ -1080,6 +1089,10 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             RunLog.finish(ctx, run, "review", error = "检查被中断，等待核对是否可以继续")
             throw e
         } catch (e: Exception) {
+            if (e is Quota.Reached) {
+                RunLog.finish(ctx, run, "waiting", note = e.message.orEmpty())
+                return Result.success()
+            }
             // 不能确定是否已经计费或提交时，不进入下一轮检查。
             if (e is TaskCheckpoint.Blocked) return review(store, r, e.message.orEmpty())
             RunLog.finish(ctx, run, "failed", error = com.jack.ai.tools.ToolSession.errorText(e), retry = true)

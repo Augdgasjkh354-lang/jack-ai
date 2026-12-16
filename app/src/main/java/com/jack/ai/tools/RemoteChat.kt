@@ -15,6 +15,7 @@ import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.GeneratedFile
 import com.jack.ai.data.InboxItem
+import com.jack.ai.data.Quota
 import com.jack.ai.data.Spill
 import com.jack.ai.data.integrations.RemoteApprovals
 import com.jack.ai.data.integrations.RemoteClient
@@ -65,7 +66,12 @@ object RemoteChat {
         val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
-        val catalog = RemoteModels(store.loadSettings())
+        val settings = store.loadSettings()
+        Quota.blocked(ctx, settings)?.let {
+            client.reply(m.id, Quota.message(it), emptyList(), emptyList(), "error", deferDelivery = !networkAllowed())
+            return@coroutineScope
+        }
+        val catalog = RemoteModels(settings)
         val s = catalog.forTurn(m.modelRef)
         if (s == null) {
             client.reply(m.id, "所选模型在手机上已不可用，请重新选择。", emptyList(), emptyList(), "error")
@@ -220,6 +226,7 @@ object RemoteChat {
                         ) "手机上的远程操作授权已变更，请停止操作。"
                         else replyEngine.execute(ctx, s, session, gate, name, args)
                     },
+                    beforeRequest = { _, _ -> Quota.requireAvailable(ctx, store.loadSettings()) },
                     onFinish = { end ->
                         if (replayScope != null && lastRequestHadTools && agent.terminalUnmodified && !agent.truncated) terminal = end
                     },
