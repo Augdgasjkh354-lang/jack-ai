@@ -252,7 +252,7 @@
     }finally{gl.getExtension('WEBGL_lose_context')?.loseContext()}
   }
   window.KaviGame=Object.freeze({
-    version:1,scene,canvas,particles,saves,remember,speak,play,probe3D,
+    version:1,ai:window.KaviAI,scene,canvas,particles,saves,remember,speak,play,probe3D,
     mute(value){muted=value;if(value)stopVoices()},
     haptic(){if(!stats.paused)host?.tick()},
     stats:()=>({...stats,heap:host?.heapMiB()??null}),
