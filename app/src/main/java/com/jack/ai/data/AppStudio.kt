@@ -34,6 +34,7 @@ class AppStudio(val entry: File) {
         report.delete()
     }
     fun prepare() = synchronized(lock) {
+        requireWritable()
         if (!draft.isDirectory) {
             check(source().isFile) { "正在使用的版本缺少入口，请恢复历史版本" }
             val temp = File(home, ".draft-${UUID.randomUUID()}")
@@ -102,11 +103,13 @@ class AppStudio(val entry: File) {
         } catch (e: Exception) { root.parentFile!!.deleteRecursively(); throw e }
     }
     fun result(token: String, ok: Boolean, message: String) = synchronized(lock) {
+        requireWritable()
         check(revision == token && draft.exists()) { "检查期间草稿有变动，请重新检查" }
         SafeFile.writeText(passed, if (ok) token else "")
         SafeFile.writeText(report, message.take(4000))
     }
     fun discard() = synchronized(lock) {
+        requireWritable()
         invalidate()
         check(draft.deleteRecursively())
     }
@@ -120,6 +123,7 @@ class AppStudio(val entry: File) {
         return state.toString()
     }
     fun publish(token: String) = synchronized(lock) {
+        requireWritable()
         check(home !in opened) { "请先关闭正在运行的正式应用" }
         check(ready && token == revision) { "草稿已改变，请重新检查和试用" }
         val id = maxOf(System.currentTimeMillis(), versions().first() + 1)
@@ -136,6 +140,7 @@ class AppStudio(val entry: File) {
         } finally { temp.deleteRecursively() }
     }
     fun switch(id: Long) = synchronized(lock) {
+        requireWritable()
         require(id in versions() && source(id).isFile)
         check(home !in opened) { "请先关闭正在运行的正式应用" }
         val data = MiniApps.data(entry)
@@ -185,6 +190,7 @@ class AppStudio(val entry: File) {
     }
 
     internal fun keepSave() = synchronized(lock) {
+        requireWritable()
         check(home !in opened) { "请先关闭正在运行的正式应用" }
         val file = MiniApps.data(entry)
         check(file.isFile && file.length() > 0) { "应用还没有写入存档" }
@@ -193,6 +199,7 @@ class AppStudio(val entry: File) {
     }
 
     internal fun restoreSave(point: SavePoint) = synchronized(lock) {
+        requireWritable()
         check(home !in opened) { "请先关闭正在运行的正式应用" }
         check(point in savePoints()) { "这份存档已移除" }
         val saved = File(saves, point.name)
@@ -211,18 +218,44 @@ class AppStudio(val entry: File) {
     }
 
     internal fun remove() = synchronized(lock) {
+        requireWritable()
         check(home !in opened) { "请先关闭正在运行的正式应用" }
         home.deleteRecursively()
     }
 
-    fun running(open: Boolean) = synchronized(lock) {
+    fun running(open: Boolean): Boolean = synchronized(lock) {
+        if (open && archiving) return@synchronized false
         val n = (opened[home] ?: 0) + if (open) 1 else -1
         if (n <= 0) opened.remove(home) else opened[home] = n
+        true
     }
 
     companion object {
         private val lock = Any()
         private val opened = mutableMapOf<File, Int>()
+
+        private var archiving = false
+        private var installing = 0
+
+        private fun requireWritable() {
+            check(!archiving) { "正在备份或恢复工作室应用，请稍后再试" }
+        }
+
+        internal fun <T> archive(block: () -> T): T {
+            synchronized(lock) {
+                requireWritable()
+                check(opened.isEmpty() && installing == 0) { "请先关闭正在运行的应用，或等应用安装完再备份和恢复" }
+                archiving = true
+            }
+            // 压缩、刷盘可能很久，界面打开应用时立即拿到清楚的拒绝，不在主线程等文件锁。
+            try { return block() } finally { synchronized(lock) { archiving = false } }
+        }
+
+        internal fun <T> install(block: () -> T): T {
+            synchronized(lock) { requireWritable(); installing++ }
+            try { return block() } finally { synchronized(lock) { installing-- } }
+        }
+
         fun bound(ctx: Context, conversation: String): AppStudio? {
             val home = MiniApps.root(ctx).listFiles().orEmpty().firstOrNull {
                 File(it, "developer").takeIf(File::isFile)?.readText() == conversation

@@ -220,7 +220,26 @@
   function remember(actor,event){
     actor.memory=[...(actor.memory||[]),String(event).slice(0,180)].slice(-8)
   }
-  async function speak(actor,world,fallback){
+  async function speak(actor,world,fallback,ai){
+    if(ai!==undefined){
+      // 新接口须显式选择已授权模型，并且只发送调用者筛选过的数据，不退回旧付费通道。
+      const {model,requestKey,filter,signal}=ai??{}
+      const invalid=message=>Object.assign(new Error(message),{name:'KaviAIError',code:'invalid_request',possibleCharge:false})
+      if(typeof model!=='string'||!model.trim()||typeof requestKey!=='string'||
+        !/^[A-Za-z0-9][A-Za-z0-9_-]{15,79}$/.test(requestKey)||typeof filter!=='function'){
+        throw invalid('AI 角色需要已经授权的模型编号、稳定的动作编号和状态筛选函数')
+      }
+      if(!window.KaviAI)return fallback
+      let content
+      try{content=JSON.stringify(filter(actor,world))}catch{}
+      if(!content)throw invalid('筛选后的游戏状态必须是可转换为 JSON 的数据')
+      const result=await window.KaviAI.generate({model,requestKey,signal,maxOutputTokens:100,
+        messages:[
+          {role:'system',content:'扮演游戏角色。只根据提供的游戏状态给玩家一句简短建议，不执行操作、不编造事实。'},
+          {role:'user',content}
+        ],fallback:()=>fallback})
+      return result.local?fallback:result.text.trim().slice(0,100)||fallback
+    }
     try{
       const answer=await jack.ask(JSON.stringify({name:actor.name,history:actor.memory,world}),
         {keep:false,max:100,system:'扮演商港的居民。根据自己的历史与行情给船长一句建议，中文不超过45字，不要虚构价格。'})

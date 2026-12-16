@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.jack.ai.tools.TaskResult
 import com.jack.ai.tools.TaskStatus
+import com.jack.ai.tools.TaskCheckpoint
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -24,6 +25,9 @@ import com.jack.ai.data.integrations.Mcp
 /** 一条微信私聊消息（只有对方发来的；自己发的不会弹通知）。 */
 @Serializable
 data class WeChatMsg(val from: String, val text: String, val at: Long)
+
+@Serializable
+internal data class WeChatBatch(val id: String, val at: Long, val messages: List<WeChatMsg>, val reviewOnly: Boolean = false)
 
 /**
  * 微信通知 → Kavi 分析 → 客户记录 → 推到手机。
@@ -146,60 +150,72 @@ $logSkill"""
     }
 }
 
-/** 到点把攒着的微信消息整批交给后台 Kavi。没处理成就放回去，稍后再试。 */
+/** 批次先落盘再执行，系统回收时只认同一执行号的可靠断点。 */
 class WeChatWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
     override suspend fun doWork(): Result =
-        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker { runAdmitted() }
+        (applicationContext as com.jack.ai.KaviApp).replyEngine.withWorker {
+            try { runAdmitted() } catch (_: java.io.IOException) {
+                Routines.notify(applicationContext, "wechat-storage", "微信消息待核对", "请检查剩余空间和本机工作记录")
+                Result.retry()
+            }
+        }
 
     private suspend fun runAdmitted(): Result {
         val ctx = applicationContext
         val store = Store(ctx)
         val s = store.loadSettings()
-        if (!s.wechatWatch) {
-            store.takeWeChat()
+        if (!s.wechatWatch) return Result.success()
+        val batch = store.claimWeChat() ?: return Result.success()
+        val messages = batch.messages
+        val checkpoint = TaskCheckpoint.file(ctx.filesDir, WeChat.CONV_ID)
+        fun done(): Result {
+            TaskCheckpoint.delivered(checkpoint, batch.id)
+            store.finishWeChat(batch.id)
             return Result.success()
         }
-        val batch = store.takeWeChat()
-        if (batch.isEmpty()) return Result.success()
-        val r = Routine(id = WeChat.CONV_ID, kind = "task", title = WeChat.TITLE, prompt = WeChat.prompt(batch),
+        fun review(why: String): Result {
+            store.addInbox(InboxItem(WeChat.CONV_ID, WeChat.CONV_ID, WeChat.TITLE, WeChat.summary(messages),
+                "$why\n\n这批消息：\n" + WeChat.transcript(messages), answerId = batch.id))
+            Routines.notify(ctx, WeChat.CONV_ID, "微信消息待核对", "未自动重试，打开查看保留的记录", openChat = WeChat.CONV_ID)
+            return done()
+        }
+        if (batch.reviewOnly) return review("这批记录来自还原的备份，旧设备可能已经执行过。请核对后手动处理。")
+
+        val r = Routine(id = WeChat.CONV_ID, kind = "task", title = WeChat.TITLE, prompt = WeChat.prompt(messages),
             hour = 0, minute = 0, convId = WeChat.CONV_ID, work = true)
-        val now = SimpleDateFormat("yyyy-MM-dd EEEE HH:mm", Locale.ENGLISH).format(Date())
+        val now = SimpleDateFormat("yyyy-MM-dd EEEE HH:mm", Locale.ENGLISH).format(Date(batch.at))
         val brief = "【Background: WeChat client messages】It is now $now. {User} turned on 「微信消息交给 Kavi」 in settings; you're going through the WeChat private messages they just received, in the background. " +
             "Record each client's situation, and push anything urgent to their phone. {User} isn't online and can't be asked anything. "
         val result = try {
-            com.jack.ai.tools.runBackgroundWork(ctx, r, allow = WeChat::allow, brief = brief, model = s.backgroundModelKey() ?: MODEL_FLASH)
+            com.jack.ai.tools.runBackgroundWork(ctx, r, allow = WeChat::allow, brief = brief,
+                model = s.backgroundModelKey() ?: MODEL_FLASH, runId = batch.id, keepCheckpoint = true)
         } catch (e: kotlinx.coroutines.CancellationException) {
-            // 被系统停掉：消息放回去，WorkManager 会再排
-            store.putBackWeChat(batch)
             throw e
+        } catch (_: TaskCheckpoint.Delivered) {
+            store.finishWeChat(batch.id)
+            return Result.success()
+        } catch (e: TaskCheckpoint.Blocked) {
+            return review(e.message.orEmpty())
         } catch (e: Exception) {
             TaskResult(com.jack.ai.tools.ToolSession.errorText(e), status = TaskStatus.FAILED)
         }
-        val summary = WeChat.summary(batch)
+        val summary = WeChat.summary(messages)
         when (result.status) {
             TaskStatus.OK -> {
                 val (quiet, text) = WeChat.judge(result.text)
                 if (!quiet) {
-                    store.addInbox(InboxItem(r.id, WeChat.CONV_ID, WeChat.TITLE, summary, text, files = result.files, work = true))
-                    // 推送靠连接器；一个连接器都没开时，至少在这台手机上说一声
+                    store.addInbox(InboxItem(r.id, WeChat.CONV_ID, WeChat.TITLE, summary, text,
+                        files = result.files, work = true, answerId = batch.id))
+                    // 推送靠连接器；一个连接器都没开时，至少在这台手机上说一声。
                     if (s.mcpServers.none { it.enabled }) Routines.notify(ctx, r.id, "Kavi：客户消息", text.take(300), openChat = WeChat.CONV_ID)
                 }
             }
-            TaskStatus.NEEDS_SETUP -> {
-                store.addInbox(InboxItem(r.id, WeChat.CONV_ID, WeChat.TITLE, summary, result.text + "\n\n这批消息：\n" + WeChat.transcript(batch)))
-                Routines.notify(ctx, r.id, "微信消息没分析", "还没配置好模型（API Key）", openChat = WeChat.CONV_ID)
-            }
+            TaskStatus.NEEDS_SETUP -> return review(result.text)
             TaskStatus.FAILED -> {
-                if (runAttemptCount < 2) {
-                    store.putBackWeChat(batch)
-                    return Result.retry()
-                }
-                // 最后一次也没成：原文留在对话里，不丢
-                store.addInbox(InboxItem(r.id, WeChat.CONV_ID, WeChat.TITLE, summary,
-                    "这批微信消息没分析成：${result.text}\n\n原文：\n" + WeChat.transcript(batch)))
-                Routines.notify(ctx, r.id, "微信消息没分析成", Routines.reasonKind(result.text) + "，打开看详情", openChat = WeChat.CONV_ID)
+                if (runAttemptCount < 2) return Result.retry()
+                return review("这批微信消息没分析成：${result.text}")
             }
         }
-        return Result.success()
+        return done()
     }
 }

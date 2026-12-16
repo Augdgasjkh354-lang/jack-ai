@@ -52,12 +52,15 @@ import com.jack.ai.data.Conversation
 import com.jack.ai.data.Pricing
 import com.jack.ai.data.integrations.GptApiPrice
 import com.jack.ai.data.CacheSample
+import com.jack.ai.data.StudioAiLedger
 import com.jack.ai.data.UsageDay
 import com.jack.ai.data.costYuan
 import com.jack.ai.data.modelLabel
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal fun tokens(n: Long): String = when {
     n >= 1_000_000 -> String.format(Locale.US, "%.2fM", n / 1e6)
@@ -72,7 +75,23 @@ internal fun yuan(d: Double): String = when {
 }
 
 private val List<UsageDay>.total get() = sumOf { it.prompt + it.completion }
-private val List<UsageDay>.money get() = sumOf { it.costYuan() ?: 0.0 }
+/** 不把未计价折成零，也不把已计价（可能是估算）称作实扣。 */
+internal data class UsageCostSummary(val recordedYuan: Double?, val unpricedCalls: Long, val hasEntries: Boolean) {
+    val amountText: String get() = recordedYuan?.let(::yuan) ?: if (hasEntries) "未计价" else "暂无记录"
+    val hasUnpriced: Boolean get() = unpricedCalls > 0 || (hasEntries && recordedYuan == null)
+}
+
+internal fun summarizeUsageCost(days: List<UsageDay>): UsageCostSummary {
+    var amount: Double? = null
+    var unpriced = 0L
+    for (day in days) {
+        val cost = day.costYuan()
+        val calls = day.requests.coerceAtLeast(0)
+        if (cost != null) amount = (amount ?: 0.0) + cost
+        unpriced += (if (cost == null) calls else day.unpriced.coerceIn(0, calls)).toLong()
+    }
+    return UsageCostSummary(amount, unpriced, days.isNotEmpty())
+}
 
 /** 命中率写成百分数，保留两位小数（99.87%）；整数除会把 99.9% 截成 99%。 */
 fun hitPercent(hit: Long, total: Long): String =
@@ -115,19 +134,25 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
         val monthList = list.filter { it.date.startsWith(month) }
         val colors = MaterialTheme.colorScheme
         val budget = state.settings.monthlyBudget
+        val monthCost = summarizeUsageCost(monthList)
         Column(
             Modifier.padding(padding).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            Text("常规模型与工具费用 · 本机记账，可能含估算", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                listOf("今天" to todayList, "本月" to monthList, "全部" to list).forEach { (label, l) ->
+                listOf(Triple("今天", todayList, summarizeUsageCost(todayList)),
+                    Triple("本月", monthList, monthCost), Triple("全部", list, summarizeUsageCost(list))).forEach { (label, l, cost) ->
                     Card(Modifier.weight(1f)) {
-                        Column(Modifier.padding(14.dp)) {
+                        Column(Modifier.padding(12.dp)) {
                             Text(label, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
-                            // 和全 App 一样用无衬线；数字等宽，三格对得齐
-                            Text(yuan(l.money), style = MaterialTheme.typography.titleLarge.tabular, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
-                                maxLines = 1, softWrap = false)
-                            Text(tokens(l.total) + " token", style = MaterialTheme.typography.labelMedium.tabular, color = colors.onSurfaceVariant)
+                            Text(if (usage == null) "—" else cost.amountText,
+                                style = if (cost.recordedYuan == null) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.titleMedium.tabular,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                            if (usage != null) Text(tokens(l.total) + " token",
+                                style = MaterialTheme.typography.labelMedium.tabular, color = colors.onSurfaceVariant)
+                            if (cost.unpricedCalls > 0) Text("${cost.unpricedCalls} 次未计价",
+                                style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                         }
                     }
                 }
@@ -163,7 +188,7 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("每月预算", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        Text("常规用量月预算提醒", style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                         TextButton(onClick = { editBudget = true }) { Text(if (budget > 0) "修改" else "设置") }
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -173,14 +198,20 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
                         TextButton(onClick = { editWorkLimit = true }) { Text("修改") }
                     }
                     if (budget > 0) {
-                        val spent = monthList.money
-                        SoftBar((spent / budget).toFloat(), if (spent >= budget) colors.error else colors.primary)
-                        Text("本月已花 ${yuan(spent)} / ${yuan(budget)}",
+                        monthCost.recordedYuan?.let { recorded ->
+                            SoftBar((recorded / budget).toFloat(), if (recorded >= budget) colors.error else colors.primary)
+                        }
+                        val amount = if (usage == null) "读取中" else monthCost.amountText
+                        val missing = if (monthCost.unpricedCalls > 0) " · 另有 ${monthCost.unpricedCalls} 次未计价" else ""
+                        Text("本月记账 $amount / 提醒线 ${yuan(budget)}$missing",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-                    } else {
                     }
+                    Text("工作室 AI 单独统计。未计价请求和标准 API 参考不进此预算。",
+                        style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
             }
+
+            StudioAiAccountingCard()
 
             // ---- DeepSeek 时段 ----
             // 一行状态，不是警告：高峰用琥珀色的小点，空闲用绿色，不再整行红字
@@ -198,23 +229,26 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
-                    Text("最近 14 天（元）", style = MaterialTheme.typography.titleSmall)
+                    Text("常规用量 · 最近 14 天（元）", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.height(12.dp))
                     val days = (13 downTo 0).map { back ->
                         val c = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -back) }
                         fmt.format(c.time)
                     }
-                    val values = days.map { d -> list.filter { it.date == d }.money }
-                    val max = (values.maxOrNull() ?: 0.0).coerceAtLeast(0.0001)
+                    val byDate = remember(list) { list.groupBy { it.date } }
+                    val values = days.map { d -> summarizeUsageCost(byDate[d].orEmpty()) }
+                    val max = (values.maxOfOrNull { it.recordedYuan ?: 0.0 } ?: 0.0).coerceAtLeast(0.0001)
                     val bar = colors.primary
                     val empty = colors.outlineVariant
+                    val unknown = Hue.AMBER.color
                     Canvas(Modifier.fillMaxWidth().height(120.dp)) {
                         val gap = 6.dp.toPx()
                         val w = (size.width - gap * (values.size - 1)) / values.size
-                        values.forEachIndexed { i, v ->
+                        values.forEachIndexed { i, cost ->
+                            val v = cost.recordedYuan ?: 0.0
                             val h = if (v == 0.0) 3.dp.toPx() else (size.height * (v / max).toFloat()).coerceAtLeast(4.dp.toPx())
                             drawRoundRect(
-                                color = if (v == 0.0) empty else bar,
+                                color = if (cost.hasUnpriced) unknown else if (v == 0.0) empty else bar,
                                 topLeft = Offset(i * (w + gap), size.height - h),
                                 size = Size(w, h),
                                 cornerRadius = CornerRadius(4.dp.toPx()),
@@ -224,21 +258,24 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
                     Row(Modifier.fillMaxWidth().padding(top = 6.dp)) {
                         Text(days.first().drop(5), style = MaterialTheme.typography.labelSmall, color = colors.outline)
                         Spacer(Modifier.weight(1f))
-                        Text("今天 ${yuan(values.last())}", style = MaterialTheme.typography.labelSmall, color = colors.outline)
+                        Text("今天 ${if (usage == null) "—" else values.last().amountText}", style = MaterialTheme.typography.labelSmall, color = colors.outline)
                     }
+                    if (values.any { it.hasUnpriced }) Text("橙色表示当天有未计价请求，柱高仅含已计价金额。",
+                        style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 }
             }
 
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("本月按模型", style = MaterialTheme.typography.titleSmall)
+                    Text("常规用量 · 本月按模型", style = MaterialTheme.typography.titleSmall)
                     if (monthList.any { GptApiPrice.isAstra63(it.model) } ||
                         state.settings.providers.any { p -> p.models.any { GptApiPrice.isAstra63(it.id) } }) {
                         Text(astraReferenceText(), style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
-                    if (monthList.isEmpty()) Text("本月还没有用量", color = colors.outline)
+                    if (usage == null) Text("正在读取", color = colors.outline)
+                    else if (monthList.isEmpty()) Text("本月还没有用量", color = colors.outline)
                     monthList.groupBy { it.model }.forEach { (m, l) ->
-                        val priced = l.any { it.costYuan() != null }
+                        val cost = summarizeUsageCost(l)
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
                                 Text(modelLabel(m))
@@ -247,11 +284,13 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
                                     style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                                 )
                             }
-                            Text(if (priced) yuan(l.money) else "未计价", color = colors.primary)
+                            Text(cost.amountText, color = colors.primary)
                         }
+                        if (cost.unpricedCalls > 0) Text("${cost.unpricedCalls} 次未计价",
+                            style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                         val n = l.sumOf { it.apiReferenceRequests }
-                        if (n > 0) Text("API 参考 " + usdText(l.sumOf { it.apiReferenceUsd }) +
-                            " · 覆盖 $n/${l.sumOf { it.requests }} 次，不计入支出",
+                        if (n > 0) Text("标准 API 参考 " + usdText(l.sumOf { it.apiReferenceUsd }) +
+                            " · 可折算 $n/${l.sumOf { it.requests }} 次，不计入支出",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
@@ -295,7 +334,7 @@ fun UsageScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit) {
         fun saveBudget() { vm.updateSettings { it.copy(monthlyBudget = (text.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)) }; editBudget = false }
         AlertDialog(
             onDismissRequest = { editBudget = false },
-            title = { Text("每月预算") },
+            title = { Text("常规用量月预算提醒") },
             text = {
                 OutlinedTextField(
                     value = text, onValueChange = { text = it.filter { ch -> ch.isDigit() || ch == '.' } },
@@ -432,7 +471,59 @@ private fun ContextCard(vm: ChatViewModel, conv: Conversation?) {
     }
 }
 
-/** 每个工具调了几次、失败几次，失败多的排前面：用来看哪个工具不好用。 */
+private fun studioYuan(micros: Long): String = "¥" + java.math.BigDecimal.valueOf(micros, 6).stripTrailingZeros().toPlainString()
+
+internal fun StudioAiLedger.Snapshot.accountingLines(): List<String> = buildList {
+    if (chargedCalls > 0) add("服务方回报费用 ${studioYuan(settledMicros)} · $chargedCalls 笔")
+    if (estimatedCalls > 0) add("本机估算费用 ${studioYuan(estimatedMicros)} · $estimatedCalls 笔")
+    val pending = reservedCalls + ambiguousCalls
+    if (pending > 0) add("未决预留 ${studioYuan(reservedMicros + ambiguousMicros)} · $pending 笔（不代表扣款）")
+    if (usage.reported > 0 || pending > 0) {
+        val awaiting = (usage.unreported - notSentCalls).coerceAtLeast(0)
+        val measured = if (usage.reported > 0) " · ${tokens(usage.promptTokens + usage.completionTokens)} Token" else ""
+        add("已取得用量 ${usage.reported}/${usage.reported + awaiting} 笔$measured")
+    }
+    if (notSentCalls > 0) add("确认未发送 $notSentCalls 笔")
+    if (isEmpty()) add("暂无记录")
+}
+
+@Composable
+private fun StudioAiAccountingCard() {
+    val ctx = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    val read by produceState<Result<StudioAiLedger.Statistics>?>(null, ctx) {
+        value = withContext(Dispatchers.IO) { runCatching { StudioAiLedger(ctx).statistics() } }
+    }
+    val colors = MaterialTheme.colorScheme
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("工作室 AI · 本机账本", style = MaterialTheme.typography.titleSmall)
+            val result = read
+            val stats = result?.getOrNull()
+            if (stats == null) {
+                Text(if (result == null) "正在读取" else "暂时读不到工作室账本，费用未知。",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+            } else {
+                val dailyCap = StudioAiLedger.GLOBAL_DAILY_MICROS
+                val studioUsed = stats.today.totalMicros
+                Text("全部应用今日占用 ${studioYuan(studioUsed)} / ${studioYuan(dailyCap)}", style = MaterialTheme.typography.bodyMedium)
+                SoftBar((studioUsed.toDouble() / dailyCap).toFloat(), if (studioUsed >= dailyCap) colors.error else colors.primary)
+                Text("单应用每天最多 ${studioYuan(StudioAiLedger.APP_DAILY_MICROS)}；含未决预留，按 UTC 日切换（北京时间 08:00）。",
+                    style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                stats.today.accountingLines().forEach { line ->
+                    Text(line, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                Text("${stats.utcToday.toString().take(7)} · 本月（UTC）", style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 4.dp))
+                stats.month.accountingLines().forEach { line ->
+                    Text(line, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                Text("本机记录不等于服务方账单。这里的费用和预留不计入常规月预算提醒或 ChatGPT 套餐用量。",
+                    style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
+            }
+        }
+    }
+}
+
 /** 最近每一次请求：输入多少、缓存命中多少。看哪里的缓存没命中。 */
 @Composable
 @OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
@@ -483,9 +574,9 @@ private fun RecentRequestsCard() {
                 // 旧记录只有逐次明细能重算，不能用月累计输入套长上下文价。
                 val reference = r.apiReferenceUsd ?: GptApiPrice.usd(r.model, r.prompt, hit ?: 0, r.completion)
                 if (reference != null) {
-                    val recorded = r.cost?.let { "记账 " + yuan(it) } ?: "账单未计价"
+                    val recorded = r.cost?.let { "本机记账 " + yuan(it) } ?: "本机未计价"
                     val note = if (hit == null) " · 未知命中按普通输入" else ""
-                    Text("$recorded · API 参考 ${usdText(reference)}$note",
+                    Text("$recorded · 标准 API 参考 ${usdText(reference)}$note",
                         style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
                 why?.let { Text("↳ $it", style = MaterialTheme.typography.bodySmall, color = colors.error) }
@@ -495,6 +586,7 @@ private fun RecentRequestsCard() {
     }
 }
 
+/** 每个工具调了几次、失败几次，失败多的排前面：用来看哪个工具不好用。 */
 @Composable
 private fun ToolStatsCard(vm: ChatViewModel) {
     val stats by produceState<List<com.jack.ai.data.ToolStat>?>(null) { value = vm.loadToolStats() }
@@ -677,7 +769,7 @@ internal fun astraReferenceText(): String {
     return "GPT-6.3 Astra · API 标准价（美元 / 百万 Token）\n" +
         "普通输入 / 缓存命中 / 输出：${rates(r.input, r.cached, r.output)}\n" +
         "单次输入超过 ${tokens(GptApiPrice.LONG_CONTEXT.toLong())}：${rates(r.longInput, r.longCached, r.longOutput)}\n" +
-        "折算不含缓存写入费，未返回命中数按普通输入。套餐不另扣款。"
+        "折算不含缓存写入费，未返回命中数按普通输入。这是 API 参考，不是账单；套餐调用不另扣款。"
 }
 
 /** 美元金额，后面带约合人民币。 */
@@ -698,19 +790,22 @@ private fun GptValue(m: com.jack.ai.data.integrations.ChatGptUsage.Window, since
         Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(colors.primary.copy(alpha = 0.08f)).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        Text("按 API 官方价算，最近 30 天值", style = MaterialTheme.typography.bodyMedium)
-        Text(usdText(m.usd), style = MaterialTheme.typography.titleMedium.tabular, color = colors.primary)
-        val plans = listOf("Plus" to 20, "Pro" to 200)
-        Text(
-            plans.joinToString("；") { (name, fee) ->
-                val r = m.usd / fee
-                "$name（月费 $fee 美元）的 " + if (r >= 1) String.format(java.util.Locale.US, "%.1f 倍", r) else String.format(java.util.Locale.US, "%.1f%%", r * 100)
-            },
-            style = MaterialTheme.typography.bodySmall.tabular, color = colors.onSurfaceVariant,
-        )
+        Text("最近 30 天 · 标准 API 参考", style = MaterialTheme.typography.bodyMedium)
+        val hasEstimate = m.requests > m.unpriced
+        Text(if (hasEstimate) usdText(m.usd) else "暂无可折算金额", style = MaterialTheme.typography.titleMedium.tabular, color = colors.primary)
+        if (hasEstimate) {
+            val plans = listOf("Plus" to 20, "Pro" to 200)
+            Text(
+                plans.joinToString("；") { (name, fee) ->
+                    val r = m.usd / fee
+                    "$name（月费 $fee 美元）的 " + if (r >= 1) String.format(java.util.Locale.US, "%.1f 倍", r) else String.format(java.util.Locale.US, "%.1f%%", r * 100)
+                },
+                style = MaterialTheme.typography.bodySmall.tabular, color = colors.onSurfaceVariant,
+            )
+        }
         val days = since?.let { ((now - it) / 86_400_000L + 1).coerceAtMost(30) }
         val notes = buildList {
-            if (days != null && days < 30) add("才记了 $days 天，按这个速度一个月约 ${usdText(m.usd * 30 / days)}")
+            if (hasEstimate && days != null && days in 1..29) add("才记了 $days 天，按这个速度一个月约 ${usdText(m.usd * 30 / days)}")
             if (m.unpriced > 0) add("${m.unpriced} 次没算进去（旧版本记的，或者模型不在价目表里）")
             add("按 OpenAI API 标准档估算，未返回命中数的按普通输入价，不含显式写入缓存费；只算 Kavi 这边用的")
         }

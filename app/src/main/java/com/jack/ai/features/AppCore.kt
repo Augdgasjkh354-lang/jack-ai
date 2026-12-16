@@ -123,13 +123,25 @@ class AppCore(val app: Application, val store: Store, val scope: CoroutineScope)
         }
     }
 
+    private val deletedConversations = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    internal fun recordConversationDeletes(ids: Collection<String>) {
+        deletedConversations.addAll(ids)
+    }
+
+    internal fun saveConversationState() {
+        val deleted = deletedConversations.toSet()
+        store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() }, deleted)
+        deletedConversations.removeAll(deleted)
+    }
+
     private val failedConversationSave = java.util.concurrent.atomic.AtomicBoolean(false)
 
     internal fun flushConversations() {
         if (restorationNeedsRestart) throw java.io.IOException("请重新打开 Kavi 后再备份")
         if (!saveQueued.getAndSet(false) && !failedConversationSave.get()) return
         try {
-            store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() })
+            saveConversationState()
             failedConversationSave.set(false)
         } catch (e: java.io.IOException) {
             // 保留内存中的版本，下一次显式保存、备份或恢复时仍会先尝试写入。

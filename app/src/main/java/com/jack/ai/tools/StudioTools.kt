@@ -74,8 +74,8 @@ internal suspend fun ToolSession.studioTool(args: JsonObject): String = withCont
             "context" -> buildString {
                 appendLine("入口：${studio.entry.name}，当前版本：${studio.current}。以下为草稿，正式存档不可读。")
                 appendLine(studio.summary())
-                appendLine("正式全屏应用可用 jack.ai：先 await jack.ai.models() 由用户选择允许的模型，再用 generate({model,messages,responseFormat,tools,maxOutputTokens,onDelta,signal,fallback})。只传玩家同意的必要数据；工具调用只是建议，由游戏校验，重要操作需确认。检查、草稿试用和离线必须保留本地逻辑，禁止在页面里填 API 密钥。")
-                appendLine("""游戏在 head 前4096字符加 <meta name="kavi-sdk" content="1">，宿主自动注入 KaviGame。scene(name,assets=>({step(dt,pad){},draw(t){},button(i){},pause(){},resume(){},exit(){}})) 自动卸载旧场景，assets.image/json/sound(path) 异步加载，assets.signal 用于取消监听。canvas(node,w,h) 返回 ctx 和 point(event)。saves() 只建一次，read(id) 和 write(state,id) 默认 auto，另有 1/2/3。play(频率,秒)、haptic()、stats()、remember(actor,event)、speak(actor,world,离线回复)。试用和改版后的风屿商行只用离线角色。""")
+                appendLine("独立应用采用后全屏可用 jack.ai。只在玩家主动操作时用 await jack.ai.models() 从 {models:[{id,name}]} 取已授权的 id；空列表走本地。jack.ai.generate({model:id,messages,requestKey,responseFormat,tools,maxOutputTokens,onDelta,signal,fallback}) 中，同一玩家动作持久化并复用 requestKey。grant_expired 等玩家主动选择模型，不自动重试；possibleCharge 为 true 时不要重新请求。仅发送经过筛选、玩家同意的必要数据，工具提案须游戏校验，重要操作须玩家确认。检查和试用不调用真实模型，不在页面填 API 密钥。")
+                appendLine("""游戏在 head 前4096字符加 <meta name="kavi-sdk" content="1">，宿主自动注入 KaviGame。scene(name,assets=>({step(dt,pad){},draw(t){},button(i){},pause(){},resume(){},exit(){}})) 自动卸载旧场景，assets.image/json/sound(path) 异步加载，assets.signal 用于取消监听。canvas(node,w,h) 返回 ctx 和 point(event)。saves() 只建一次，read(id) 和 write(state,id) 默认 auto，另有 1/2/3。play(频率,秒)、haptic()、stats()、remember(actor,event)。新角色建议用 speak(actor,world,离线回复,{model:id,requestKey,filter:(actor,world)=>必要状态,signal})，禁止传整份存档；旧三参 speak 在复制版或改版只走本地。""")
                 appendLine(studio.log.take(800))
                 if (StudioTrial.pendingFor(studio)) appendLine("用户已在试用页选好一帧。若需分析，用 check + source:trial，发送前会确认接收模型。")
                 succeeded.incrementAndGet()

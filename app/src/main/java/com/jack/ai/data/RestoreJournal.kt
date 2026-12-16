@@ -140,8 +140,8 @@ internal class RestoreJournal(private val root: File) {
                         if (!old.copyRecursively(into)) throw IOException("无法准备恢复前副本")
                     } else old.copyTo(into)
                 }
-                // 导入时补建的空目录可能已经有了新内容；反悔不能连带删除。
-                if (!entry.existed && entry.path.startsWith("workspaces/")) {
+                // 导入新建的目录可能已经有了新内容（尤其是应用或存档）；反悔不能连带删除。
+                if (!entry.existed && (entry.path.startsWith("workspaces/") || entry.path.startsWith("miniapps/"))) {
                     val current = File(root, entry.path)
                     if (current.isDirectory && current.list()?.isEmpty() != true) return@forEachIndexed
                 }

@@ -29,6 +29,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -44,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.jack.ai.api.BrowserDownload
 import com.jack.ai.data.DownloadRecord
 import com.jack.ai.data.Downloads
+import com.jack.ai.data.browser.BrowserDownloads
 import com.jack.ai.data.Store
 import com.jack.ai.data.integrations.ToolSizes
 import kotlinx.coroutines.Dispatchers
@@ -81,7 +83,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
             version++
         }
     }
-    val completed = com.jack.ai.data.browser.BrowserDownloads.tasks.count { it.state == com.jack.ai.api.BrowserQueue.State.COMPLETE }
+    val completed by Downloads.historyRevision.collectAsState()
     val list by produceState(emptyList<Pair<DownloadRecord, Boolean>>(), version, completed) {
         value = withContext(Dispatchers.IO) { Store(ctx).loadDownloads().asReversed().map { it to exists(ctx, it) } }
     }
@@ -132,7 +134,7 @@ fun DownloadsScreen(onBack: () -> Unit) {
                 Text(it, Modifier.fillMaxWidth().clickable { message = null }.padding(horizontal = 16.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
             }
-            if (list.isEmpty() && com.jack.ai.data.browser.BrowserDownloads.tasks.none { !it.incognito && it.state !in listOf(com.jack.ai.api.BrowserQueue.State.COMPLETE, com.jack.ai.api.BrowserQueue.State.CANCELLED) }) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (list.isEmpty() && BrowserDownloads.tasks.none { !it.incognito } && BrowserDownloads.failedCount == 0) Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("还没有下载过东西。\n在聊天里给 Kavi 一个网址，或者在浏览器里点下载。", color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(32.dp))
             }

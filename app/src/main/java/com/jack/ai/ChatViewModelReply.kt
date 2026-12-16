@@ -4,6 +4,7 @@ import com.jack.ai.api.DeepSeekClient
 import com.jack.ai.data.spaceOf
 import com.jack.ai.data.isChat
 import android.app.Application
+import android.os.SystemClock
 import androidx.lifecycle.viewModelScope
 import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
@@ -17,6 +18,7 @@ import com.jack.ai.data.backgroundEndpoint
 import com.jack.ai.data.globalAllowed
 import com.jack.ai.tools.ToolSession
 import com.jack.ai.tools.ToolUi
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -28,6 +30,44 @@ import kotlinx.serialization.json.put
 import java.io.File
 
 // startReply 里几块自成一体的部分，原样搬出来，主流程读起来短一些（见 docs/架构优化.md 第 5 批）。
+
+/** 跟这一条回答同一个主线程、同一个生命周期。首段立即显示，窗口内的尾段不必等下一个包。 */
+internal class ReplyTextUpdates(
+    private val scope: CoroutineScope,
+    private val publish: () -> Unit,
+    private val onStream: () -> Unit,
+) {
+    private var next = 0L
+    private var pending: Job? = null
+
+    fun changed() {
+        val wait = next - SystemClock.elapsedRealtime()
+        if (wait <= 0) {
+            pending?.cancel()
+            tick()
+        } else if (pending == null) {
+            pending = scope.launch {
+                delay(wait)
+                tick()
+            }
+        }
+    }
+
+    private fun tick() {
+        pending = null
+        next = SystemClock.elapsedRealtime() + 60
+        publish()
+        onStream()
+    }
+
+    /** 换轮、进工具、停止或出错时，立即对齐最新内容，不再事后补发。 */
+    fun flush() {
+        pending?.cancel()
+        pending = null
+        next = 0L
+        publish()
+    }
+}
 
 /**
  * 这一轮附在最后一条用户消息前面的清单，和只发变了的段落时要记进对话的「已发内容」（没有就是 null）。

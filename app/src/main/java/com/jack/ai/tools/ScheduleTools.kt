@@ -116,7 +116,7 @@ internal suspend fun ToolSession.makeRoutine(kind: String, args: JsonObject): St
 }
 
 internal suspend fun ToolSession.listRoutines() = runTool("查看提醒和任务") {
-    val list = host.store.loadRoutines()
+    val list = visibleRoutines()
     (if (list.isEmpty()) "用户还没有任何提醒和定时任务。" else list.joinToString("\n") { r ->
         "编号 ${r.id.take(8)}｜${when (r.kind) { "reminder" -> "提醒"; "watch" -> "监控"; else -> "任务" }}｜${r.describe()}｜${r.title}" +
             (if (r.enabled) "" else "｜已结束或已关闭")
@@ -126,7 +126,7 @@ internal suspend fun ToolSession.listRoutines() = runTool("查看提醒和任务
 internal suspend fun ToolSession.removeRoutine(id: String) = runTool("删除提醒或任务") {
     // 编号前缀至少 4 位（和 cancel_schedule 一样）：太短的前缀会删到不相干的那条
     val key = id.trim().removePrefix("编号").trim()
-    val r = host.store.loadRoutines().firstOrNull { key.length >= 4 && it.id.startsWith(key) }
+    val r = visibleRoutines().firstOrNull { key.length >= 4 && it.id.startsWith(key) }
     if (r == null) "没有找到这个编号。" to SearchRecord("删除提醒或任务", error = "没找到")
     else {
         withContext(Dispatchers.Main) { host.deleteRoutine(r.id) }
@@ -242,7 +242,7 @@ internal suspend fun ToolSession.schedule(args: JsonObject): String {
     if (replace.isEmpty()) return createSchedule(args)
     // 提醒、任务、监控：原地改，编号不变，只动给了的字段
     val target = replace.removePrefix("编号").trim()
-    val old = withContext(Dispatchers.IO) { host.store.loadRoutines() }.let { l ->
+    val old = withContext(Dispatchers.IO) { visibleRoutines() }.let { l ->
         l.firstOrNull { target.length >= 4 && it.id.startsWith(target) } ?: l.firstOrNull { it.title == target }
     }
     if (old != null && args["kind"].text().ifBlank { old.kind } == old.kind) return updateRoutine(old, args)
@@ -258,11 +258,16 @@ internal suspend fun ToolSession.schedule(args: JsonObject): String {
 }
 
 /** 原地改一条提醒 / 任务 / 监控，改完读回核实。 */
+private fun ToolSession.visibleRoutines(): List<Routine> {
+    val projects = host.store.loadProjects()
+    return host.store.loadRoutines().filter { it.visibleTo(conv.projectId, projects) }
+}
+
 private suspend fun ToolSession.updateRoutine(old: Routine, args: JsonObject): String {
     val name = when (old.kind) { "reminder" -> "提醒"; "watch" -> "监控"; else -> "任务" }
     return runTool("修改$name：${old.title}") {
         val r = editedRoutine(old, args, System.currentTimeMillis())
-            .copy(sourceProjects = old.sourceProjects?.plus(setOfNotNull(conv.projectId)))
+            .copy(sourceProjects = conv.projectId?.let { old.sourceProjects.orEmpty() + it } ?: old.sourceProjects)
         if (r == old.copy(enabled = true) && old.enabled) return@runTool "没有要改的地方（给的内容和原来一样）。" to SearchRecord("修改$name：没变")
         withContext(Dispatchers.Main) { ToolTimeout.dispatchMarker().invoke(); host.saveRoutine(r) }
         "已改好$name「${r.title}」：${r.describe()}。编号还是 ${r.id.take(8)}。" + verifySaved(r.id) to SearchRecord("修改$name：${r.title}")
@@ -390,7 +395,7 @@ private suspend fun ToolSession.makeWatch(args: JsonObject, name: String): Strin
 internal suspend fun ToolSession.cancelSchedule(args: JsonObject, exclude: Set<String> = emptySet()): String {
     val target = args["target"].text().trim().removePrefix("编号").trim()
     if (target.isBlank()) return "要填编号、闹钟时间或标签"
-    val routines = host.store.loadRoutines().filterNot { it.id in exclude }
+    val routines = visibleRoutines().filterNot { it.id in exclude }
     val r = routines.firstOrNull { target.length >= 4 && it.id.startsWith(target) } ?: routines.firstOrNull { it.title == target }
     return when {
         r != null -> removeRoutine(r.id)

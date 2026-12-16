@@ -61,7 +61,15 @@ open class MiniAppActivity : ComponentActivity() {
             else safeFile(this, intent.getStringExtra(EXTRA_PATH))
         if (file != null && MiniApps.installed(this, file)) {
             if (MiniApps.preview(this, file)) trial = file.parentFile!!.parentFile
-            else studio = com.jack.ai.data.AppStudio(file).also { it.running(true) }
+            else {
+                val local = com.jack.ai.data.AppStudio(file)
+                if (!local.running(true)) {
+                    android.widget.Toast.makeText(this, "工作室正在备份或恢复，请稍后打开", android.widget.Toast.LENGTH_SHORT).show()
+                    finish()
+                    return
+                }
+                studio = local
+            }
         }
         val preview = if (trial != null && file != null) StudioTrial.session(file) else null
         val game = file != null && runCatching { MiniApps.game(file) }.getOrDefault(false)

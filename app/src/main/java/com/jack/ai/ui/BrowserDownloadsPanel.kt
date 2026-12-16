@@ -17,7 +17,7 @@ import com.jack.ai.data.browser.BrowserDownloads
 @Composable
 fun BrowserDownloadRows(includeCompleted: Boolean = true, privateTab: Int? = null) {
     val ctx = LocalContext.current
-    BrowserDownloads.tasks.filter { (if (it.incognito) it.request.tab == privateTab else privateTab == null) && it.state != State.CANCELLED && (includeCompleted || it.state != State.COMPLETE) }.asReversed().forEach { t ->
+    BrowserDownloads.tasks.filter { if (it.incognito) it.request.tab == privateTab else privateTab == null }.asReversed().forEach { t ->
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
             Text(t.request.name.ifBlank { "下载文件" }, style = MaterialTheme.typography.bodyMedium)
             Text(when (t.state) {
@@ -33,7 +33,19 @@ fun BrowserDownloadRows(includeCompleted: Boolean = true, privateTab: Int? = nul
                 if (t.state in listOf(State.RUNNING, State.QUEUED)) TextButton(enabled = t.pausable, onClick = { BrowserDownloads.pause(t) }) { Text("暂停") }
                 if (t.state == State.PAUSED) TextButton(onClick = { BrowserDownloads.resume(t) }) { Text("继续") }
                 if (t.state != State.COMPLETE) TextButton(onClick = { BrowserDownloads.cancel(t) }) { Text("取消") }
-                t.saved?.let { s ->
+            }
+        }
+    }
+    BrowserDownloads.finished(privateTab, includeCompleted).forEach { s ->
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Text(s.name.ifBlank { "下载文件" }, style = MaterialTheme.typography.bodyMedium)
+            if (s.uri == null) {
+                Text("失败：${s.message}", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { BrowserDownloads.dismiss(s) }) { Text("移除") }
+            } else {
+                Text("完成", style = MaterialTheme.typography.bodySmall)
+                if (s.message.isNotEmpty()) Text(s.message, style = MaterialTheme.typography.bodySmall)
+                Row {
                     TextButton(onClick = {
                         runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(s.uri, s.mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
                             .onFailure { android.widget.Toast.makeText(ctx, "手机上没有能打开这个文件的 App", android.widget.Toast.LENGTH_SHORT).show() }

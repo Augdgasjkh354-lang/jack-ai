@@ -62,6 +62,7 @@ import androidx.compose.ui.res.painterResource
 import com.jack.ai.R
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.app.ActivityOptionsCompat
 import com.jack.ai.ChatViewModel
 import com.jack.ai.UiState
 import com.jack.ai.data.Workspace
@@ -69,6 +70,7 @@ import com.jack.ai.data.backgroundModelKey
 import com.jack.ai.data.modelChoices
 import kotlinx.coroutines.launch
 import com.jack.ai.data.MiniApps
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -82,7 +84,7 @@ internal fun isGameHtml(head: String): Boolean = com.jack.ai.data.games.GameFile
 fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenChat: () -> Unit) {
     val ctx = LocalContext.current
     val scope = androidx.compose.runtime.rememberCoroutineScope()
-    var launching by remember { mutableStateOf(false) }
+    var launching by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     val games by produceState(emptyList<File>(), refresh) {
         val previous = value
@@ -90,13 +92,28 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
             // 自带游戏本身在上面单列；它文件夹里别的游戏（换新版时留下的「（旧版）」）照常列在下面
             val builtin = com.jack.ai.data.games.BuiltinGame.entries.associate { it.convId to it.title + ".html" }
             com.jack.ai.data.MiniApps.list(ctx).filter { f ->
-                f.name != builtin[f.parentFile?.name] && !(MiniApps.installed(ctx, f) && MiniApps.isWind(f)) && runCatching { com.jack.ai.data.MiniApps.game(f) }.getOrDefault(false)
+                f.name != builtin[f.parentFile?.name] && !(MiniApps.installed(ctx, f) && MiniApps.isBundledGame(f)) && runCatching { com.jack.ai.data.MiniApps.game(f) }.getOrDefault(false)
             }.keepToolOrder(previous)
         }
     }
     var open by remember { mutableStateOf<AppLaunch?>(null) }
     var asking by remember { mutableStateOf(false) }
     var resetting by remember { mutableStateOf<com.jack.ai.data.games.BuiltinGame?>(null) }
+    fun launchBundled(id: String, origin: ActivityOptionsCompat?, load: () -> File) {
+        if (launching != null || open != null) return
+        launching = id
+        scope.launch {
+            try {
+                open = AppLaunch(withContext(Dispatchers.IO) { load() }, origin)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.widget.Toast.makeText(ctx, "游戏启动失败：" + e.message, android.widget.Toast.LENGTH_LONG).show()
+            } finally {
+                launching = null
+            }
+        }
+    }
     /** 回到做这个游戏的对话，输入框里先填好开头，接着说要怎么改。 */
     fun editIn(convId: String, start: String) {
         vm.select(convId)
@@ -120,31 +137,22 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            item { GameSection("和 Kavi 一起玩") }
+            item { GameSection("内置小游戏") }
             item {
-                ToolCard(tint = Color(0xFF24C8D5), onClick = { origin ->
-                    if (!launching) {
-                        launching = true
-                        scope.launch {
-                            runCatching { withContext(Dispatchers.IO) { MiniApps.wind(ctx) } }
-                                .onSuccess { open = AppLaunch(it, origin) }
-                                .onFailure { android.widget.Toast.makeText(ctx, "游戏启动失败：${it.message}", android.widget.Toast.LENGTH_LONG).show() }
-                            launching = false
-                        }
-                    }
-                }) {
-                    Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                        GameBadge(R.drawable.game_harbor)
-                        Column(Modifier.weight(1f)) {
-                            Text(if (launching) "正在装船…" else "风屿商行", style = MaterialTheme.typography.titleMedium)
-                            Text("接委托、换新船，18 天振兴商行", style = MaterialTheme.typography.bodySmall)
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text("出航 ›", color = if (isDarkSurface) Color(0xFF79E3E9) else Color(0xFF006174),
-                            style = MaterialTheme.typography.labelLarge)
-                    }
-                }
+                BundledGameCard(
+                    if (launching == "wind") "正在装船…" else "风屿商行",
+                    "接委托、换新船，18 天振兴商行", "出航 ›", R.drawable.game_harbor,
+                    Color(0xFF24C8D5), if (isDarkSurface) Color(0xFF79E3E9) else Color(0xFF006174),
+                ) { launchBundled("wind", it) { MiniApps.wind(ctx) } }
             }
+            item {
+                BundledGameCard(
+                    if (launching == "shuangliu") "正在展开舆图…" else "双柳浮生",
+                    "逛城过河，读书、行商、做官或行医", "入城 ›", R.drawable.game_shuangliu,
+                    Color(0xFFD0AD68), if (isDarkSurface) Color(0xFFFFD595) else Color(0xFF755021),
+                ) { launchBundled("shuangliu", it) { MiniApps.shuangliu(ctx) } }
+            }
+            item { GameSection("和 Kavi 一起玩") }
             items(com.jack.ai.data.games.BuiltinGame.entries.toList(), key = { it.convId }) { game ->
                 ToolCard(tint = Color(0xFF9771FA), onClick = { open = AppLaunch(vm.ensureGame(game), it) }) {
                     Row(Modifier.padding(start = 16.dp, top = 14.dp, bottom = 14.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -234,6 +242,24 @@ fun GamesScreen(vm: ChatViewModel, state: UiState, onBack: () -> Unit, onOpenCha
             confirmButton = { TextButton(enabled = idea.isNotBlank(), whyDisabled = "先说想玩什么，或者点一个下面的", onClick = { make(idea) }) { Text("做") } },
             dismissButton = { TextButton(onClick = { asking = false }) { Text("取消") } },
         )
+    }
+}
+
+@Composable
+private fun BundledGameCard(
+    title: String, summary: String, action: String, badge: Int, tint: Color, actionColor: Color,
+    onClick: (ActivityOptionsCompat?) -> Unit,
+) {
+    ToolCard(tint = tint, onClick = onClick) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            GameBadge(badge)
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium)
+                Text(summary, style = MaterialTheme.typography.bodySmall)
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(action, color = actionColor, style = MaterialTheme.typography.labelLarge)
+        }
     }
 }
 

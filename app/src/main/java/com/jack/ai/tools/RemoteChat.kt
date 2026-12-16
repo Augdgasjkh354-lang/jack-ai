@@ -15,6 +15,7 @@ import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.GeneratedFile
 import com.jack.ai.data.InboxItem
+import com.jack.ai.data.Quota
 import com.jack.ai.data.Spill
 import com.jack.ai.data.integrations.RemoteApprovals
 import com.jack.ai.data.integrations.RemoteClient
@@ -40,6 +41,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 
 /**
  * 回一条从站点来的消息（用户在 iPhone、电脑上问的）：和手机上的 Chat 一样，记忆、文件、邮件、浏览器、技能都能用。
@@ -62,7 +66,12 @@ object RemoteChat {
         val replyEngine = (ctx.applicationContext as KaviApp).replyEngine
         val host = BackgroundToolHost(ctx)
         val store = host.store
-        val catalog = RemoteModels(store.loadSettings())
+        val settings = store.loadSettings()
+        Quota.blocked(ctx, settings)?.let {
+            client.reply(m.id, Quota.message(it), emptyList(), emptyList(), "error", deferDelivery = !networkAllowed())
+            return@coroutineScope
+        }
+        val catalog = RemoteModels(settings)
         val s = catalog.forTurn(m.modelRef)
         if (s == null) {
             client.reply(m.id, "所选模型在手机上已不可用，请重新选择。", emptyList(), emptyList(), "error")
@@ -83,6 +92,10 @@ object RemoteChat {
             return@coroutineScope
         }
         val convId = "remote-" + m.conv
+        // 先记住清理代次，再读正文，避免跨过清理却拿到上一代的旧快照。
+        fun turnId(role: String) = java.util.UUID.nameUUIDFromBytes("$convId/${m.id}/$role".toByteArray()).toString()
+        val userId = turnId("user")
+        val historyEpoch = store.admitRemoteHistory(userId) ?: return@coroutineScope
         val stored = store.loadRemoteConvs().firstOrNull { it.id == convId }
         val resolved = RemoteModes.conversation(stored, m)
         if (resolved == null) {
@@ -91,8 +104,6 @@ object RemoteChat {
         }
         var conv: Conversation = resolved
         // 站点消息编号在同一对话内固定。已落盘的轮次即使重连后再收到，也不能再次调用工具。
-        fun turnId(role: String) = java.util.UUID.nameUUIDFromBytes("$convId/${m.id}/$role".toByteArray()).toString()
-        val userId = turnId("user")
         val answerId = turnId("assistant")
         if (conv.messages.any { it.id == userId }) {
             if (conv.messages.none { it.id == answerId }) {
@@ -108,15 +119,21 @@ object RemoteChat {
             checkNextStep()
             runCatching {
                 // 文件名是网页端传来的：先清洗，免得 ../ 把文件写到 remote_in 之外（比如 shared_prefs）
-                val local = client.download(f, File(ctx.cacheDir, "remote_in/${System.nanoTime()}/${com.jack.ai.data.Workspace.safeName(f.name)}"))
-                if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
+                val scratch = File(ctx.cacheDir, "remote_in/${java.util.UUID.randomUUID()}")
+                try {
+                    val local = client.download(f, File(scratch, com.jack.ai.data.Workspace.safeName(f.name)))
+                    if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local))
+                    else publishRemoteOriginal(Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true), wsDir)
+                } finally {
+                    scratch.deleteRecursively()
+                }
             }.onFailure { notices += "文件「${f.name}」没取到：${it.message}" }.getOrNull()
         }
         val now = System.currentTimeMillis()
         val user = ChatMessage(id = userId, role = "user", content = m.text, attachments = atts,
             createdAt = now, contextPrefix = turnPrefix(conv, now))
         conv = conv.copy(messages = conv.messages + user, updatedAt = now)
-        saveConv(store, conv)
+        if (!store.writeRemoteHistory(historyEpoch, conv)) return@coroutineScope
 
         val skills = s.activeSkills().filter { !chat || it.id == SkillIds.WEB }
         val project: com.jack.ai.data.Project? = null
@@ -211,6 +228,7 @@ object RemoteChat {
                         ) "手机上的远程操作授权已变更，请停止操作。"
                         else replyEngine.execute(ctx, s, session, gate, name, args)
                     },
+                    beforeRequest = { _, _ -> Quota.requireAvailable(ctx, store.loadSettings()) },
                     onFinish = { end ->
                         if (replayScope != null && lastRequestHadTools && agent.terminalUnmodified && !agent.truncated) terminal = end
                     },
@@ -237,32 +255,38 @@ object RemoteChat {
         }
         // 收尾：存对话、传文件、写最后一版回答（被停下也要写完）
         withContext(NonCancellable + Dispatchers.IO) {
+            val content = agent.content.toString().ifBlank { agent.lastRound } +
+                (if (stopped) "\n\n（已停止）" else "") +
+                (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
+            val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
+            val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
+            val reasoning = agent.reasoning.toString()
+            val trail = agent.trail.toList()
+            val finalSteps = allSteps()
+            val exactEnd = if (error == null && !stopped && notices.isEmpty()) DeepSeekReplay.capture(replayScope, terminal, body, reasoning, trail) else null
+            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = reasoning, model = actualKey ?: model,
+                trail = trail, files = files, error = error, steps = finalSteps.map { ThinkStep("note", it) },
+                appVersion = com.jack.ai.data.appVersion(ctx), deepSeekReplayEnd = exactEnd)
+            // 最后一次进度上传或文件上传可能长期阻塞，先在手机保存可核对的终态。
+            val warning = runCatching {
+                val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
+                if (!store.writeRemoteHistory(historyEpoch, latest.copy(messages = latest.messages + answer,
+                        skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()),
+                    InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
+                        result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
+                        work = conv.work, remoteMode = conv.remoteMode))) return@withContext
+            }.exceptionOrNull()?.let { "手机端未能完整保存这条回答，请先保留网页结果。" }
             // 旧站点也能工作：等最后一次进度写完，不能让迟到的进度盖住最终回复。
             pusher.join()
             val uploaded = made.mapNotNull { f ->
                 if (!store.stillConnected(s) || !networkAllowed()) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
             }
-            if (uploaded.size < made.size) notices += "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。"
-            val content = agent.content.toString().ifBlank { agent.lastRound } +
-                (if (stopped) "\n\n（已停止）" else "") +
-                (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
-            // 网页只有一块正文。手机端单独显示错误，今日回顾也能识别未完成的回答。
-            val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
-            runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
+            val warnings = listOfNotNull(warning,
+                "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。".takeIf { uploaded.size < made.size })
+            val remoteBody = body.ifBlank { "（没有生成内容）" } +
+                warnings.joinToString("") { "\n\nℹ️ $it" }
+            runCatching { client.reply(m.id, remoteBody, finalSteps, uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
                 actualKey?.let(catalog::receipt), deferDelivery = !networkAllowed()) }
-            val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
-            val reasoning = agent.reasoning.toString()
-            val trail = agent.trail.toList()
-            val exactEnd = if (error == null && !stopped && notices.isEmpty()) DeepSeekReplay.capture(replayScope, terminal, body, reasoning, trail) else null
-            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = reasoning, model = actualKey ?: model,
-                trail = trail, files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
-                appVersion = com.jack.ai.data.appVersion(ctx), deepSeekReplayEnd = exactEnd)
-            val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
-            saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()))
-            // App 里也能看到这一轮
-            store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
-                result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
-                work = conv.work, remoteMode = conv.remoteMode))
             withContext(Dispatchers.Main) {
                 if (com.jack.ai.MainActivity.visible) (ctx.applicationContext as KaviApp).chatViewModel.mergeInbox()
             }
@@ -278,10 +302,23 @@ object RemoteChat {
             (if (conv.work) " Ask questions in text. Do not promise automatic resumption or local goal tracking." else "") + "\n"
     }
 
+    /** 收下原件再保存这条消息：暂存目录不会随备份走，也不属于模型可读的对话文件夹。 */
+    internal fun publishRemoteOriginal(attachment: Attachment, dir: File): Attachment {
+        if (attachment.path.isBlank()) return attachment // 大文件按导入约定只保留可提取的文本。
+        val temp = File(attachment.path)
+        if (!temp.isFile) throw java.io.IOException("文件原件未能保存")
+        FileChannel.open(temp.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+        val saved = synchronized(com.jack.ai.data.Workspace) {
+            val out = com.jack.ai.data.Workspace.uniqueFile(dir, attachment.name)
+            Files.createLink(out.toPath(), temp.toPath()) // 同一卷，若同名被占不会覆盖。
+            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
+            out
+        }
+        temp.delete()
+        temp.parentFile?.delete()
+        return attachment.copy(path = saved.absolutePath)
+    }
+
     private fun RemoteFile.isImage() = type.startsWith("image/") || Regex("\\.(png|jpe?g|gif|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)
 
-    private fun saveConv(store: com.jack.ai.data.Store, c: Conversation) = synchronized(this) {
-        val list = store.loadRemoteConvs()
-        store.saveRemoteConvs(if (list.any { it.id == c.id }) list.map { if (it.id == c.id) c else it } else list + c)
-    }
 }

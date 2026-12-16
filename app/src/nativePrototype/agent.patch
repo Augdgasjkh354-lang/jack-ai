@@ -1,0 +1,33 @@
+--- a/app/src/main/java/com/jack/ai/chat/Agent.kt
++++ b/app/src/main/java/com/jack/ai/chat/Agent.kt
+@@ -210,21 +210,22 @@
+             imageRetried = false
+             if (calls.isEmpty()) {
+-                // 工具调用漏成了正文（服务没把它解析成调用）：这不是回答，退回一次让它经工具接口重新调；再漏就把那段乱码去掉、告诉用户
+-                val leaked = currentTools?.let { LeakedToolCall.find(roundContent.toString(), toolNames(it)) }
++                // 正文不是工具通道：只对完整误写纠正一次，不把参数带回下一次请求。
++                val leaked = currentTools?.let { ToolTextBoundary.inspect(lastRound, toolNames(it), truncated) }
+                 if (leaked != null) {
+                     content.setLength(roundStart)
+-                    if (!leakRetried) {
++                    val before = lastRound.take(leaked.offset).trim()
++                    lastRound = (if (before.isNotEmpty()) "$before\n\n" else "") + LeakedToolCall.NOTICE
++                    if (!leakRetried && leaked.mayCorrect) {
+                         leakRetried = true
+                         onText()
+                         messages += buildJsonObject {
+-                            put("role", "assistant"); put("content", roundContent.toString())
++                            put("role", "assistant"); put("content", lastRound)
+                             if (sendReasoning) put("reasoning_content", roundReasoning.toString())
+                         }
+-                        messages += buildJsonObject { put("role", "user"); put("content", LeakedToolCall.retry(leaked)) }
++                        messages += buildJsonObject { put("role", "user"); put("content", LeakedToolCall.retry(leaked.name)) }
+                         continue
+                     }
+-                    val before = LeakedToolCall.before(roundContent.toString()).trim()
+-                    content.append(if (before.isNotEmpty()) "$before\n\n" else "").append(LeakedToolCall.NOTICE)
+-                    roundContent.setLength(0); roundContent.append(content.substring(roundStart))
++                    content.append(lastRound)
++                    roundContent.setLength(0); roundContent.append(lastRound)
+                     onText()
+                 }

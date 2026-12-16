@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.runtime.collectAsState
 import com.jack.ai.data.activeSkills
+import com.jack.ai.data.browser.BrowserDownloads
 import com.jack.ai.data.readyMails
 import com.jack.ai.data.ChatExport
 import androidx.compose.material3.AlertDialog
@@ -234,7 +235,7 @@ internal fun ChatScreen(
     val manuallyPaused by com.jack.ai.WorkService.pausedIds.collectAsStateWithLifecycle()
     val remote by com.jack.ai.RemoteService.activity.collectAsStateWithLifecycle()
     val downloads by remember { androidx.compose.runtime.derivedStateOf {
-        DownloadCounts.from(com.jack.ai.data.browser.BrowserDownloads.tasks)
+        DownloadCounts.from(BrowserDownloads.tasks).copy(failed = BrowserDownloads.failedCount)
     } }
     val tasks = state.taskOverview(goalRuns, remote, downloads, manuallyPaused)
     val keyboard = LocalSoftwareKeyboardController.current

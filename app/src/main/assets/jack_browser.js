@@ -470,12 +470,19 @@
       var tables = [];
       document.querySelectorAll('table').forEach(function (t) {
         if (tables.length >= 5 || !visibleRect(t)) return;
-        var rows = Array.prototype.slice.call(t.rows || []);
-        if (rows.length < 2) return;
+        var rows = t.rows;
+        if (!rows || !rows.item(1)) return;
         var cells = function (tr) { return Array.prototype.map.call(tr.cells, function (c) { return clean(c.innerText).slice(0, 200); }); };
-        var head = t.tHead && t.tHead.rows.length ? cells(t.tHead.rows[0]) : cells(rows[0]);
-        var body = rows.slice(t.tHead && t.tHead.rows.length ? t.tHead.rows.length : 1).map(cells).filter(function (r) { return r.some(Boolean); });
-        tables.push({ headers: head, rows: body.slice(0, 1000) });
+        var headRows = t.tHead && t.tHead.rows.length;
+        var head = cells(headRows ? t.tHead.rows[0] : rows[0]), body = [];
+        // 空行不占名额；够 1000 行就停，避免复制整张表和读取后续单元格。
+        for (var i = headRows || 1; body.length < 1000; i++) {
+          var tr = rows.item(i);
+          if (!tr) break;
+          var row = cells(tr);
+          if (row.some(Boolean)) body.push(row);
+        }
+        tables.push({ headers: head, rows: body });
       });
       return JSON.stringify({ tables: tables, lists: tables.length ? [] : lists(300) });
     }

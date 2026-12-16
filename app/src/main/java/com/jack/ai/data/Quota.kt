@@ -54,6 +54,13 @@ object Quota {
     fun blocked(ctx: Context, settings: Settings, now: Long = System.currentTimeMillis()): Window? =
         windows(ctx, settings, now).filter { it.over }.maxByOrNull { it.resetAt }
 
+    internal class Reached(window: Window) : IllegalStateException(message(window))
+
+    /** 计费请求发出前复核，防止本轮或并行任务已填满额度但旧的入口检查没看到。 */
+    internal fun requireAvailable(ctx: Context, settings: Settings) {
+        blocked(ctx, settings)?.let { throw Reached(it) }
+    }
+
     /** 「5 小时额度用完了，14:30 恢复」。 */
     fun message(w: Window, now: Long = System.currentTimeMillis()): String = "${w.label}用完了，${resetText(w.resetAt, now)}恢复"
 

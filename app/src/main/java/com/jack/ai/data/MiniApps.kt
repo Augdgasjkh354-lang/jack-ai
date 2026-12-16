@@ -9,6 +9,9 @@ import org.json.JSONObject
 
 /** 独立副本的 UUID 永不复用。程序、存档、最近使用时间分开，随全量备份走。 */
 object MiniApps {
+    private const val WIND_MARKER = "wind-v1"
+    private const val SHUANGLIU_MARKER = "shuangliu-life"
+
     fun root(c: Context) = File(c.filesDir, "miniapps")
     fun preview(c: Context, f: File) = f.parentFile?.parentFile?.parentFile == File(c.cacheDir, "miniapps")
     fun installed(c: Context, f: File) = f.parentFile?.parentFile?.parentFile == root(c) || preview(c, f)
@@ -39,9 +42,9 @@ object MiniApps {
         return byRecent(savedEntries(c) + old)
     }
 
-    private fun savedEntries(c: Context, windOnly: Boolean = false) =
+    private fun savedEntries(c: Context, marker: String? = null) =
         root(c).listFiles().orEmpty().mapNotNull { dir ->
-            if (windOnly && !File(dir, "wind-v1").isFile) return@mapNotNull null
+            if (marker != null && !File(dir, marker).isFile) return@mapNotNull null
             val name = File(dir, "entry")
             if (name.length() !in 1..512) null else runCatching {
                 val entry = name.readText()
@@ -54,7 +57,7 @@ object MiniApps {
         .sortedWith(compareByDescending<Triple<File, Long, Long>> { it.second }.thenByDescending { it.third })
         .map { it.first }
 
-    private fun create(c: Context, block: (File) -> File): File {
+    private fun create(c: Context, block: (File) -> File): File = AppStudio.install {
         val dir = File(root(c), UUID.randomUUID().toString())
         val web = File(dir, "web")
         web.mkdirs()
@@ -62,7 +65,7 @@ object MiniApps {
             val f = block(web)
             require(f.isFile && f.parentFile == web && f.extension.equals("html", true)) { "入口必须是根目录的 HTML" }
             File(dir, "entry").writeText(f.name)
-            return f
+            f
         } catch (e: Exception) {
             dir.deleteRecursively()
             throw e
@@ -86,19 +89,27 @@ object MiniApps {
         }
     }
 
-    fun isWind(f: File) = File(f.parentFile!!.parentFile, "wind-v1").isFile
+    fun isWind(f: File) = File(f.parentFile!!.parentFile, WIND_MARKER).isFile
+
+    internal fun isBundledGame(f: File) =
+        isWind(f) || File(f.parentFile!!.parentFile, SHUANGLIU_MARKER).isFile
 
     /** 仅信任 APK 随附的首版。导入、检查、试用或改版后的代码没有模型权限。 */
     fun originalWind(f: File) = isWind(f) && AppStudio(f).current == 0L
 
-    @Synchronized fun wind(c: Context): File {
-        // 内置游戏只在独立应用目录，不必遍历所有对话的附件和项目。
-        byRecent(savedEntries(c, windOnly = true)).firstOrNull()?.let { return it }
+    fun wind(c: Context): File = openBundledGame(c, "wind", WIND_MARKER)
+
+    fun shuangliu(c: Context): File = openBundledGame(c, "shuangliu", SHUANGLIU_MARKER)
+
+    @Synchronized private fun openBundledGame(c: Context, folder: String, marker: String): File {
+        // 入口只认这个游戏的安装标记，不拿同名的导入副本或别的游戏替代。
+        byRecent(savedEntries(c, marker)).firstOrNull()?.let { return it }
         return create(c) { web ->
-            for (name in c.assets.list("games/wind").orEmpty()) {
-                c.assets.open("games/wind/$name").use { src -> File(web, name).outputStream().use { src.copyTo(it) } }
+            val assets = "games/$folder"
+            for (name in c.assets.list(assets).orEmpty()) {
+                c.assets.open("$assets/$name").use { src -> File(web, name).outputStream().use { src.copyTo(it) } }
             }
-            File(web.parentFile, "wind-v1").createNewFile()
+            File(web.parentFile, marker).createNewFile()
             File(web, "index.html")
         }
     }

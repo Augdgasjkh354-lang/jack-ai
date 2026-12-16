@@ -43,6 +43,7 @@ class ProjectsFeature(core: AppCore, private val files: FilesFeature) : Feature(
                 draftProjectId = if (s.draftProjectId == id) null else s.draftProjectId,
             )
         }
+        core.recordConversationDeletes(removedConvs.map { it.id })
         files.cleanup(removedConvs.flatMap { it.messages })
         files.deleteWorkspace("p_$id")
         persist()

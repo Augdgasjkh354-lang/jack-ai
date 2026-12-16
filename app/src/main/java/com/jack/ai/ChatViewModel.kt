@@ -60,6 +60,7 @@ import com.jack.ai.data.Goals
 import com.jack.ai.data.background.BackgroundPolicy
 import kotlinx.coroutines.job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -297,6 +298,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 currentId = if (s.currentId == id) null else s.currentId,
             )
         }
+        if (conv != null) core.recordConversationDeletes(listOf(id))
         // 上一个删的不等了，现在就清掉
         deletedConv?.let { d -> d.cleanup?.cancel(); purge(d.conv) }
         deletedConv = conv?.let { c ->
@@ -338,15 +340,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearAll() {
-        jobs.values.forEach { it.cancel() }
-        val all = _state.value.conversations.flatMap { it.messages }
-        _state.update { it.copy(conversations = emptyList(), currentId = null) }
-        files.cleanup(all)
-        viewModelScope.launch(core.ioSerial) {
-            Workspace.root(getApplication<Application>()).listFiles()?.filterNot { it.name.startsWith("p_") }?.forEach { it.deleteRecursively() }
-            com.jack.ai.data.Checkpoints.root(getApplication<Application>()).listFiles()?.filterNot { it.name.startsWith("p_") }?.forEach { it.deleteRecursively() }
+        viewModelScope.launch {
+            if (restoring.value) return@launch
+            if (_state.value.settings.remoteOn ||
+                RemoteService.activity.value.link != com.jack.ai.data.integrations.RemoteLink.OFF) {
+                core.toast("请先在设置里关闭远程连接，再清空本机聊天记录")
+                return@launch
+            }
+            val disk = try {
+                withContext(core.ioSerial) {
+                    val live = store.conversationsForDeletion()
+                    store.clearRemoteHistory()
+                    live
+                }
+            } catch (_: java.io.IOException) {
+                core.toast("未能确认已完整清空。请检查存储，再重新打开 Kavi 核对")
+                return@launch
+            }
+            if (restoring.value) return@launch
+            jobs.values.forEach { it.cancel() }
+            val removed = (_state.value.conversations + disk).distinctBy { it.id }
+            _state.update { it.copy(conversations = emptyList(), currentId = null) }
+            core.recordConversationDeletes(removed.map { it.id })
+            try {
+                withContext(core.ioSerial) { core.saveConversationState() }
+            } catch (_: java.io.IOException) {
+                core.toast("未能确认所有对话已清空，附件仍保留。请检查存储")
+                return@launch
+            }
+            files.cleanup(removed.flatMap { it.messages })
+            removed.filter { it.projectId == null }.forEach { files.deleteWorkspace(it.id) }
+            core.refreshWidget()
         }
-        persist()
     }
 
     // ---------- 发消息 ----------
@@ -857,7 +882,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             currentCoroutineContext().job.invokeOnCompletion { running.remove(convId, reply.id) }
             val reasoning = agent.reasoning
             val content = agent.content
-            var lastFlush = 0L
             var savedAt = android.os.SystemClock.elapsedRealtime()
             var saving: Job? = null
             // 思考摘要：后台模型把一段段思考压成小标题（见 ThinkSummary）
@@ -866,7 +890,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             // 摘要在另一个线程里读：存一份快照
             val seenReasoning = java.util.concurrent.atomic.AtomicReference("")
             val answering = java.util.concurrent.atomic.AtomicBoolean(false)
-            fun flush() {
+            fun publish() {
                 val r = reasoning.toString()
                 val c = content.toString()
                 val t = agent.trail.toList()
@@ -875,6 +899,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val st = steps()
                 patchMessage(convId, reply.id) { it.copy(reasoning = r, content = c, trail = t, steps = st) }
             }
+            val updates = ReplyTextUpdates(CoroutineScope(currentCoroutineContext()), ::publish) {
+                WorkService.stream(getApplication(), convId)
+                val tick = android.os.SystemClock.elapsedRealtime()
+                if (tick - savedAt >= 20_000 && saving?.isActive != true) {
+                    savedAt = tick
+                    saving = viewModelScope.launch {
+                        try { checkpointReply(convId, reply.id, null) }
+                        catch (e: TaskCheckpoint.Blocked) { core.toast(e.message.orEmpty()) }
+                    }
+                }
+            }
+            fun flush() = updates.flush()
             // 先做可能挂起、取消的快照，再启用独立摘要任务，避免首次快照被取消后无人收尾。
             val wsDir = com.jack.ai.data.Workspace.dir(getApplication(), com.jack.ai.data.Workspace.key(conv))
             val before = withContext(Dispatchers.IO) { runCatching { com.jack.ai.data.Deliverables.snapshot(wsDir) }.getOrNull() }
@@ -912,22 +948,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         boundary("tool", name)
                         replyEngine.execute(getApplication(), settings, session, gate, name, args)
                     },
-                    onText = {
-                        val now = System.currentTimeMillis()
-                        if (now - lastFlush > 60) {
-                            lastFlush = now
-                            flush()
-                            WorkService.stream(getApplication(), convId)
-                            val tick = android.os.SystemClock.elapsedRealtime()
-                            if (tick - savedAt >= 20_000 && saving?.isActive != true) {
-                                savedAt = tick
-                                saving = viewModelScope.launch {
-                                    try { checkpointReply(convId, reply.id, null) }
-                                    catch (e: TaskCheckpoint.Blocked) { core.toast(e.message.orEmpty()) }
-                                }
-                            }
-                        }
-                    },
+                    onText = updates::changed,
                     onUsage = { ev ->
                         val total = ev.promptTokens + ev.completionTokens
                         updateConvQuiet(convId) { it.copy(lastPromptTokens = total) }
@@ -945,6 +966,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     onTools = { flush(); checkpointGoal(); checkpointReply(convId, reply.id, "ready") },
                     onRound = { flush() },
                     onFinish = { end ->
+                        // onRound 之后 Agent 可能还把最后一句进度放回了原本为空的回答。
+                        if (agent.lastRound.isBlank() && content.isNotBlank()) flush()
                         if (replayScope != null && lastRequestHadTools && agent.terminalUnmodified && !agent.truncated) terminal = end
                     },
                     // 调工具前那句话挪进了进度：马上刷一下界面，不然工具跑得久（下载）时回答里一直挂着这句

@@ -1,6 +1,10 @@
 package com.jack.ai
 
 import android.app.Application
+import android.os.Looper
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.update
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -9,10 +13,40 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import java.time.Duration
 
 /** 排队的消息：撤回、按顺序取、对话没在回答时不排。 */
 @RunWith(RobolectricTestRunner::class)
 class QueueTest {
+    @Test fun burstTailAppearsWithoutAnotherPacketAndCannotOverwriteAStop() {
+        val main = shadowOf(Looper.getMainLooper())
+        val scope = CoroutineScope(Dispatchers.Main.immediate)
+        var text = "首"
+        val seen = mutableListOf<String>()
+        var ticks = 0
+        val updates = ReplyTextUpdates(scope, { seen += text }, { ticks++ })
+        updates.changed()
+        main.idleFor(Duration.ofMillis(10))
+        text += "段"
+        updates.changed()
+        main.idleFor(Duration.ofMillis(30))
+        text += "末尾"
+        updates.changed()
+        assertEquals(listOf("首"), seen)
+        // 上游沉默，尾段仍在首包后的同一个窗口发布，不按最后一包重新计时。
+        main.idleFor(Duration.ofMillis(20))
+        assertEquals(listOf("首", "首段末尾"), seen)
+        text += "。"
+        updates.changed()
+        updates.flush()
+        text = "已停止"
+        main.idleFor(Duration.ofSeconds(1))
+        assertEquals(listOf("首", "首段末尾", "首段末尾。"), seen)
+        assertEquals(2, ticks)
+        scope.cancel()
+    }
+
     private fun vm(): ChatViewModel {
         val app = RuntimeEnvironment.getApplication() as Application
         runCatching { androidx.work.WorkManager.initialize(app, androidx.work.Configuration.Builder().build()) }

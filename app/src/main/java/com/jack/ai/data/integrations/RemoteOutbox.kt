@@ -19,6 +19,7 @@ internal class RemoteOutbox(
     // 正文只在补发前短暂留在应用私有、不参与备份的目录。磁盘已满时仍可在本次连接内补发。
     private data class Pending(val at: Long, val fallback: JsonObject? = null)
     private val waiting = linkedMapOf<File, Pending>()
+    private val sending = hashSetOf<File>()
     val count: Int get() = synchronized(waiting) { waiting.size }
 
     init {
@@ -32,36 +33,57 @@ internal class RemoteOutbox(
     private fun expired(at: Long) = System.currentTimeMillis() - at > 24 * 60 * 60_000L
 
     fun finish(id: Long, payload: JsonObject, post: (JsonObject) -> Unit) {
-        if (!connected()) return
-        try {
-            post(payload)
-        } catch (e: IOException) {
-            if (e is Rejected || !connected()) return
-            defer(id, payload)
-        }
+        val (file, pending) = enqueue(id, payload) ?: return
+        send(file, pending, post)
     }
 
     internal fun defer(id: Long, payload: JsonObject) {
-        if (!connected()) return
+        enqueue(id, payload)
+    }
+
+    /** 网络请求前先落盘；发出后突然中断也能用原编号补发，不重新执行任务。 */
+    private fun enqueue(id: Long, payload: JsonObject): Pair<File, Pending>? {
+        if (!connected()) return null
         val f = File(dir, "$prefix$id.json")
-        val saved = runCatching { SafeFile.writeText(f, payload.toString()) }.isSuccess
-        synchronized(waiting) { waiting[f] = Pending(System.currentTimeMillis(), if (saved) null else payload) }
+        val pending = synchronized(waiting) {
+            val saved = runCatching { SafeFile.writeText(f, payload.toString()) }.isSuccess
+            Pending(System.currentTimeMillis(), if (saved) null else payload).also { waiting[f] = it }
+        }
         changed()
+        return f to pending
     }
 
     /** 用原消息编号更新同一条回答。只有同一连接取件成功后才补发，断网就等下一次。 */
     fun flush(post: (JsonObject) -> Unit) {
         for ((f, pending) in synchronized(waiting) { waiting.toList() }) {
-            if (!connected()) return
-            val payload = if (expired(pending.at)) null else pending.fallback ?: runCatching { Json.parseToJsonElement(f.readText()).jsonObject }.getOrNull()
+            if (!send(f, pending, post)) return
+        }
+    }
+
+    private fun send(f: File, pending: Pending, post: (JsonObject) -> Unit): Boolean {
+        if (!connected()) return false
+        val payload = synchronized(waiting) {
+            if (waiting[f] !== pending || !sending.add(f)) return true
+            if (expired(pending.at)) null
+            else pending.fallback ?: runCatching { Json.parseToJsonElement(f.readText()).jsonObject }.getOrNull()
+        }
+        try {
+            if (!connected()) return false
             try {
                 if (payload != null) post(payload)
             } catch (e: IOException) {
-                if (e !is Rejected) return
+                if (e !is Rejected) return false
             }
-            f.delete()
-            synchronized(waiting) { waiting.remove(f) }
+            synchronized(waiting) {
+                if (waiting[f] === pending) {
+                    f.delete()
+                    waiting.remove(f)
+                }
+            }
             changed()
+            return true
+        } finally {
+            synchronized(waiting) { sending.remove(f) }
         }
     }
 

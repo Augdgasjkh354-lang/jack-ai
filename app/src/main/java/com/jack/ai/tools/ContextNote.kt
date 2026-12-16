@@ -7,6 +7,7 @@ import com.jack.ai.data.Store
 import com.jack.ai.data.Tables
 import com.jack.ai.data.Workspace
 import com.jack.ai.data.describe
+import com.jack.ai.data.visibleTo
 import java.io.File
 
 /**
@@ -47,7 +48,8 @@ object ContextNote {
             append("\n")
         }
         if (SkillIds.ROUTINE in skillIds) {
-            val list = store.loadRoutines().filter { it.enabled }
+            val projects = store.loadProjects()
+            val list = store.loadRoutines().filter { it.enabled && it.visibleTo(conv.projectId, projects) }
             if (list.isNotEmpty()) {
                 append("【Reminders and tasks】\n")
                 list.take(MAX_ITEMS).forEach { r ->

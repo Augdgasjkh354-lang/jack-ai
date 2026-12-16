@@ -111,6 +111,25 @@ class RemoteClientTest {
         } finally { root.deleteRecursively() }
     }
 
+    @Test fun terminalPacketSurvivesAProcessExitDuringItsFirstPost() {
+        val root = Files.createTempDirectory("in-flight-outbox").toFile()
+        try {
+            fun queue() = RemoteOutbox(root, "https://fixture.invalid", "offline", { true }) {}
+            val payload = kotlinx.serialization.json.Json.parseToJsonElement("""{"reply_to":43,"state":"done","text":"合成结果"}""") as kotlinx.serialization.json.JsonObject
+            val abandoned = runCatching {
+                queue().finish(43, payload) { throw IllegalStateException("合成中断：刚开始发送") }
+            }.exceptionOrNull()
+            assertTrue(abandoned is IllegalStateException)
+
+            val reopened = queue()
+            val sent = mutableListOf<kotlinx.serialization.json.JsonObject>()
+            reopened.flush { sent += it }
+            reopened.flush { sent += it }
+            assertEquals(listOf(payload), sent)
+            assertEquals(0, queue().count)
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun deletedMessagesAndSwitchedAccountsDoNotReceiveOldFinalPackets() {
         val root = Files.createTempDirectory("outbox").toFile()
         try {

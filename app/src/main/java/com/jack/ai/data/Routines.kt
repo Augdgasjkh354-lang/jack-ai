@@ -98,6 +98,8 @@ data class Routine(
     val fired: Int = 0,
     /** 创建或修改过这条安排的项目。旧版没有记录，回顾只列时间和类型。 */
     val sourceProjects: Set<String>? = null,
+    /** 一次在私密项目获准的旧安排，不能因项目后来转为公开而自行降级。 */
+    val privateSourceProjectId: String? = null,
     /** 只在恢复备份时换代。旧版安排和已排队的旧版请求都没有代号。 */
     val restoreEpoch: String = "",
     /** 用户编辑后旧票据失效，不把等网络的旧工作套在新指令上。 */
@@ -105,6 +107,38 @@ data class Routine(
     /** 用于区分新安排错过的第一轮，和编辑前已过时的时刻。 */
     val scheduledAt: Long = 0,
 )
+
+/** 定时任务有独立的结果对话，不能靠它是否已经创建来判断来源是否私密。 */
+internal fun routineProject(sources: Set<String>?, projects: List<Project>, privateSource: String? = null): Project? {
+    val ids = sources.orEmpty()
+    val known = projects.filter { it.id in ids }
+    if (known.size != ids.size || known.any { it.isolated } && known.size != 1)
+        throw TaskCheckpoint.Blocked("任务的来源项目已找不到，或跨多个项目且含私密资料。请在原项目核对后重新安排。")
+    val isolated = known.singleOrNull()?.takeIf { it.isolated }
+    if (privateSource != null && isolated?.id != privateSource)
+        throw TaskCheckpoint.Blocked("这条任务原属私密项目，项目的隐私设置已改变。请核对后重新安排。")
+    return isolated
+}
+
+internal fun Routine.projectScope(projects: List<Project>): Project? =
+    routineProject(sourceProjects, projects, privateSourceProjectId)
+
+/** 模型只看到允许放入本轮上下文的安排；用户自己的任务页面不受此过滤。 */
+internal fun Routine.visibleTo(projectId: String?, projects: List<Project>): Boolean {
+    val source = try { projectScope(projects) } catch (_: TaskCheckpoint.Blocked) { return false }
+    val privateContext = projectId != null && projects.none { it.id == projectId && !it.isolated }
+    return if (privateContext) source?.id == projectId else source == null
+}
+
+internal fun Routine.checkpointKey(prompt: String, project: Project?): String =
+    TaskCheckpoint.keyOf(if (project == null) prompt else "private-routine:${project.id}\u0000$prompt")
+
+internal fun Routine.inbox(text: String, files: List<GeneratedFile> = emptyList(), work: Boolean = false,
+                           answerId: String = newId(), includeSource: Boolean = true) =
+    if (includeSource) InboxItem(id, convId, title, prompt, text, files = files, work = work,
+        answerId = answerId, sourceProjects = sourceProjects, privateSourceProjectId = privateSourceProjectId)
+    // 舍弃通知中的旧原文，但保留数据库里原始安排供用户主动核对。
+    else InboxItem("", "routine-review-$id", "定时任务待核对", "", text, answerId = answerId)
 
 internal fun Routine.acceptsQueued(epoch: String?) =
     restoreEpoch == epoch.orEmpty() && (enabled || repeat == "none" || kind == "watch")
@@ -140,6 +174,8 @@ data class InboxItem(
     val remoteMode: String? = null,
     /** 出错时保留部分正文，和手机上直接发的消息一样单独显示错误。 */
     val error: String? = null,
+    val sourceProjects: Set<String>? = null,
+    val privateSourceProjectId: String? = null,
 )
 
 val REPEAT_LABELS = linkedMapOf("none" to "只一次", "daily" to "每天", "weekdays" to "工作日", "weekly" to "每周")
@@ -257,11 +293,14 @@ object Routines {
             val previous = saved.firstOrNull { it.id == value.id }
             if (previous != null && previous.matched.isNotBlank()) {
                 // 旧指令的命中内容先交付，不把未完成的后续步骤套在新指令上。
-                store.addInbox(InboxItem(previous.id, previous.convId, previous.title, previous.prompt,
+                store.addInbox(previous.inbox(
                     "监控已查到：${previous.matched}\n\n安排已更改，请核对之前的后续步骤和用量。",
                     answerId = "edited-${previous.id}-${previous.restoreEpoch}-${previous.scheduleRevision}"))
             }
-            val list = edited(saved, value.copy(scheduleRevision = newId(), scheduledAt = System.currentTimeMillis(), matched = ""))
+            val privateSource = previous?.privateSourceProjectId ?: value.privateSourceProjectId ?:
+                value.sourceProjects?.singleOrNull()?.let { id -> store.loadProjects().firstOrNull { it.id == id && it.isolated }?.id }
+            val list = edited(saved, value.copy(scheduleRevision = newId(), scheduledAt = System.currentTimeMillis(),
+                matched = "", privateSourceProjectId = privateSource))
             store.saveRoutines(list)
             if (previous != null) WorkManager.getInstance(ctx).cancelAllWorkByTag("routine:${value.id}")
             schedule(ctx, list.first { it.id == value.id })
@@ -391,11 +430,11 @@ object Routines {
             id.startsWith("goal-") -> "目标状态已更新"
             else -> "Kavi 有新消息"
         }
-        val routine = if (important || openChat != null) (state?.routines ?: Store(ctx).loadRoutines())
-            .firstOrNull { it.id == id } else null
+        val store = Store(ctx)
+        val routine = if (important || openChat != null) store.loadRoutines().firstOrNull { it.id == id } else null
         val preview = when {
             settings?.appLock != false || ctx.getSystemService(android.app.KeyguardManager::class.java)?.isDeviceLocked == true -> false
-            routine?.sourceProjects.orEmpty().any { state?.project(it)?.isolated != false } -> false
+            routine != null && !routine.visibleTo(null, store.loadProjects()) -> false
             openChat != null && (routine == null || state?.conversations?.any { it.id == openChat } == true) ->
                 state?.canPreviewTask(openChat) == true
             else -> true
@@ -593,6 +632,8 @@ object Routines {
     suspend fun runTask(ctx: Context, r: Routine, watch: Boolean = false, log: (RunStep) -> Unit = {}): Outcome {
         val store = Store(ctx)
         val s = store.loadSettings()
+        val source = r.projectScope(store.loadProjects())
+        Quota.requireAvailable(ctx, s)
         val ep = s.backgroundEndpoint() ?: return Outcome("needs_setup", com.jack.ai.tools.NO_KEY)
         val client = DeepSeekClient()
         val tavily = TavilyClient()
@@ -610,7 +651,7 @@ object Routines {
         val tools = if (toolList.isEmpty()) null else JsonArray(toolList)
         val today = SimpleDateFormat("yyyy-MM-dd EEEE HH:mm", Locale.ENGLISH).format(Date())
         // 隐私项目里设的任务不带全局记忆
-        val isolated = store.loadConversation(r.convId)?.isolatedIn(store.loadProjects()) == true
+        val isolated = source != null || store.loadConversation(r.convId)?.isolatedIn(store.loadProjects()) == true
         val memories = if (s.memoryEnabled && !isolated) store.loadMemories() else emptyList()
         val system = buildString {
             // 后台任务也是 Kavi：同一份开发者指令（「你是谁」+ 做事原则 + 说话方式 + 保密）
@@ -642,6 +683,9 @@ object Routines {
         var okCalls = 0
         var failedCalls = 0
         fun checkPolicy() {
+            Quota.requireAvailable(ctx, store.loadSettings())
+            if (!r.sourceProjects.isNullOrEmpty() && r.projectScope(store.loadProjects())?.id != source?.id)
+                throw TaskCheckpoint.Blocked("任务的项目隐私范围已变更，请核对后继续。")
             val policy = BackgroundPolicy.evaluate(ctx)
             if (!policy.allowNetwork) throw TaskCheckpoint.Blocked(policy.reason ?: "当前不允许后台联网")
         }
@@ -817,9 +861,25 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         val key = inputData.getString("id") ?: return Result.failure()
         val ctx = applicationContext
         val store = Store(ctx)
-        val r = store.loadRoutines().firstOrNull { it.id == key } ?: return Result.success()
+        var r = store.loadRoutines().firstOrNull { it.id == key } ?: return Result.success()
         if (!r.acceptsQueued(inputData.getString("restoreEpoch")) ||
             inputData.getString("revision").orEmpty() != r.scheduleRevision) return Result.success()
+        val scope = try { r.projectScope(store.loadProjects()) } catch (e: TaskCheckpoint.Blocked) {
+            return review(store, r, e.message.orEmpty(), includeSource = false)
+        }
+        if (scope != null && r.privateSourceProjectId == null) {
+            // 旧版只有来源 ID；一旦核实为私密，先落盘绑定，再允许执行或读取旧断点。
+            val previous = r
+            r = store.locked {
+                val all = store.loadRoutines()
+                val live = all.firstOrNull { it.id == key } ?: return@locked null
+                if (live != previous || runCatching { live.projectScope(store.loadProjects()) }.getOrNull()?.id != scope.id)
+                    return@locked null
+                live.copy(privateSourceProjectId = scope.id).also { pinned ->
+                    store.saveRoutines(all.map { if (it.id == key) pinned else it })
+                }
+            } ?: return Result.retry()
+        }
         val periodic = r.kind == "watch"
         val follow = periodic && r.matched.isNotEmpty() && r.then.isNotBlank()
         val worker = id.toString()
@@ -849,7 +909,7 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             // 无法证明断点属于本次任务且没有悬而未决的副作用时，宁可交给用户，也不从头请求。
             val prompt = if (follow) followPrompt(r, r.matched) else r.prompt.ifBlank { r.title }
             try {
-                if (TaskCheckpoint.resume(TaskCheckpoint.file(ctx.filesDir, key), TaskCheckpoint.keyOf(prompt),
+                if (TaskCheckpoint.resume(TaskCheckpoint.file(ctx.filesDir, key), r.checkpointKey(prompt, scope),
                         old.run, null, null) == null) return review(store, r, "没有可核实的断点")
             } catch (e: TaskCheckpoint.Blocked) {
                 return review(store, r, e.message.orEmpty())
@@ -876,15 +936,20 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         return result
     }
 
-    private fun review(store: Store, r: Routine, why: String): Result {
+    private fun review(store: Store, r: Routine, why: String, includeSource: Boolean = true): Result {
         val ctx = applicationContext
         val note = "$why。已停止自动重试，请核对用量和已执行的步骤，再决定是否重新安排。"
-        val detail = if (r.matched.isBlank()) note else "已查到：${r.matched}\n\n$note"
-        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, detail, answerId = "review-$id"))
+        val detail = if (!includeSource || r.matched.isBlank()) note else "已查到：${r.matched}\n\n$note"
+        val item = r.inbox(detail, answerId = "review-$id", includeSource = includeSource)
+        store.addInbox(item)
+        if (!includeSource && r.matched.isNotBlank()) {
+            // 禁止把旧结果并入普通对话，但原始回执仍留在有来源标记的收件箱。
+            store.addInbox(r.inbox("已查到：${r.matched}", answerId = "held-$id"))
+        }
         val changed = changeCurrent(store, r) { it.copy(enabled = false, matched = "") }
         if (activeLog == null) RunLog.once(ctx, r, "review", error = note)
         else RunLog.finish(ctx, activeLog!!, "review", error = note)
-        Routines.notify(ctx, r.id, "任务等待核对", "已停止自动重试，打开查看停在哪里", openChat = r.convId)
+        Routines.notify(ctx, r.id, "任务等待核对", "已停止自动重试，打开查看停在哪里", openChat = item.convId)
         if (changed?.kind == "watch") WorkManager.getInstance(ctx).cancelUniqueWork("watch:${r.id}")
         return Result.failure()
     }
@@ -919,6 +984,13 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             RunLog.finish(ctx, run, "review", error = "执行被中断，待核对进度和用量")
             throw e
         } catch (e: Exception) {
+            if (e is Quota.Reached) {
+                val why = e.message.orEmpty()
+                RunLog.finish(ctx, run, "waiting", note = why)
+                store.addInbox(r.inbox("本次未继续：$why。此前已完成的步骤不会自动重跑。", answerId = ticket.run))
+                Routines.notify(ctx, r.id, "额度已用完，任务未继续", why, openChat = r.convId)
+                return Result.success()
+            }
             if (e is com.jack.ai.tools.TaskCheckpoint.Delivered) {
                 RunLog.finish(ctx, run, "ok")
                 return Result.success()
@@ -930,7 +1002,7 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         }
         return when (result.status) {
             com.jack.ai.tools.TaskStatus.OK -> {
-                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, result.text, files = result.files, work = r.work, answerId = ticket.run))
+                store.addInbox(r.inbox(result.text, files = result.files, work = r.work, answerId = ticket.run))
                 Routines.notify(ctx, r.id, r.title, result.text.take(300), openChat = r.convId)
                 RunLog.finish(ctx, run, "ok")
                 if (r.work) com.jack.ai.tools.TaskCheckpoint.delivered(com.jack.ai.tools.TaskCheckpoint.file(ctx.filesDir, r.id), ticket.run)
@@ -938,7 +1010,7 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             }
             // 没配置好：再试也没用，说一次就行
             com.jack.ai.tools.TaskStatus.NEEDS_SETUP -> {
-                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, result.text, answerId = ticket.run))
+                store.addInbox(r.inbox(result.text, answerId = ticket.run))
                 Routines.notify(ctx, r.id, "没跑成：${r.title}", "还没配置好模型（API Key），打开看详情", openChat = r.convId)
                 RunLog.finish(ctx, run, "needs_setup", error = "还没有填写 API Key")
                 Result.success()
@@ -959,11 +1031,11 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             RunLog.once(ctx, r, "paused", "连着 $streak 次没做成，已暂停")
             // 已经排好的下一次闹钟不用撤：到点 fire() 看到关着就不跑（这里撤会把正在跑的这次也一起停掉）
             com.jack.ai.AskWidget.refresh(ctx)
-            store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "这个任务连着 $streak 次没做成，已经先暂停了。最近一次的原因：$why\n处理好以后在「提醒和任务」里把它重新打开。", answerId = ticket.run))
+            store.addInbox(r.inbox("这个任务连着 $streak 次没做成，已经先暂停了。最近一次的原因：$why\n处理好以后在「提醒和任务」里把它重新打开。", answerId = ticket.run))
             Routines.notify(ctx, r.id, "已暂停：${r.title}", "连着 $streak 次没做成（${Routines.reasonKind(why)}），打开看详情", openChat = r.convId)
             return Result.failure()
         }
-        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "这次任务没完成：$why", answerId = ticket.run))
+        store.addInbox(r.inbox("这次任务没完成：$why", answerId = ticket.run))
         Routines.notify(ctx, r.id, "没做成：${r.title}", "${Routines.reasonKind(why)}，打开看详情", openChat = r.convId)
         return Result.failure()
     }
@@ -994,13 +1066,13 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         if (now >= r.until) {
             if (r.keep && r.fired > 0) {
                 RunLog.once(ctx, r, "ok", "盯到截止时间，监控已经停了（这段时间提醒了 ${r.fired} 次）")
-                store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "盯到截止时间了，监控已经停了。这段时间一共提醒了 ${r.fired} 次。需要的话可以让我再盯一段时间。"))
+                store.addInbox(r.inbox("盯到截止时间了，监控已经停了。这段时间一共提醒了 ${r.fired} 次。需要的话可以让我再盯一段时间。"))
                 Routines.notify(ctx, r.id, "盯完了：${r.title}", "监控到期，已经停了（提醒过 ${r.fired} 次）", openChat = r.convId)
                 update { it.copy(enabled = false) }
                 return Result.success()
             }
             RunLog.once(ctx, r, "not_met", "到截止时间也没等到，监控已经停了")
-            store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "盯到截止时间也没等到结果，监控已经停了。需要的话可以让我再盯一段时间。"))
+            store.addInbox(r.inbox("盯到截止时间也没等到结果，监控已经停了。需要的话可以让我再盯一段时间。"))
             Routines.notify(ctx, r.id, "没等到：${r.title}", "监控到期，已经停了", openChat = r.convId)
             update { it.copy(enabled = false) }
             return Result.success()
@@ -1017,6 +1089,10 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
             RunLog.finish(ctx, run, "review", error = "检查被中断，等待核对是否可以继续")
             throw e
         } catch (e: Exception) {
+            if (e is Quota.Reached) {
+                RunLog.finish(ctx, run, "waiting", note = e.message.orEmpty())
+                return Result.success()
+            }
             // 不能确定是否已经计费或提交时，不进入下一轮检查。
             if (e is TaskCheckpoint.Blocked) return review(store, r, e.message.orEmpty())
             RunLog.finish(ctx, run, "failed", error = com.jack.ai.tools.ToolSession.errorText(e), retry = true)
@@ -1087,7 +1163,7 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         }
         val partial = follow != null && follow.status != com.jack.ai.tools.TaskStatus.OK
         val body = "🔔 $text" + (follow?.let { (if (partial) "\n\n**后续步骤没做完**\n" else "\n\n**接着做的事**\n") + it.text } ?: "")
-        store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, body, files = follow?.files.orEmpty(), work = follow != null, answerId = ticket.run))
+        store.addInbox(r.inbox(body, files = follow?.files.orEmpty(), work = follow != null, answerId = ticket.run))
         if (partial) {
             Routines.notify(ctx, r.id, "🔔 ${r.title}（后续步骤没做完）", text.take(300), openChat = r.convId)
             RunLog.finish(ctx, run, "partial", error = follow!!.text)
@@ -1107,7 +1183,7 @@ class RoutineWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ct
         val recent = RunLog.of(ctx, r.id).take(4).map { it.status }
         val bad = setOf("unknown", "failed")
         if (recent.size >= 3 && recent.take(3).all { it in bad } && recent.getOrNull(3) !in bad) {
-            store.addInbox(InboxItem(r.id, r.convId, r.title, r.prompt, "连着 3 次没查成，还会接着查。可以打开「提醒和任务」看每次的原因。"))
+            store.addInbox(r.inbox("连着 3 次没查成，还会接着查。可以打开「提醒和任务」看每次的原因。"))
             Routines.notify(ctx, r.id, "没查成：${r.title}", "连着 3 次没查成，还会接着查", openChat = r.convId)
         }
     }

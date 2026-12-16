@@ -22,6 +22,9 @@ private class CachedConv(val modified: Long, val length: Long, val conv: Convers
 private val pendingRepairs = HashSet<File>()
 private const val PREV_INTERVAL = 60 * 60 * 1000L
 
+@kotlinx.serialization.Serializable
+private data class RemoteHistoryFence(val epoch: String = "", val erased: Set<String> = emptySet())
+
 /** 聊天记录和项目存成手机里的 JSON 文件，设置存在 SharedPreferences。 */
 class Store(context: Context) {
     companion object {
@@ -35,6 +38,8 @@ class Store(context: Context) {
             extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
         /** 用量页列出最近多少次请求。 */
         const val RECENT_REQUESTS = 300
+        internal const val WECHAT_ACTIVE = "wechat_inflight.json"
+        private const val WECHAT_PENDING = "wechat_pending.json"
         const val CONV_DIR = "conversations"
         const val LEGACY_CONVS = "conversations.json"
         /** 拆分前的旧对话文件留几天。 */
@@ -122,7 +127,8 @@ class Store(context: Context) {
     private fun atomicWrite(name: String, content: String) {
         val target = File(dir, name)
         val prev = File(dir, "$name.prev")
-        val checked = name.startsWith("$CONV_DIR/") || name == "inbox.json" || name == "routines.json" || target in pendingRepairs
+        val checked = name.startsWith("$CONV_DIR/") || name in setOf("inbox.json", "routines.json", "remote_convs.json", WECHAT_PENDING) ||
+            target in pendingRepairs
         if (checked) {
             // 旧版 AtomicFile 遗留的 .bak 要先接回，否则下次读会把刚写的新内容盖掉。
             val bak = File(dir, "$name.bak")
@@ -253,14 +259,24 @@ class Store(context: Context) {
         conversationFile(convFile(id), convCache)?.takeIf { it.id == id }
     }
 
-    private fun loadConversationFiles(activeOnly: Boolean = false): ArrayList<Conversation> {
+    private fun loadConversationFiles(activeOnly: Boolean = false, requireComplete: Boolean = false): ArrayList<Conversation> {
         migrateLegacyConversations()
         val cache = convCache
         // 写到一半被杀时正式文件可能暂时只剩 .bak / .new，AtomicFile 读的时候会接上，所以这两种也算
-        val names = convDir.list().orEmpty().asSequence().map { it.removeSuffix(".bak").removeSuffix(".new") }.filter { it.endsWith(".json") }.toSet()
+        val entries = convDir.list()
+        if (requireComplete && (entries == null && convDir.exists() || File(dir, LEGACY_CONVS).exists()))
+            throw java.io.IOException("对话目录或旧记录还不能完整读取")
+        val names = entries.orEmpty().asSequence().map {
+            val name = it.removeSuffix(".bak").removeSuffix(".new")
+            if (requireComplete) name.removeSuffix(".prev") else name
+        }.filter { it.endsWith(".json") }.toSet()
         val out = if (activeOnly) ArrayList<Conversation>() else ArrayList<Conversation>(names.size)
         for (name in names) {
-            val conv = conversationFile(File(convDir, name), cache) ?: continue
+            val conv = conversationFile(File(convDir, name), cache)
+            if (conv == null) {
+                if (requireComplete) throw java.io.IOException("部分对话还不能完整读取")
+                continue
+            }
             if (!activeOnly || conv.goal?.status == "active") out += conv
         }
         cache.keys.retainAll(names)
@@ -272,8 +288,7 @@ class Store(context: Context) {
         val old = loadConversation(c.id)
         if (old == null) {
             val f = convFile(c.id)
-            if (f.exists() || File(convDir, "${f.name}.bak").exists())
-                throw java.io.IOException("无法核对原对话编号，已停止写入")
+            if (conversationPending(f)) throw java.io.IOException("无法核对原对话编号，已停止写入")
         }
         val next = if (old != null && old.goalChangedAt > c.goalChangedAt)
             c.copy(goal = old.goal, goalChangedAt = old.goalChangedAt) else c
@@ -285,26 +300,43 @@ class Store(context: Context) {
         loadConversationFiles().apply { sortByDescending { it.updatedAt } }
     }
 
+    internal fun conversationsForDeletion(): List<Conversation> = synchronized(LOCK) {
+        loadConversationFiles(requireComplete = true)
+    }
+
     /** 进程启动只给还在进行的目标排序，保持原来的调度顺序。 */
     internal fun activeGoalConversations(): List<Conversation> = synchronized(LOCK) {
         loadConversationFiles(activeOnly = true).apply { sortByDescending { it.updatedAt } }
     }
 
     /**
-     * 存下全部对话：只写内容变了的，列表里没有的删掉。
+     * 缺项可能是读取失败或进程里还没同步，不能据此删磁盘文件。只清理用户明确删除的已知对话。
      * 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。后台更新的目标不能被前台旧快照盖掉。
      */
-    fun saveConversations(list: List<Conversation>) = synchronized(LOCK) {
-        val disk = loadConversationFiles().associateBy { it.id }
+    fun saveConversations(list: List<Conversation>, deletedIds: Set<String> = emptySet()) = synchronized(LOCK) {
+        migrateLegacyConversations()
         val keep = HashSet<String>()
         for (c in list) {
             if (!keep.add(c.id)) continue
-            val old = disk[c.id]
+            val f = convFile(c.id)
+            val old = conversationFile(f, convCache)
+            if (old?.id?.let { it != c.id } == true || old == null && conversationPending(f))
+                throw java.io.IOException("无法核对原对话编号，已停止写入")
             val next = if (old != null && old.goalChangedAt > c.goalChangedAt) c.copy(goal = old.goal, goalChangedAt = old.goalChangedAt) else c
             if (old != next) writeConv(next)
         }
-        disk.keys.filter { it !in keep }.forEach { deleteConv(it) }
+        for (id in deletedIds - keep) {
+            val f = convFile(id)
+            val old = conversationFile(f, convCache)
+            if (old?.id == id) deleteConv(id)
+            else if (old == null && conversationPending(f))
+                throw java.io.IOException("原对话暂不可读，未删除")
+        }
     }
+
+    private fun conversationPending(file: File) = file.exists() ||
+        File(convDir, "${file.name}.bak").exists() || File(convDir, "${file.name}.new").exists() ||
+        File(convDir, "${file.name}.prev").exists()
 
     /** 只读快照。不能让普通读取时的迁移、修复或忽略坏文件，把有缺口的备份报成成功。 */
     internal fun <T> withArchiveSource(block: (File) -> T): T = synchronized(LOCK) { block(dir) }
@@ -314,7 +346,7 @@ class Store(context: Context) {
         migrateLegacyConversations()
         val f = convFile(id)
         val conv = conversationFile(f, convCache)
-            ?: fallback?.takeUnless { f.exists() || File(convDir, "${f.name}.bak").exists() } ?: return@synchronized null
+            ?: fallback?.takeUnless { conversationPending(f) } ?: return@synchronized null
         if (conv.id != id) return@synchronized null
         val next = conv.copy(goal = transform(conv.goal), goalChangedAt = maxOf(System.currentTimeMillis(), conv.goalChangedAt + 1))
         writeConv(next)
@@ -322,7 +354,63 @@ class Store(context: Context) {
     }
     /** 远程连接的对话（从站点来的）：单独存一份，带着工具调用过程，下一轮接着用；App 里看到的是收件箱合进来的副本。 */
     fun loadRemoteConvs() = load("remote_convs.json", Conversation.serializer())
-    fun saveRemoteConvs(list: List<Conversation>) = save("remote_convs.json", Conversation.serializer(), list)
+    private val remoteFenceFile get() = File(app.noBackupFilesDir, "remote-history-fence.json")
+
+    private fun remoteFence(): RemoteHistoryFence = if (remoteFenceFile.exists()) try {
+        json.decodeFromString(RemoteHistoryFence.serializer(), SafeFile.readText(remoteFenceFile))
+    } catch (e: Exception) {
+        throw java.io.IOException("无法核对本机远程清理记录", e)
+    } else RemoteHistoryFence()
+
+    private fun remoteReceipt(id: String) = com.jack.ai.tools.TaskCheckpoint.keyOf(id)
+
+    /** 已清理的用户请求只有凭据、没有原文；旧请求即使再次下发也不能重新执行。 */
+    internal fun admitRemoteHistory(userId: String): String? = synchronized(LOCK) {
+        val fence = remoteFence()
+        fence.epoch.takeUnless { remoteReceipt(userId) in fence.erased }
+    }
+
+    /** 断开前已开始的操作结束较迟时，防止清理前的实例重新写回远程正文或收件箱。 */
+    internal fun writeRemoteHistory(epoch: String, c: Conversation, inbox: InboxItem? = null): Boolean = synchronized(LOCK) {
+        if (remoteFence().epoch != epoch) return@synchronized false
+        val list = loadRemoteConvs()
+        save("remote_convs.json", Conversation.serializer(), if (list.any { it.id == c.id })
+            list.map { if (it.id == c.id) c else it } else list + c)
+        if (inbox != null) addInbox(inbox)
+        true
+    }
+
+    /** 只改本机。不向站点发请求、不改外部备份。先保存防重凭据，再移除正文。 */
+    internal fun clearRemoteHistory() = synchronized(LOCK) {
+        if (loadSettings().remoteOn) throw java.io.IOException("请先关闭远程连接，再清空本机聊天记录")
+        val archives = dir.listFiles()?.filter { it.name == "remote_convs.json" || it.name.startsWith("remote_convs.json.") }
+            ?: throw java.io.IOException("无法读取本机远程记录")
+        val mainNames = setOf("remote_convs.json", "remote_convs.json.bak", "remote_convs.json.prev")
+        val old = remoteFence()
+        val receipts = old.erased.toMutableSet()
+        for (archive in archives.filter { it.name in mainNames }) {
+            val rows = try { json.decodeFromString(ListSerializer(Conversation.serializer()), SafeFile.readText(archive)) }
+            catch (e: Exception) { throw java.io.IOException("远程记录暂不可核对，未清理", e) }
+            for (conversation in rows) for (message in conversation.messages) {
+                if (message.role == "user") receipts += remoteReceipt(message.id)
+            }
+        }
+        SafeFile.writeText(remoteFenceFile, json.encodeToString(RemoteHistoryFence.serializer(), RemoteHistoryFence(newId(), receipts)))
+        val inbox = loadUnlocked("inbox.json", InboxItem.serializer())
+        if (inbox.any { it.remote }) save("inbox.json", InboxItem.serializer(), inbox.filterNot { it.remote })
+        // 旧副本里也不能保留已删除的远程正文，其他任务的副本继续保留。
+        val previousInbox = File(dir, "inbox.json.prev")
+        if (previousInbox.isFile) {
+            val previous = try { json.decodeFromString(ListSerializer(InboxItem.serializer()), SafeFile.readText(previousInbox)) }
+            catch (e: Exception) { throw java.io.IOException("收件箱旧副本暂不可核对", e) }
+            if (previous.any { it.remote }) SafeFile.writeText(previousInbox, json.encodeToString(
+                ListSerializer(InboxItem.serializer()), previous.filterNot { it.remote }))
+        }
+        archives.forEach { java.nio.file.Files.deleteIfExists(it.toPath()) }
+        val outbox = File(app.noBackupFilesDir, "remote-replies")
+        if (outbox.exists() && !outbox.deleteRecursively()) throw java.io.IOException("未能清理本机远程待发回执")
+        Unit
+    }
     fun loadProjects() = load("projects.json", Project.serializer())
     fun saveProjects(list: List<Project>) = save("projects.json", Project.serializer(), list)
 
@@ -384,35 +472,58 @@ class Store(context: Context) {
     }
 
     /** 合并落盘成功后才清空。在同一把锁里完成，避免把刚到的下一批一起删掉。 */
-    fun takeInbox(beforeClear: (List<InboxItem>) -> Unit = {}): List<InboxItem> = synchronized(LOCK) {
-        val list = loadUnlocked("inbox.json", InboxItem.serializer())
-        if (list.isNotEmpty()) {
-            beforeClear(list)
-            AtomicFile(File(dir, "inbox.json")).delete()
+    fun takeInbox(accept: (InboxItem) -> Boolean = { true },
+                  beforeClear: (List<InboxItem>) -> Unit = {}): List<InboxItem> = synchronized(LOCK) {
+        val (ready, held) = loadUnlocked("inbox.json", InboxItem.serializer()).partition(accept)
+        if (ready.isNotEmpty()) {
+            beforeClear(ready)
+            if (held.isEmpty()) AtomicFile(File(dir, "inbox.json")).delete()
+            else save("inbox.json", InboxItem.serializer(), held)
         }
-        list
+        ready
     }
 
-    /** 攒着等 Kavi 看的微信消息。同一个人十分钟内的同一句话只留一条（微信会重发同一条通知）。返回是不是新的。 */
+    /** 攒着等 Kavi 看的微信消息。去重也要检查已经领取、还没有完成的批次。 */
     fun addWeChat(m: WeChatMsg): Boolean = synchronized(LOCK) {
-        val list = loadUnlocked("wechat_pending.json", WeChatMsg.serializer())
-        if (list.any { it.from == m.from && it.text == m.text && m.at - it.at < 10 * 60_000L }) return false
-        // 太久没处理（比如一直没网）也不无限攒：留最新的 300 条
-        atomicWrite("wechat_pending.json", json.encodeToString(ListSerializer(WeChatMsg.serializer()), (list + m).takeLast(300)))
+        val list = loadUnlocked(WECHAT_PENDING, WeChatMsg.serializer())
+        // 损坏的旧回执会阻止执行，但不应因此吞掉后续收到的新通知。
+        val active = runCatching { readWeChat() }.getOrNull()
+        fun same(it: WeChatMsg) = it.from == m.from && it.text == m.text && m.at - it.at < 10 * 60_000L
+        if (list.any(::same) || active?.messages?.any(::same) == true) return false
+        // 太久没处理（比如一直没网）也不无限攒：留最新的 300 条，独立保留已领取批次。
+        save(WECHAT_PENDING, WeChatMsg.serializer(), (list + m).takeLast(300))
         true
     }
 
-    /** 取出并清空攒着的微信消息。 */
-    fun takeWeChat(): List<WeChatMsg> = synchronized(LOCK) {
-        val list = loadUnlocked("wechat_pending.json", WeChatMsg.serializer())
-        if (list.isNotEmpty()) AtomicFile(File(dir, "wechat_pending.json")).delete()
-        list
+    private fun readWeChat(): WeChatBatch? {
+        val f = File(dir, WECHAT_ACTIVE)
+        if (!f.exists()) return null
+        return try {
+            json.decodeFromString(WeChatBatch.serializer(), SafeFile.readText(f)).also {
+                if (it.id.isBlank() || it.messages.isEmpty()) throw java.io.IOException("微信批次记录不完整")
+            }
+        } catch (e: Exception) {
+            throw java.io.IOException("无法核对微信批次，未发起新执行", e)
+        }
     }
 
-    /** 这批没处理成，放回去下次再看（排在新来的前面）。 */
-    fun putBackWeChat(batch: List<WeChatMsg>) = synchronized(LOCK) {
-        val list = batch + loadUnlocked("wechat_pending.json", WeChatMsg.serializer())
-        atomicWrite("wechat_pending.json", json.encodeToString(ListSerializer(WeChatMsg.serializer()), list.takeLast(300)))
+    internal fun claimWeChat(): WeChatBatch? = synchronized(LOCK) {
+        val pending = loadUnlocked(WECHAT_PENDING, WeChatMsg.serializer())
+        val previous = readWeChat()
+        val batch = previous ?: if (pending.isEmpty()) return@synchronized null else {
+            WeChatBatch(newId(), System.currentTimeMillis(), pending).also {
+                SafeFile.writeText(File(dir, WECHAT_ACTIVE), json.encodeToString(WeChatBatch.serializer(), it))
+            }
+        }
+        // 两步之间被杀也没关系：已领取的批次仍是唯一权威，只去掉尚未挪完的相同消息。
+        val claimed = batch.messages.toHashSet()
+        if (pending.any { it in claimed }) save(WECHAT_PENDING, WeChatMsg.serializer(), pending.filterNot { it in claimed })
+        batch
+    }
+
+    internal fun finishWeChat(id: String) = synchronized(LOCK) {
+        if (readWeChat()?.id == id) java.nio.file.Files.deleteIfExists(File(dir, WECHAT_ACTIVE).toPath())
+        Unit
     }
 
     fun loadUsage() = load("usage.json", UsageDay.serializer())

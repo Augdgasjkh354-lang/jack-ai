@@ -38,10 +38,24 @@ class RoutinesFeature(core: AppCore) : Feature(core) {
         scope.launch(ioSerial) {
             if (core.restorationNeedsRestart) return@launch
             try {
-                store.takeInbox { items ->
+                val projects = store.loadProjects()
+                val routines = store.loadRoutines().associateBy { it.id }
+                val scoped = HashMap<String, String>()
+                store.takeInbox(accept = { item ->
+                    val routine = routines[item.routineId]
+                    val source = item.sourceProjects.orEmpty() + routine?.sourceProjects.orEmpty()
+                    val pinned = item.privateSourceProjectId ?: routine?.privateSourceProjectId
+                    val project = try { routineProject(source, projects, pinned) } catch (_: com.jack.ai.tools.TaskCheckpoint.Blocked) {
+                        return@takeInbox false // 原文和文件索引保留在收件箱，不并入普通对话。
+                    }
+                    val currentProject = state.value.conversations.firstOrNull { it.id == item.convId }?.projectId
+                    if (project != null && currentProject != null && currentProject != project.id) return@takeInbox false
+                    project?.let { scoped[item.convId] = it.id }
+                    true
+                }) { items ->
                     val version = appVersion(app)
-                    state.update { s -> s.copy(conversations = s.conversations.withInbox(items, version)) }
-                    store.saveConversations(state.value.conversations.filter { it.messages.isNotEmpty() })
+                    state.update { s -> s.copy(conversations = s.conversations.withInbox(items, version, scoped)) }
+                    core.saveConversationState()
                 }
             } catch (e: IOException) {
                 state.update { it.copy(toast = "后台结果还没存好，已保留在收件箱") }
@@ -55,11 +69,17 @@ class RoutinesFeature(core: AppCore) : Feature(core) {
 }
 
 /** 后台结果按原回答编号合并。写完对话、还没清空收件箱时被回收，也只显示一次。 */
-internal fun List<Conversation>.withInbox(items: List<InboxItem>, version: Int): List<Conversation> {
+internal fun List<Conversation>.withInbox(items: List<InboxItem>, version: Int,
+                                          scoped: Map<String, String> = emptyMap()): List<Conversation> {
     val conversations = associateByTo(linkedMapOf()) { it.id }
     for (item in items) {
-        val old = conversations[item.convId]
-        if (old?.messages?.any { it.id == item.answerId } == true) continue
+        val initial = conversations[item.convId]
+        val projectId = scoped[item.convId]
+        val old = if (projectId != null) initial?.copy(projectId = projectId) else initial
+        if (old?.messages?.any { it.id == item.answerId } == true) {
+            conversations[old.id] = old
+            continue
+        }
         val messages = listOfNotNull(
             ChatMessage(role = "user", content = (if (item.remote) "" else "⏰ ") + item.prompt.ifBlank { item.title },
                 createdAt = item.at).takeUnless { item.aside },
@@ -67,7 +87,7 @@ internal fun List<Conversation>.withInbox(items: List<InboxItem>, version: Int):
                 files = item.files, error = item.error, appVersion = version, createdAt = item.at + 1),
         )
         val title = if (item.aside) item.title else (if (item.remote) "📱 " else "⏰ ") + item.title
-        val c = old ?: Conversation(id = item.convId, title = title, work = item.work)
+        val c = old ?: Conversation(id = item.convId, title = title, work = item.work, projectId = projectId)
         // 只认手机执行端已经核对过的模式，给之前丢了标记的本地副本补齐。
         val mode = c.remoteMode ?: item.remoteMode?.takeIf { item.remote }
         conversations[c.id] = c.copy(messages = c.messages + messages, updatedAt = maxOf(old?.updatedAt ?: 0, item.at),

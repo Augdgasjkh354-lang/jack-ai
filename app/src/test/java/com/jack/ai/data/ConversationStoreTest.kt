@@ -156,15 +156,37 @@ class ConversationStoreTest {
         assertEquals(listOf(a, b2, c), Store(app).loadConversations())
     }
 
-    @Test fun conversationsMissingFromTheSavedListAreDeleted() {
+    @Test fun aTemporarilyUnreadableConversationIsNotAnImplicitDeletion() {
+        val a = conv("平常", 1)
+        val b = conv("暂时无法读取", 2)
+        val store = Store(app)
+        store.saveConversations(listOf(a, b))
+        val path = File(convDir, "${b.id}.json")
+        val good = File(path.parentFile, "${path.name}.holding")
+        val prev = File(path.parentFile, "${path.name}.prev")
+        path.copyTo(prev)
+        assertTrue(path.renameTo(good))
+        assertTrue(path.mkdir())
+        val seen = store.loadConversations()
+        assertEquals(listOf(a), seen)
+        assertTrue(path.delete())
+        assertTrue(good.renameTo(path))
+
+        store.saveConversations(seen.map { it.copy(title = "只改甲") })
+
+        assertEquals(b, store.loadConversation(b.id))
+        assertTrue(prev.isFile)
+    }
+
+    @Test fun onlyExplicitConversationDeletionsRemoveFiles() {
         val a = conv("甲", 2); val b = conv("乙", 1)
         val store = Store(app)
         store.saveConversations(listOf(a, b))
-        store.saveConversations(listOf(a))
+        store.saveConversations(listOf(a), deletedIds = setOf(b.id))
 
         assertEquals(listOf("${a.id}.json"), files())
         assertEquals(listOf(a), Store(app).loadConversations())
-        store.saveConversations(emptyList())
+        store.saveConversations(emptyList(), deletedIds = setOf(a.id))
         assertTrue(Store(app).loadConversations().isEmpty())
     }
 
@@ -285,7 +307,7 @@ class ConversationStoreTest {
 
         // 恢复：手机上后来的对话被备份里的整套换掉
         val later = conv("恢复前新聊的", 9)
-        Store(app).saveConversations(listOf(later))
+        Store(app).saveConversations(listOf(later), deletedIds = setOf(a.id, b.id))
         Backup.import(app, ByteArrayInputStream(zip))
         assertEquals(listOf(a, b), Store(app).loadConversations())
 

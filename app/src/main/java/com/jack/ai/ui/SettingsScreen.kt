@@ -598,7 +598,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmRestore = null },
             title = { Text("从备份恢复？") },
-            text = { Text("现在手机上的聊天记录、项目、记忆和设置会被备份里的内容替换。") },
+            text = { Text("手机上的聊天、项目、记忆和设置会被备份替换。同一工作室应用的版本与存档一起恢复，其他应用保留。") },
             confirmButton = {
                 TextButton(onClick = { vm.importBackup(uri); confirmRestore = null }) { Text("恢复") }
             },
@@ -609,7 +609,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmClear = false },
             title = { Text("清空全部聊天记录？") },
-            text = { Text("所有对话都会被永久删除，无法恢复。") },
+            text = { Text("会删除这台手机里的聊天记录（含远程对话副本）。远程站点的记录和已有备份不变。") },
             confirmButton = { TextButton(onClick = { vm.clearAll(); confirmClear = false }) { Text("清空") } },
             dismissButton = { TextButton(onClick = { confirmClear = false }) { Text("取消") } },
         )

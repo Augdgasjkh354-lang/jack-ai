@@ -10,11 +10,8 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -65,6 +62,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -72,10 +71,13 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -97,7 +99,7 @@ import kotlinx.coroutines.withContext
 
 /**
  * 思考摘要：一行行小标题（思考到哪了）和 Kavi 调工具前说的话，按先后排。左边一条细线串起来，像 ChatGPT 思考时那样。
- * 还在想的时候一直展开、最后一行带转圈；回答出来后按设置展开或收成一行，点标题切换。
+ * 还在想的时候一直展开、标亮当前一步；回答出来后按设置展开或收成一行，点标题切换。
  */
 @Composable
 internal fun ProgressSteps(steps: List<com.jack.ai.data.ThinkStep>, busy: Boolean, collapsed: Boolean) {
@@ -119,24 +121,25 @@ internal fun ProgressSteps(steps: List<com.jack.ai.data.ThinkStep>, busy: Boolea
             Column(Modifier.padding(start = 7.dp, top = 6.dp)) {
                 steps.forEachIndexed { i, s ->
                     val last = i == steps.lastIndex
-                    Row(Modifier.height(androidx.compose.foundation.layout.IntrinsicSize.Min)) {
-                        // 左边的线和圆点：摘要是空心小点，Kavi 说的话是实心点
-                        Box(Modifier.width(12.dp).fillMaxHeight()) {
-                            Box(Modifier.align(Alignment.TopCenter).padding(top = if (i == 0) 7.dp else 0.dp)
-                                .width(1.dp).fillMaxHeight().background(colors.outlineVariant))
-                            if (busy && last) CircularProgressIndicator(Modifier.align(Alignment.TopCenter).padding(top = 3.dp).size(10.dp), strokeWidth = 1.5.dp)
-                            else Box(Modifier.align(Alignment.TopCenter).padding(top = 5.dp).size(7.dp)
-                                .background(if (s.kind == "note") colors.primary else colors.surface, CircleShape)
-                                .border(1.dp, if (s.kind == "note") colors.primary else colors.outline, CircleShape))
-                        }
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            s.text,
-                            style = if (s.kind == "note") MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge,
-                            color = if (s.kind == "note") colors.onSurface else colors.onSurfaceVariant,
-                            modifier = Modifier.padding(bottom = if (last) 0.dp else 8.dp),
-                        )
-                    }
+                    val active = busy && last
+                    val note = s.kind == "note"
+                    val style = if (note) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.labelLarge
+                    Text(
+                        s.text, style = style, fontWeight = if (active) FontWeight.SemiBold else null,
+                        color = if (active || note) colors.onSurface else colors.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth().drawBehind {
+                            // 跟首行中心对齐，连线止于末节点；当前一步用静态主题色标记，不转圈。
+                            val x = if (layoutDirection == LayoutDirection.Ltr) 6.dp.toPx() else size.width - 6.dp.toPx()
+                            val center = Offset(x, style.lineHeight.toPx() / 2)
+                            val stroke = 1.dp.toPx()
+                            if (i > 0) drawLine(colors.outlineVariant, Offset(x, 0f), center, stroke)
+                            if (!last) drawLine(colors.outlineVariant, center, Offset(x, size.height), stroke)
+                            if (active) drawCircle(colors.primary.copy(alpha = 0.16f), 6.dp.toPx(), center)
+                            drawCircle(if (active || note) colors.primary else colors.outline, 3.5.dp.toPx(), center)
+                            if (!active && !note) drawCircle(colors.surface, 2.5.dp.toPx(), center)
+                        }.padding(start = 20.dp, bottom = if (last) 0.dp else 8.dp)
+                            .then(if (active) Modifier.semantics { stateDescription = "当前步骤" } else Modifier),
+                    )
                 }
             }
         }
