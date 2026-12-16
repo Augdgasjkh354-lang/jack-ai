@@ -72,7 +72,7 @@ object Backup {
             it.toByteArray().size > 255 }) { "备份路径无效或文件名过长" }
         val top = parts.first()
         if (top in SKIP_TOP) return false
-        require(top != PATH_INDEX && (parts.size == 1 || top !in setOf("prefs.json", Store.LEGACY_CONVS))) { "备份路径与保留文件冲突" }
+        require(top !in setOf(PATH_INDEX, MiniAppArchive.INDEX) && (parts.size == 1 || top !in setOf("prefs.json", Store.LEGACY_CONVS))) { "备份路径与保留文件冲突" }
         if (parts.size == 1) {
             require(!top.endsWith(".json.bak")) { "存在尚未恢复的数据副本，请先恢复后再备份" }
             return !VECTORS.matches(top) && !top.endsWith(".json.new") && !artifact(top)
@@ -124,7 +124,7 @@ object Backup {
         })
     }
 
-    fun export(ctx: Context, out: OutputStream) = Store(ctx).locked {
+    fun export(ctx: Context, out: OutputStream) = Store(ctx).locked { AppStudio.archive {
         require(!recoveryPending(ctx)) { "上次恢复尚未完成，请重新打开 Kavi 后再备份" }
         val dir = ctx.filesDir
         val stream = object : ZipOutputStream(out.buffered()) {
@@ -157,17 +157,25 @@ object Backup {
             put("prefs.json", store.exportPrefs().toByteArray())
             ConversationArchive.write(store, ctx.cacheDir, zip)
             var needsIndex = false
+            val appFiles = mutableListOf<String>()
             walkData(dir) { rel, file, emptyDir ->
                 if (!needsIndex) {
                     val parts = rel.split('/')
                     needsIndex = emptyDir || parts.size > 12 || parts.any(::artifact) ||
                         (parts.first() == "workspaces" && ".cache" in parts)
                 }
-                if (emptyDir) put("$rel/", byteArrayOf()) else put(rel, file)
+                if (emptyDir) put("$rel/", byteArrayOf()) else {
+                    put(rel, file)
+                    if (rel.startsWith("miniapps/")) appFiles += rel
+                }
             }
             if (needsIndex) put(PATH_INDEX, PATH_MAGIC.toByteArray())
+            MiniAppArchive.write(dir, appFiles)?.toByteArray()?.let {
+                require(it.size <= MiniAppArchive.MAX_INDEX) { "应用备份清单太大，备份没有写出" }
+                put(MiniAppArchive.INDEX, it)
+            }
         }
-    }
+    } }
 
     /** 应用启动时在加载数据与任务前调用；失败则不足以安全地打开部分恢复的数据。 */
     fun recover(ctx: Context) {
@@ -183,10 +191,10 @@ object Backup {
 
     fun recoveryPending(ctx: Context) = RestoreJournal(ctx.filesDir).recoveryPending()
 
-    data class RestoreResult(val files: Int, val settingsSaved: Boolean)
+    data class RestoreResult(val files: Int, val settingsSaved: Boolean, val appCopies: Int = 0)
 
     /** 先校验完整 ZIP（含目录和 CRC）并解析会话，才替换正在使用的数据。 */
-    fun import(ctx: Context, input: InputStream): RestoreResult = Store(ctx).locked {
+    fun import(ctx: Context, input: InputStream): RestoreResult = Store(ctx).locked { AppStudio.archive {
         val root = ctx.filesDir
         val journal = RestoreJournal(root)
         val incoming = journal.prepare()
@@ -218,8 +226,10 @@ object Backup {
                     entries[name] = true
                 }
             }
+            val apps = MiniAppArchive.stage(archive, incoming, root, paths)
+            entries.putAll(apps.entries)
             for (name in paths) {
-                if (name == "prefs.json" || ConversationArchive.isEntry(name)) continue
+                if (name == "prefs.json" || ConversationArchive.isEntry(name) || name in apps.consumed) continue
                 val file = File(archive, name)
                 if (name == "routines.json" || name == "workflows.json") pauseRestoredAutomations(file, name)
                 if (name == Store.WECHAT_ACTIVE) {
@@ -250,11 +260,11 @@ object Backup {
             store.invalidateConversations()
             // 设置不参与文件事务；不带走本机凭据、授权及安全开关。
             val settingsSaved = try { applyPrefs?.invoke(); true } catch (_: Exception) { false }
-            RestoreResult(paths.size, settingsSaved)
+            RestoreResult(paths.size, settingsSaved, apps.copied)
         } finally {
             journal.abandonStaging()
         }
-    }
+    } }
 
     private fun extract(packed: File, archive: File, maxTotal: Long, dirs: MutableSet<String>): Set<String> {
         var size = 0L
@@ -277,8 +287,9 @@ object Backup {
                 }
                 require(name !in folderRoots) { "备份不能把数据目录变成单个文件" }
                 require(!name.startsWith("${Store.CONV_DIR}/") || ConversationArchive.isEntry(name)) { "备份会话分片格式不受支持" }
-                require(name == PATH_INDEX || ConversationArchive.isEntry(name) || archivePath(name)) { "备份包含不应恢复的本机数据" }
+                require(name == PATH_INDEX || name == MiniAppArchive.INDEX || ConversationArchive.isEntry(name) || archivePath(name)) { "备份包含不应恢复的本机数据" }
                 if (name == PATH_INDEX) require(entry.size == PATH_MAGIC.length.toLong()) { "备份路径版本不支持" }
+                if (name == MiniAppArchive.INDEX) require(entry.size in 1..MiniAppArchive.MAX_INDEX.toLong()) { "应用备份清单过大或缺失" }
                 require(paths.add(name)) { "备份里有重名文件" }
                 require(entry.size in 0..MAX_ENTRY) { "备份里的「$name」超过单文件恢复上限" }
                 require(entry.size <= maxTotal - size) { "手机剩余空间不够恢复这个备份" }
@@ -293,7 +304,7 @@ object Backup {
                 require(actual == entry.size && crc.value == entry.crc) { "备份的文件不完整或校验失败" }
                 size += actual
                 if (name == PATH_INDEX) require(target.readText() == PATH_MAGIC) { "备份路径版本不支持" }
-                else if ('/' !in name && name.endsWith(".json") && !ConversationArchive.isEntry(name)) {
+                else if ('/' !in name && name.endsWith(".json") && name != MiniAppArchive.INDEX && !ConversationArchive.isEntry(name)) {
                     validateDataJson(name, target)
                 }
             }
@@ -353,17 +364,17 @@ object Backup {
     }
 
     /** 反悔支持新的事务副本；旧版本留下的副本仍可读。 */
-    fun restoreRollback(ctx: Context): Int = Store(ctx).locked {
+    fun restoreRollback(ctx: Context): Int = Store(ctx).locked { AppStudio.archive {
         val dir = ctx.filesDir
         val journal = RestoreJournal(dir)
         journal.recover()
         if (journal.hasCommittedPlan()) {
             val count = journal.undo()
             Store(ctx).invalidateConversations()
-            return@locked count
+            return@archive count
         }
         val old = File(dir, RestoreJournal.LAST)
-        if (!old.isDirectory) return@locked 0
+        if (!old.isDirectory) return@archive 0
         val staging = journal.prepare()
         try {
             val entries = linkedMapOf<String, Boolean>()
@@ -383,5 +394,5 @@ object Backup {
         } finally {
             journal.abandonStaging()
         }
-    }
+    } }
 }

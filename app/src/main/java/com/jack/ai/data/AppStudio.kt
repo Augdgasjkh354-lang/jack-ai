@@ -223,6 +223,12 @@ class AppStudio(val entry: File) {
     companion object {
         private val lock = Any()
         private val opened = mutableMapOf<File, Int>()
+
+        internal fun <T> archive(block: () -> T): T = synchronized(lock) {
+            check(opened.isEmpty()) { "请先关闭正在运行的工作室应用，再备份或恢复" }
+            block()
+        }
+
         fun bound(ctx: Context, conversation: String): AppStudio? {
             val home = MiniApps.root(ctx).listFiles().orEmpty().firstOrNull {
                 File(it, "developer").takeIf(File::isFile)?.readText() == conversation

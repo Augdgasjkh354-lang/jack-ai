@@ -119,8 +119,9 @@ class BackupFeature(core: AppCore, private val knowledge: KnowledgeFeature) : Fe
                         )
                         knowledge.resetIndex()
                         com.jack.ai.data.workflow.Workflows.reloadAfterRestore(app)
-                        if (result.settingsSaved) "已恢复备份；导入的自动任务已暂停，请检查后手动开启"
-                        else "数据已恢复，但本机设置没能保存；导入的自动任务保持暂停"
+                        val copies = if (result.appCopies > 0) "；${result.appCopies} 个旧备份应用已恢复为独立副本" else ""
+                        (if (result.settingsSaved) "已恢复备份；导入的自动任务已暂停，请检查后手动开启"
+                        else "数据已恢复，但本机设置没能保存；导入的自动任务保持暂停") + copies
                     } catch (_: Exception) {
                         core.requireRestartAfterRestore()
                         "数据已写入，但未能重新载入；请先退出 Kavi 并重新打开"
