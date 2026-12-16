@@ -253,32 +253,38 @@ object RemoteChat {
         }
         // 收尾：存对话、传文件、写最后一版回答（被停下也要写完）
         withContext(NonCancellable + Dispatchers.IO) {
+            val content = agent.content.toString().ifBlank { agent.lastRound } +
+                (if (stopped) "\n\n（已停止）" else "") +
+                (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
+            val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
+            val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
+            val reasoning = agent.reasoning.toString()
+            val trail = agent.trail.toList()
+            val finalSteps = allSteps()
+            val exactEnd = if (error == null && !stopped && notices.isEmpty()) DeepSeekReplay.capture(replayScope, terminal, body, reasoning, trail) else null
+            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = reasoning, model = actualKey ?: model,
+                trail = trail, files = files, error = error, steps = finalSteps.map { ThinkStep("note", it) },
+                appVersion = com.jack.ai.data.appVersion(ctx), deepSeekReplayEnd = exactEnd)
+            // 最后一次进度上传或文件上传可能长期阻塞，先在手机保存可核对的终态。
+            val warning = runCatching {
+                val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
+                saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked,
+                    updatedAt = System.currentTimeMillis()))
+                store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
+                    result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
+                    work = conv.work, remoteMode = conv.remoteMode))
+            }.exceptionOrNull()?.let { "手机端未能完整保存这条回答，请先保留网页结果。" }
             // 旧站点也能工作：等最后一次进度写完，不能让迟到的进度盖住最终回复。
             pusher.join()
             val uploaded = made.mapNotNull { f ->
                 if (!store.stillConnected(s) || !networkAllowed()) null else runCatching { client.upload(f, ToolSession.mimeOf(f.name)) }.getOrNull()
             }
-            if (uploaded.size < made.size) notices += "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。"
-            val content = agent.content.toString().ifBlank { agent.lastRound } +
-                (if (stopped) "\n\n（已停止）" else "") +
-                (if (notices.isNotEmpty()) "\n\n" + notices.joinToString("\n") { "ℹ️ $it" } else "")
-            // 网页只有一块正文。手机端单独显示错误，今日回顾也能识别未完成的回答。
-            val body = content + (error?.let { "\n\n出错了：$it" } ?: "")
-            runCatching { client.reply(m.id, body.ifBlank { "（没有生成内容）" }, allSteps(), uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
+            val warnings = listOfNotNull(warning,
+                "有 ${made.size - uploaded.size} 份文件未上传，请在手机端查看。".takeIf { uploaded.size < made.size })
+            val remoteBody = body.ifBlank { "（没有生成内容）" } +
+                warnings.joinToString("") { "\n\nℹ️ $it" }
+            runCatching { client.reply(m.id, remoteBody, finalSteps, uploaded, if (error != null && agent.content.isBlank()) "error" else "done",
                 actualKey?.let(catalog::receipt), deferDelivery = !networkAllowed()) }
-            val files = made.map { GeneratedFile(it.name, it.absolutePath, ToolSession.mimeOf(it.name), it.length()) }
-            val reasoning = agent.reasoning.toString()
-            val trail = agent.trail.toList()
-            val exactEnd = if (error == null && !stopped && notices.isEmpty()) DeepSeekReplay.capture(replayScope, terminal, body, reasoning, trail) else null
-            val answer = ChatMessage(id = answerId, role = "assistant", content = body, reasoning = reasoning, model = actualKey ?: model,
-                trail = trail, files = files, error = error, steps = allSteps().map { ThinkStep("note", it) },
-                appVersion = com.jack.ai.data.appVersion(ctx), deepSeekReplayEnd = exactEnd)
-            val latest = store.loadRemoteConvs().firstOrNull { it.id == convId } ?: conv
-            saveConv(store, latest.copy(messages = latest.messages + answer, skillTools = latest.skillTools + session.unlocked, updatedAt = System.currentTimeMillis()))
-            // App 里也能看到这一轮
-            store.addInbox(InboxItem(routineId = "remote", convId = convId, title = conv.title, prompt = m.text,
-                result = content, files = files, remote = true, answerId = answer.id, model = answer.model, error = error,
-                work = conv.work, remoteMode = conv.remoteMode))
             withContext(Dispatchers.Main) {
                 if (com.jack.ai.MainActivity.visible) (ctx.applicationContext as KaviApp).chatViewModel.mergeInbox()
             }

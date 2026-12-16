@@ -122,7 +122,8 @@ class Store(context: Context) {
     private fun atomicWrite(name: String, content: String) {
         val target = File(dir, name)
         val prev = File(dir, "$name.prev")
-        val checked = name.startsWith("$CONV_DIR/") || name == "inbox.json" || name == "routines.json" || target in pendingRepairs
+        val checked = name.startsWith("$CONV_DIR/") || name in setOf("inbox.json", "routines.json", "remote_convs.json") ||
+            target in pendingRepairs
         if (checked) {
             // 旧版 AtomicFile 遗留的 .bak 要先接回，否则下次读会把刚写的新内容盖掉。
             val bak = File(dir, "$name.bak")
