@@ -54,7 +54,7 @@ object MiniApps {
         .sortedWith(compareByDescending<Triple<File, Long, Long>> { it.second }.thenByDescending { it.third })
         .map { it.first }
 
-    private fun create(c: Context, block: (File) -> File): File {
+    private fun create(c: Context, block: (File) -> File): File = AppStudio.install {
         val dir = File(root(c), UUID.randomUUID().toString())
         val web = File(dir, "web")
         web.mkdirs()
@@ -62,7 +62,7 @@ object MiniApps {
             val f = block(web)
             require(f.isFile && f.parentFile == web && f.extension.equals("html", true)) { "入口必须是根目录的 HTML" }
             File(dir, "entry").writeText(f.name)
-            return f
+            f
         } catch (e: Exception) {
             dir.deleteRecursively()
             throw e
