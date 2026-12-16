@@ -17,6 +17,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.AfterClass
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.BeforeClass
@@ -82,6 +83,28 @@ class BrowserBenchTest {
         val failed = results.filter { it.modern.ok != true }
         assertTrue("CDP 新做法失败：" + failed.joinToString { it.page + "：" + it.modern.why },
             failed.isEmpty())
+    }
+
+    @Test
+    fun largeTableStopsAfterThousandNonemptyRows() = runBlocking {
+        chrome!!.open("about:blank").use { tab ->
+            tab.eval("""
+                document.body.innerHTML = '<table><thead><tr><th>序号</th></tr><tr><th>副标题</th></tr></thead>' +
+                    '<tbody><tr><td>  </td></tr>' +
+                    Array.from({length: 1000}, (_, i) => '<tr><td>' + (i + 1) + '</td></tr>').join('') +
+                    '</tbody><tfoot><tr><td>总计</td></tr></tfoot></table>';
+                window.extraReads = 0;
+                Object.defineProperty(document.querySelector('tfoot td'), 'innerText', {
+                    get() { window.extraReads++; return '总计'; }
+                });
+                0
+            """.trimIndent())
+            val result = tab.json(script + "\nwindow.__jack.extract('table', 0, 12000)")
+            val table = result.getValue("tables").jsonArray.single().jsonObject
+            assertEquals("序号", table.getValue("headers").jsonArray.single().jsonPrimitive.content)
+            assertEquals((1..1000).toList(), table.getValue("rows").jsonArray.map { it.jsonArray.single().jsonPrimitive.int })
+            assertEquals("不应读取截断线后的单元格", "0", tab.string("String(window.extraReads)"))
+        }
     }
 
     private suspend fun guarded(page: String, modern: Boolean): Check =
