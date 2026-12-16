@@ -15,6 +15,9 @@ import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.StandardOpenOption
 import kotlinx.serialization.Serializable
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 /** 下载记录里的一条：下载记录页列出来，能打开、分享、重下。uri 是 content:// 或 file://；path 是存在对话文件夹里时的路径。 */
 @Serializable
@@ -143,11 +146,15 @@ object Downloads {
             "是视频页面就用浏览器打开后 download_media；直接是文件就用 download_file。下好了告诉我存在哪。\n\n分享的原文：\n" + text.take(2000)
     }
 
+    // download_file 要等领取结果后才记账，不能拿队列完成数当记录版本。
+    private val revision = MutableStateFlow(0L)
+    internal val historyRevision = revision.asStateFlow()
+
     /** 记进下载记录（网址是 blob: / data: 的不记网址，重下不了）。 */
     fun log(ctx: Context, saved: Saved, url: String) = runCatching {
         Store(ctx.applicationContext).addDownloads(listOf(DownloadRecord(saved.name, saved.uri.toString(), saved.file?.absolutePath, saved.where,
             url.takeIf { it.startsWith("http", true) }.orEmpty(), saved.file?.length() ?: 0, saved.mime)))
-    }
+    }.onSuccess { revision.update { it + 1 } }
 
     /** 已经在手边的文件（拼好的视频之类）拷到手机「下载/Kavi」。 */
     fun copyToPhone(ctx: Context, f: File, mime: String, sub: String = ""): Saved {
