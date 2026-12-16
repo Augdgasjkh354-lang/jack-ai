@@ -17,6 +17,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
@@ -43,8 +44,12 @@ import kotlin.coroutines.resumeWithException
 
 /** 一次玩家授权只对应一个固定请求：不经过 Agent、备用模型、重试或工具执行器。 */
 internal object StudioAiTransport {
-    class Failure(val code: String, val usage: StreamEvent.Usage? = null, val costYuan: Double? = null) : Exception(code)
-    class Result(val body: JSONObject, val usage: StreamEvent.Usage?, val costYuan: Double?)
+    class Failure(val code: String, val usage: StreamEvent.Usage? = null, val costYuan: Double? = null) : Exception(code) {
+        val providerReportedCost: Boolean get() = costYuan != null && usage?.exactCost != null
+    }
+    class Result(val body: JSONObject, val usage: StreamEvent.Usage?, val costYuan: Double?) {
+        val providerReportedCost: Boolean get() = costYuan != null && usage?.exactCost != null
+    }
     class Prepared(
         val reserveYuan: Double, val maxOutputTokens: Int, val promptBound: Int,
         internal val ep: Endpoint, internal val payload: NativeRequest, internal val json: Boolean,
@@ -220,8 +225,16 @@ internal object StudioAiTransport {
     }
 
     private class Suggestion(var name: String = "", val args: StringBuilder = StringBuilder())
+    private enum class ChatWire { OPENAI, DEEPSEEK, COMPATIBLE }
+
     private class Answer(private val req: Prepared, private val onDelta: (String) -> Unit) {
         val ep = req.ep
+        private val host = ep.baseUrl.toHttpUrlOrNull()?.host
+        private val wire = when (host) {
+            "api.openai.com" -> ChatWire.OPENAI
+            "api.deepseek.com" -> ChatWire.DEEPSEEK
+            else -> ChatWire.COMPATIBLE
+        }
         private val parser = when (ApiFormat.of(ep)) {
             ApiFormat.GEMINI -> GeminiApi.Parser()
             ApiFormat.ANTHROPIC -> AnthropicApi.Parser()
@@ -230,8 +243,10 @@ internal object StudioAiTransport {
         private val text = StringBuilder()
         private val calls = sortedMapOf<Int, Suggestion>()
         private var finish = ""
+        private var ended = false
         private var complete = false
         private var usage: StreamEvent.Usage? = null
+        private var chatUsageFrame: JsonObject? = null
         private var emitted = 0
         private val price = if (ep.deepseek) Pricing.priceAt(ep, System.currentTimeMillis()) ?: req.ceiling else req.ceiling
         private var cacheWrites: Int? = null
@@ -271,40 +286,37 @@ internal object StudioAiTransport {
                     suggestion.args.append(ev.arguments)
                     if (calls.size > 16 || suggestion.name.length > 64 || suggestion.args.length > 64_000) throw Failure("invalid_response")
                 }
-                is StreamEvent.Usage -> usage = ev.takeIf { it.promptTokens > 0 && it.completionTokens > 0 }
-                is StreamEvent.Finish -> finish = ev.reason
-                is StreamEvent.Carry -> Unit
+                is StreamEvent.Usage -> usage = ev.takeIf { it.promptTokens > 0 && it.completionTokens >= 0 }
+                is StreamEvent.Finish, is StreamEvent.Carry -> Unit
             }
         }
 
         fun feed(line: String): Boolean {
             val raw = line.removePrefix("data:").trim()
-            if (raw == "[DONE]") return true
+            if (raw == "[DONE]") {
+                if (parser != null || finish.isEmpty()) throw Failure("ambiguous")
+                ended = true
+                return true
+            }
             val obj = Json.parseToJsonElement(raw).jsonObject
             if (obj["error"] is JsonObject) throw Failure("ambiguous")
-            if (parser != null) {
-                // 原生解析器也会暂存以前帧的用量；只采信终止帧本身提供的统计。
-                parser.feed(line).forEach { event ->
-                    if (event !is StreamEvent.Usage ||
-                        (parser is GeminiApi.Parser && obj["usageMetadata"] is JsonObject) ||
-                        (parser is AnthropicApi.Parser && ((obj["usage"] as? JsonObject)?.get("output_tokens") as? JsonPrimitive)?.intOrNull == event.completionTokens)
-                    ) accept(event)
-                }
-                return parser.finished
+            val native = parser
+            if (native != null) return feedNative(native, line, obj)
+            val choices = obj["choices"] as? JsonArray
+            val frameUsage = obj["usage"] as? JsonObject
+            if (finish.isNotEmpty()) {
+                // OpenAI 独立用量帧在结束原因之后；DeepSeek 的用量和结束原因同帧。
+                if (wire == ChatWire.DEEPSEEK || choices?.isEmpty() != true || frameUsage == null)
+                    throw Failure("ambiguous")
+                readChatUsage(frameUsage)
+                return false
             }
-            val choice = (obj["choices"] as? JsonArray)?.firstOrNull() as? JsonObject
+            val choice = choices?.firstOrNull() as? JsonObject
             if (choice?.get("error") is JsonObject) throw Failure("ambiguous")
-            choice?.get("finish_reason").str().takeIf { it.isNotEmpty() }?.let { finish = it }
-            if (finish.isNotEmpty()) (obj["usage"] as? JsonObject)?.let { u ->
-                val p = (u["prompt_tokens"] as? JsonPrimitive)?.intOrNull
-                val c = (u["completion_tokens"] as? JsonPrimitive)?.intOrNull
-                val details = u["prompt_tokens_details"] as? JsonObject
-                cacheWrites = (details?.get("cache_write_tokens") as? JsonPrimitive)?.intOrNull
-                val hit = (u["prompt_cache_hit_tokens"] as? JsonPrimitive)?.intOrNull
-                    ?: (details?.get("cached_tokens") as? JsonPrimitive)?.intOrNull
-                if (p != null && c != null) accept(StreamEvent.Usage(p, c, hit.knownCacheHit(p),
-                    exactCost = if (ep.baseUrl.toHttpUrlOrNull()?.host == "openrouter.ai")
-                        DeepSeekClient().exactCostOf(ep, u)?.takeIf { it.isFinite() && it > 0 } else null))
+            val reason = choice?.get("finish_reason").str()
+            if (reason.isNotEmpty()) {
+                finish = reason
+                if (frameUsage != null && wire != ChatWire.OPENAI) readChatUsage(frameUsage)
             }
             val delta = choice?.get("delta") as? JsonObject ?: return false
             accept(StreamEvent.Text("", delta["content"].str()))
@@ -317,8 +329,70 @@ internal object StudioAiTransport {
             return false
         }
 
+        private fun readChatUsage(frame: JsonObject) {
+            val previous = chatUsageFrame
+            if (previous != null) {
+                if (frame != previous) throw Failure("ambiguous")
+                return
+            }
+            chatUsageFrame = frame
+            val p = (frame["prompt_tokens"] as? JsonPrimitive)?.intOrNull ?: return
+            val c = (frame["completion_tokens"] as? JsonPrimitive)?.intOrNull ?: return
+            val details = frame["prompt_tokens_details"] as? JsonObject
+            cacheWrites = (details?.get("cache_write_tokens") as? JsonPrimitive)?.intOrNull
+            val hit = (frame["prompt_cache_hit_tokens"] as? JsonPrimitive)?.intOrNull
+                ?: (details?.get("cached_tokens") as? JsonPrimitive)?.intOrNull
+            // BYOK 的 usage.cost 只反映 OpenRouter 自己收的费用，不代表第三方模型账单。
+            val exact = if (host == "openrouter.ai" && frame["is_byok"] != JsonPrimitive(true))
+                (frame["cost"] as? JsonPrimitive)?.doubleOrNull?.let { it * Pricing.USD_TO_CNY }
+                    ?.takeIf { it.isFinite() && it >= 0 } else null
+            accept(StreamEvent.Usage(p, c, hit.knownCacheHit(p), exactCost = exact))
+        }
+
+        private fun feedNative(native: SseParser, line: String, obj: JsonObject): Boolean {
+            val anthropic = native is AnthropicApi.Parser
+            val type = obj["type"].str()
+            val reason = if (anthropic) {
+                if (type == "message_delta") (obj["delta"] as? JsonObject)?.get("stop_reason").str() else ""
+            } else {
+                val candidate = (obj["candidates"] as? JsonArray)?.firstOrNull() as? JsonObject
+                candidate?.get("finishReason").str()
+            }
+            if (finish.isNotEmpty() &&
+                (reason.isNotEmpty() || type == "message_start" || type.startsWith("content_block_") ||
+                    type == "message_delta" && obj["usage"] is JsonObject)) throw Failure("ambiguous")
+
+            native.feed(line).forEach { event ->
+                if (event is StreamEvent.Usage) {
+                    // 原生解析器会暂存中途统计并把缺字段当 0；只有终态明确报告的 0 才算已知。
+                    val u = obj[if (anthropic) "usage" else "usageMetadata"] as? JsonObject
+                    val output = u?.get(if (anthropic) "output_tokens" else "candidatesTokenCount")
+                    val reported = (output as? JsonPrimitive)?.intOrNull
+                    val thoughts = if (anthropic || u?.containsKey("thoughtsTokenCount") != true) 0
+                        else (u["thoughtsTokenCount"] as? JsonPrimitive)?.intOrNull
+                    if (reason.isNotEmpty() && reported != null && reported >= 0 && thoughts != null && thoughts >= 0 &&
+                        reported.toLong() + thoughts == event.completionTokens.toLong()) accept(event)
+                } else accept(event)
+            }
+            // 聊天用的解析器可能把“有工具块”当成正常结束，工作室只按原始原因判断。
+            if (reason.isNotEmpty()) finish = if (anthropic) when (reason) {
+                "end_turn", "stop_sequence" -> "stop"
+                "tool_use" -> "tool_calls"
+                "max_tokens", "model_context_window_exceeded" -> "length"
+                else -> "invalid"
+            } else when (reason) {
+                "STOP" -> "stop"
+                "MAX_TOKENS" -> "length"
+                else -> "invalid"
+            }
+            ended = native.finished
+            return ended
+        }
+
         fun result(): Result {
-            if (finish.isEmpty() || parser?.finished == false) throw Failure("ambiguous")
+            // 兼容地址有只发 finish_reason 再正常结束 HTTP 的实现；断流异常不会进这里。
+            if (finish.isEmpty() || (!ended && (parser != null || wire != ChatWire.COMPATIBLE)))
+                throw Failure("ambiguous")
             complete = true
             if (finish == "length" || (usage?.completionTokens ?: 0) > req.maxOutputTokens) throw Failure("truncated")
             if (finish !in setOf("stop", "tool_calls") || (calls.isEmpty() && (finish == "tool_calls" || text.isBlank()))) throw Failure("invalid_response")
