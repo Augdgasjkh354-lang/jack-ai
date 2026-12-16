@@ -222,6 +222,11 @@ object Backup {
                 if (name == "prefs.json" || ConversationArchive.isEntry(name)) continue
                 val file = File(archive, name)
                 if (name == "routines.json" || name == "workflows.json") pauseRestoredAutomations(file, name)
+                if (name == Store.WECHAT_ACTIVE) {
+                    // 请求防重断点不随备份走，不能把已经领取的批次当作全新的请求自动运行。
+                    val contents = Json.parseToJsonElement(file.readText()) as JsonObject
+                    file.writeText(JsonObject(contents + ("reviewOnly" to JsonPrimitive(true))).toString())
+                }
                 val target = File(incoming, name)
                 target.parentFile?.mkdirs()
                 if (!file.renameTo(target)) throw IOException("无法准备恢复文件")
@@ -308,6 +313,9 @@ object Backup {
             "library.json" -> json.decodeFromString(ListSerializer(LibraryDoc.serializer()), text)
             "flashcards.json" -> json.decodeFromString(ListSerializer(Flashcard.serializer()), text)
             "remote_convs.json" -> json.decodeFromString(ListSerializer(Conversation.serializer()), text)
+            Store.WECHAT_ACTIVE -> json.decodeFromString(WeChatBatch.serializer(), text).also {
+                require(it.id.isNotBlank() && it.messages.isNotEmpty()) { "备份存在无法核对的微信批次" }
+            }
             else -> json.parseToJsonElement(text)
         }
     }

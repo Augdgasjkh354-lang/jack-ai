@@ -35,6 +35,8 @@ class Store(context: Context) {
             extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST)
         /** 用量页列出最近多少次请求。 */
         const val RECENT_REQUESTS = 300
+        internal const val WECHAT_ACTIVE = "wechat_inflight.json"
+        private const val WECHAT_PENDING = "wechat_pending.json"
         const val CONV_DIR = "conversations"
         const val LEGACY_CONVS = "conversations.json"
         /** 拆分前的旧对话文件留几天。 */
@@ -122,7 +124,7 @@ class Store(context: Context) {
     private fun atomicWrite(name: String, content: String) {
         val target = File(dir, name)
         val prev = File(dir, "$name.prev")
-        val checked = name.startsWith("$CONV_DIR/") || name in setOf("inbox.json", "routines.json", "remote_convs.json") ||
+        val checked = name.startsWith("$CONV_DIR/") || name in setOf("inbox.json", "routines.json", "remote_convs.json", WECHAT_PENDING) ||
             target in pendingRepairs
         if (checked) {
             // 旧版 AtomicFile 遗留的 .bak 要先接回，否则下次读会把刚写的新内容盖掉。
@@ -422,26 +424,47 @@ class Store(context: Context) {
         ready
     }
 
-    /** 攒着等 Kavi 看的微信消息。同一个人十分钟内的同一句话只留一条（微信会重发同一条通知）。返回是不是新的。 */
+    /** 攒着等 Kavi 看的微信消息。去重也要检查已经领取、还没有完成的批次。 */
     fun addWeChat(m: WeChatMsg): Boolean = synchronized(LOCK) {
-        val list = loadUnlocked("wechat_pending.json", WeChatMsg.serializer())
-        if (list.any { it.from == m.from && it.text == m.text && m.at - it.at < 10 * 60_000L }) return false
-        // 太久没处理（比如一直没网）也不无限攒：留最新的 300 条
-        atomicWrite("wechat_pending.json", json.encodeToString(ListSerializer(WeChatMsg.serializer()), (list + m).takeLast(300)))
+        val list = loadUnlocked(WECHAT_PENDING, WeChatMsg.serializer())
+        // 损坏的旧回执会阻止执行，但不应因此吞掉后续收到的新通知。
+        val active = runCatching { readWeChat() }.getOrNull()
+        fun same(it: WeChatMsg) = it.from == m.from && it.text == m.text && m.at - it.at < 10 * 60_000L
+        if (list.any(::same) || active?.messages?.any(::same) == true) return false
+        // 太久没处理（比如一直没网）也不无限攒：留最新的 300 条，独立保留已领取批次。
+        save(WECHAT_PENDING, WeChatMsg.serializer(), (list + m).takeLast(300))
         true
     }
 
-    /** 取出并清空攒着的微信消息。 */
-    fun takeWeChat(): List<WeChatMsg> = synchronized(LOCK) {
-        val list = loadUnlocked("wechat_pending.json", WeChatMsg.serializer())
-        if (list.isNotEmpty()) AtomicFile(File(dir, "wechat_pending.json")).delete()
-        list
+    private fun readWeChat(): WeChatBatch? {
+        val f = File(dir, WECHAT_ACTIVE)
+        if (!f.exists()) return null
+        return try {
+            json.decodeFromString(WeChatBatch.serializer(), SafeFile.readText(f)).also {
+                if (it.id.isBlank() || it.messages.isEmpty()) throw java.io.IOException("微信批次记录不完整")
+            }
+        } catch (e: Exception) {
+            throw java.io.IOException("无法核对微信批次，未发起新执行", e)
+        }
     }
 
-    /** 这批没处理成，放回去下次再看（排在新来的前面）。 */
-    fun putBackWeChat(batch: List<WeChatMsg>) = synchronized(LOCK) {
-        val list = batch + loadUnlocked("wechat_pending.json", WeChatMsg.serializer())
-        atomicWrite("wechat_pending.json", json.encodeToString(ListSerializer(WeChatMsg.serializer()), list.takeLast(300)))
+    internal fun claimWeChat(): WeChatBatch? = synchronized(LOCK) {
+        val pending = loadUnlocked(WECHAT_PENDING, WeChatMsg.serializer())
+        val previous = readWeChat()
+        val batch = previous ?: if (pending.isEmpty()) return@synchronized null else {
+            WeChatBatch(newId(), System.currentTimeMillis(), pending).also {
+                SafeFile.writeText(File(dir, WECHAT_ACTIVE), json.encodeToString(WeChatBatch.serializer(), it))
+            }
+        }
+        // 两步之间被杀也没关系：已领取的批次仍是唯一权威，只去掉尚未挪完的相同消息。
+        val claimed = batch.messages.toHashSet()
+        if (pending.any { it in claimed }) save(WECHAT_PENDING, WeChatMsg.serializer(), pending.filterNot { it in claimed })
+        batch
+    }
+
+    internal fun finishWeChat(id: String) = synchronized(LOCK) {
+        if (readWeChat()?.id == id) java.nio.file.Files.deleteIfExists(File(dir, WECHAT_ACTIVE).toPath())
+        Unit
     }
 
     fun loadUsage() = load("usage.json", UsageDay.serializer())
