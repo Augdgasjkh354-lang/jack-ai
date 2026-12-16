@@ -40,6 +40,9 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.nio.channels.FileChannel
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
 
 /**
  * 回一条从站点来的消息（用户在 iPhone、电脑上问的）：和手机上的 Chat 一样，记忆、文件、邮件、浏览器、技能都能用。
@@ -108,8 +111,14 @@ object RemoteChat {
             checkNextStep()
             runCatching {
                 // 文件名是网页端传来的：先清洗，免得 ../ 把文件写到 remote_in 之外（比如 shared_prefs）
-                val local = client.download(f, File(ctx.cacheDir, "remote_in/${System.nanoTime()}/${com.jack.ai.data.Workspace.safeName(f.name)}"))
-                if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local)) else Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true)
+                val scratch = File(ctx.cacheDir, "remote_in/${java.util.UUID.randomUUID()}")
+                try {
+                    val local = client.download(f, File(scratch, com.jack.ai.data.Workspace.safeName(f.name)))
+                    if (f.isImage()) Attachments.importImage(ctx, Uri.fromFile(local))
+                    else publishRemoteOriginal(Attachments.importFile(ctx, Uri.fromFile(local), keepOriginal = true), wsDir)
+                } finally {
+                    scratch.deleteRecursively()
+                }
             }.onFailure { notices += "文件「${f.name}」没取到：${it.message}" }.getOrNull()
         }
         val now = System.currentTimeMillis()
@@ -276,6 +285,23 @@ object RemoteChat {
         "【Remote】The user is asking from another device (iPhone or computer) through the Kavi remote site, not on this phone. " +
             "Files you create are sent to that device. Anything that needs confirmation is asked on that device." +
             (if (conv.work) " Ask questions in text. Do not promise automatic resumption or local goal tracking." else "") + "\n"
+    }
+
+    /** 收下原件再保存这条消息：暂存目录不会随备份走，也不属于模型可读的对话文件夹。 */
+    internal fun publishRemoteOriginal(attachment: Attachment, dir: File): Attachment {
+        if (attachment.path.isBlank()) return attachment // 大文件按导入约定只保留可提取的文本。
+        val temp = File(attachment.path)
+        if (!temp.isFile) throw java.io.IOException("文件原件未能保存")
+        FileChannel.open(temp.toPath(), StandardOpenOption.WRITE).use { it.force(true) }
+        val saved = synchronized(com.jack.ai.data.Workspace) {
+            val out = com.jack.ai.data.Workspace.uniqueFile(dir, attachment.name)
+            Files.createLink(out.toPath(), temp.toPath()) // 同一卷，若同名被占不会覆盖。
+            FileChannel.open(dir.toPath(), StandardOpenOption.READ).use { it.force(true) }
+            out
+        }
+        temp.delete()
+        temp.parentFile?.delete()
+        return attachment.copy(path = saved.absolutePath)
     }
 
     private fun RemoteFile.isImage() = type.startsWith("image/") || Regex("\\.(png|jpe?g|gif|webp)$", RegexOption.IGNORE_CASE).containsMatchIn(name)
