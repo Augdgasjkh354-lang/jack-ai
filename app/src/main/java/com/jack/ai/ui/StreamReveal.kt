@@ -9,12 +9,14 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import kotlinx.coroutines.flow.first
 
 /**
  * 让回答柔和地流出来：模型一次吐一大段，屏幕上按打字的节奏一点点放出来。
@@ -60,7 +62,6 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
     // 上次长字的时刻：模型写完（streaming 变了、下面重开）时接着用，墨迹不会闪一下变实再变淡
     val grewAt = remember(id) { longArrayOf(0L) }
     val latest by rememberUpdatedState(full)
-    val live by rememberUpdatedState(streaming)
     // 列表换页时同一条消息可能短暂显示两次，按显示实例计数。
     if (len < full.length) DisposableEffect(id) {
         StreamReveal.pending[id] = (StreamReveal.pending[id] ?: 0) + 1
@@ -69,10 +70,9 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
             if (left == 0) StreamReveal.pending.remove(id) else StreamReveal.pending[id] = left
         }
     }
-    // 追上正文、墨迹干透就停止取帧。下一段到达时从原来的字数继续。
-    val moving = len != full.length || tail > 0f
-    LaunchedEffect(id, streaming, ink, moving) {
-        if (!moving && !streaming) return@LaunchedEffect
+    // 追上正文、墨迹干透就停止取帧。新字和干透落在同一帧时，条件可能一直为真，
+    // 不能让协程自行退出后等重组重启，否则新字会一直藏到请求结束。
+    if (streaming || len != full.length || tail > 0f) LaunchedEffect(id, streaming, ink) {
         var acc = 0.0
         var last = 0L
         while (true) {
@@ -87,11 +87,14 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
             val backlog = target - len
             if (backlog <= 0) {
                 StreamReveal.shown[id] = len
-                if (tail <= 0f) break
                 acc = 0.0
+                if (tail <= 0f) {
+                    snapshotFlow { latest.length }.first { it != len }
+                    last = 0L
+                }
                 continue
             }
-            acc += StreamReveal.charsPerSecond(backlog, live) * dt
+            acc += StreamReveal.charsPerSecond(backlog, streaming) * dt
             val step = acc.toInt()
             if (step > 0) {
                 acc -= step
@@ -104,7 +107,6 @@ fun rememberRevealedInk(id: String, full: String, streaming: Boolean): RevealedI
                 if (ink) tail = INK_TAIL
             }
         }
-        tail = 0f
     }
     return RevealedInk(if (len >= full.length) full else full.substring(0, len), tail)
 }

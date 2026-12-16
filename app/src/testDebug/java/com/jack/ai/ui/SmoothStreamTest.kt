@@ -78,6 +78,23 @@ class SmoothStreamTest {
     }
 
     @Test
+    fun nextChunkOnTheFrameInkDriesStillRevealsWhileLive() {
+        var full by mutableStateOf("首")
+        lateinit var shown: RevealedInk
+        rule.mainClock.autoAdvance = false
+        rule.setContent { shown = rememberRevealedInk("dry", full, true) }
+        // 最后一个字出来后第 18 帧是 288ms，下一帧墨迹干透（300ms）。
+        repeat(24) {
+            if (shown.tail <= 0f || shown.tail >= 1f) rule.mainClock.advanceTimeByFrame()
+        }
+        assertTrue("还剩 ${shown.tail} 个字", shown.tail > 0f && shown.tail < 1f)
+        androidx.compose.runtime.snapshots.Snapshot.withMutableSnapshot { full += "段之后还有正文" }
+        rule.mainClock.advanceTimeBy(600)
+        assertEquals(full, shown.text)
+        assertFalse(StreamReveal.pending.containsKey("dry"))
+    }
+
+    @Test
     fun motionChangesDuringAnswerPreserveText() {
         var saving by mutableStateOf(false)
         var reduced by mutableStateOf(false)
