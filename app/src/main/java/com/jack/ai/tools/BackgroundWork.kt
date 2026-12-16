@@ -26,6 +26,8 @@ import com.jack.ai.data.background.BackgroundPolicy
 import com.jack.ai.data.endpoint
 import com.jack.ai.data.globalAllowed
 import com.jack.ai.data.workMemoryAllowed
+import com.jack.ai.data.projectScope
+import com.jack.ai.data.checkpointKey
 import com.jack.ai.data.fullAuth
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
@@ -109,25 +111,29 @@ suspend fun runBackgroundWork(
 ): TaskResult {
     val checkpoint = TaskCheckpoint.file(ctx.filesDir, r.id)
     val prompt = r.prompt.ifBlank { r.title }
-    val cpKey = goalId ?: TaskCheckpoint.keyOf((brief ?: "") + prompt)
+    val host = BackgroundToolHost(ctx)
+    val store = host.store
+    val source = r.projectScope(store.loadProjects())
+    val cpKey = goalId ?: r.checkpointKey((brief ?: "") + prompt, source)
     val cpRun = goalId ?: runId
-    val previous = TaskCheckpoint.resume(checkpoint, cpKey, cpRun, prompt.takeIf { brief == null && goalId == null }, r.id)
+    val previous = TaskCheckpoint.resume(checkpoint, cpKey, cpRun, prompt.takeIf { brief == null && goalId == null && source == null }, r.id)
     // 上次已拿到结果，仅交付。这里不能先要求网络、模型凭据或预算，也不能重复扣费。
     if (cpRun != null && previous?.answer != null && previous.roundId == goalRoundId) {
         return TaskResult(previous.answer, previous.files, spent = previous.spent)
     }
-    val host = BackgroundToolHost(ctx)
-    val store = host.store
     val s = store.loadSettings()
     // 用当前选的模型；第三方的（c: 开头）多半是聊天时临时换的、没标价格，定时任务不跟着它跑
     val ep = s.endpoint(model ?: s.backgroundModel.ifBlank { null } ?: s.model.takeIf { !it.startsWith("c:") } ?: com.jack.ai.data.MODEL_FLASH)?.takeIf { it.apiKey.isNotBlank() } ?: s.backgroundEndpoint()
         ?: return TaskResult(NO_KEY, status = TaskStatus.NEEDS_SETUP)
     com.jack.ai.data.Quota.blocked(ctx, s)?.let { return TaskResult(com.jack.ai.data.Quota.message(it) + "，这次没跑。", status = TaskStatus.FAILED) }
     val stored = store.loadConversation(r.convId)
-    val conv = (stored ?: Conversation(id = r.convId, title = "⏰ " + r.title)).copy(work = true, ownLife = true)
+    if (source != null && stored?.projectId != null && stored.projectId != source.id)
+        throw TaskCheckpoint.Blocked("任务结果与来源项目不一致，请在原项目核对后重新安排。")
+    val conv = (stored ?: Conversation(id = r.convId, title = "⏰ " + r.title))
+        .copy(projectId = source?.id ?: stored?.projectId, work = true, ownLife = true)
     val skills = s.activeSkills()
     // 项目里设的任务：工具也要知道在哪个项目（隐私项目的隔离、项目资料的检索都靠它）
-    val project = conv.projectId?.let { id -> store.loadProjects().firstOrNull { it.id == id } }
+    val project = source ?: conv.projectId?.let { id -> store.loadProjects().firstOrNull { it.id == id } }
     // allow 筛过的工具列表；use_skill 打开了新技能时重算（见下面 retool）
     fun toolsFor(unlocked: Set<String>) = PromptBuilder.toolSet(s, skills, conv, project, unlocked)?.let { all ->
         kotlinx.serialization.json.JsonArray(all.filter { t ->
@@ -174,6 +180,8 @@ suspend fun runBackgroundWork(
     fun checkpointNow(requesting: Boolean = false, answer: String? = null) = TaskCheckpoint.save(
         checkpoint, cpKey, messages, spent, run = cpRun, requesting = requesting, files = files, answer = answer, roundId = goalRoundId)
     fun allowed(tool: String? = null) {
+        if (!r.sourceProjects.isNullOrEmpty() && r.projectScope(store.loadProjects())?.id != source?.id)
+            throw TaskCheckpoint.Blocked("任务的项目隐私范围已变更，请核对后继续。")
         if (cpRun == null) return
         val state = BackgroundPolicy.evaluate(ctx)
         if (!TaskCheckpoint.permitted(state, tool)) throw TaskCheckpoint.Blocked(state.reason ?: "后台运行条件不满足，请稍后继续。")

@@ -297,6 +297,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 currentId = if (s.currentId == id) null else s.currentId,
             )
         }
+        if (conv != null) core.recordConversationDeletes(listOf(id))
         // 上一个删的不等了，现在就清掉
         deletedConv?.let { d -> d.cleanup?.cancel(); purge(d.conv) }
         deletedConv = conv?.let { c ->
@@ -338,15 +339,28 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearAll() {
-        jobs.values.forEach { it.cancel() }
-        val all = _state.value.conversations.flatMap { it.messages }
-        _state.update { it.copy(conversations = emptyList(), currentId = null) }
-        files.cleanup(all)
-        viewModelScope.launch(core.ioSerial) {
-            Workspace.root(getApplication<Application>()).listFiles()?.filterNot { it.name.startsWith("p_") }?.forEach { it.deleteRecursively() }
-            com.jack.ai.data.Checkpoints.root(getApplication<Application>()).listFiles()?.filterNot { it.name.startsWith("p_") }?.forEach { it.deleteRecursively() }
+        viewModelScope.launch {
+            val disk = try {
+                withContext(core.ioSerial) { store.conversationsForDeletion() }
+            } catch (_: java.io.IOException) {
+                core.toast("部分对话暂时读不出来，未清空。请检查存储后重试")
+                return@launch
+            }
+            if (restoring.value) return@launch
+            jobs.values.forEach { it.cancel() }
+            val removed = (_state.value.conversations + disk).distinctBy { it.id }
+            _state.update { it.copy(conversations = emptyList(), currentId = null) }
+            core.recordConversationDeletes(removed.map { it.id })
+            try {
+                withContext(core.ioSerial) { core.saveConversationState() }
+            } catch (_: java.io.IOException) {
+                core.toast("未能确认所有对话已清空，附件仍保留。请检查存储")
+                return@launch
+            }
+            files.cleanup(removed.flatMap { it.messages })
+            removed.filter { it.projectId == null }.forEach { files.deleteWorkspace(it.id) }
+            core.refreshWidget()
         }
-        persist()
     }
 
     // ---------- 发消息 ----------

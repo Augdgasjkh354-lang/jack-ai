@@ -253,14 +253,24 @@ class Store(context: Context) {
         conversationFile(convFile(id), convCache)?.takeIf { it.id == id }
     }
 
-    private fun loadConversationFiles(activeOnly: Boolean = false): ArrayList<Conversation> {
+    private fun loadConversationFiles(activeOnly: Boolean = false, requireComplete: Boolean = false): ArrayList<Conversation> {
         migrateLegacyConversations()
         val cache = convCache
         // 写到一半被杀时正式文件可能暂时只剩 .bak / .new，AtomicFile 读的时候会接上，所以这两种也算
-        val names = convDir.list().orEmpty().asSequence().map { it.removeSuffix(".bak").removeSuffix(".new") }.filter { it.endsWith(".json") }.toSet()
+        val entries = convDir.list()
+        if (requireComplete && (entries == null && convDir.exists() || File(dir, LEGACY_CONVS).exists()))
+            throw java.io.IOException("对话目录或旧记录还不能完整读取")
+        val names = entries.orEmpty().asSequence().map {
+            val name = it.removeSuffix(".bak").removeSuffix(".new")
+            if (requireComplete) name.removeSuffix(".prev") else name
+        }.filter { it.endsWith(".json") }.toSet()
         val out = if (activeOnly) ArrayList<Conversation>() else ArrayList<Conversation>(names.size)
         for (name in names) {
-            val conv = conversationFile(File(convDir, name), cache) ?: continue
+            val conv = conversationFile(File(convDir, name), cache)
+            if (conv == null) {
+                if (requireComplete) throw java.io.IOException("部分对话还不能完整读取")
+                continue
+            }
             if (!activeOnly || conv.goal?.status == "active") out += conv
         }
         cache.keys.retainAll(names)
@@ -272,8 +282,7 @@ class Store(context: Context) {
         val old = loadConversation(c.id)
         if (old == null) {
             val f = convFile(c.id)
-            if (f.exists() || File(convDir, "${f.name}.bak").exists())
-                throw java.io.IOException("无法核对原对话编号，已停止写入")
+            if (conversationPending(f)) throw java.io.IOException("无法核对原对话编号，已停止写入")
         }
         val next = if (old != null && old.goalChangedAt > c.goalChangedAt)
             c.copy(goal = old.goal, goalChangedAt = old.goalChangedAt) else c
@@ -285,26 +294,43 @@ class Store(context: Context) {
         loadConversationFiles().apply { sortByDescending { it.updatedAt } }
     }
 
+    internal fun conversationsForDeletion(): List<Conversation> = synchronized(LOCK) {
+        loadConversationFiles(requireComplete = true)
+    }
+
     /** 进程启动只给还在进行的目标排序，保持原来的调度顺序。 */
     internal fun activeGoalConversations(): List<Conversation> = synchronized(LOCK) {
         loadConversationFiles(activeOnly = true).apply { sortByDescending { it.updatedAt } }
     }
 
     /**
-     * 存下全部对话：只写内容变了的，列表里没有的删掉。
+     * 缺项可能是读取失败或进程里还没同步，不能据此删磁盘文件。只清理用户明确删除的已知对话。
      * 思路来自 deepseek-ai/deepseek-harness packages/goal/goal/，MIT。后台更新的目标不能被前台旧快照盖掉。
      */
-    fun saveConversations(list: List<Conversation>) = synchronized(LOCK) {
-        val disk = loadConversationFiles().associateBy { it.id }
+    fun saveConversations(list: List<Conversation>, deletedIds: Set<String> = emptySet()) = synchronized(LOCK) {
+        migrateLegacyConversations()
         val keep = HashSet<String>()
         for (c in list) {
             if (!keep.add(c.id)) continue
-            val old = disk[c.id]
+            val f = convFile(c.id)
+            val old = conversationFile(f, convCache)
+            if (old?.id?.let { it != c.id } == true || old == null && conversationPending(f))
+                throw java.io.IOException("无法核对原对话编号，已停止写入")
             val next = if (old != null && old.goalChangedAt > c.goalChangedAt) c.copy(goal = old.goal, goalChangedAt = old.goalChangedAt) else c
             if (old != next) writeConv(next)
         }
-        disk.keys.filter { it !in keep }.forEach { deleteConv(it) }
+        for (id in deletedIds - keep) {
+            val f = convFile(id)
+            val old = conversationFile(f, convCache)
+            if (old?.id == id) deleteConv(id)
+            else if (old == null && conversationPending(f))
+                throw java.io.IOException("原对话暂不可读，未删除")
+        }
     }
+
+    private fun conversationPending(file: File) = file.exists() ||
+        File(convDir, "${file.name}.bak").exists() || File(convDir, "${file.name}.new").exists() ||
+        File(convDir, "${file.name}.prev").exists()
 
     /** 只读快照。不能让普通读取时的迁移、修复或忽略坏文件，把有缺口的备份报成成功。 */
     internal fun <T> withArchiveSource(block: (File) -> T): T = synchronized(LOCK) { block(dir) }
@@ -314,7 +340,7 @@ class Store(context: Context) {
         migrateLegacyConversations()
         val f = convFile(id)
         val conv = conversationFile(f, convCache)
-            ?: fallback?.takeUnless { f.exists() || File(convDir, "${f.name}.bak").exists() } ?: return@synchronized null
+            ?: fallback?.takeUnless { conversationPending(f) } ?: return@synchronized null
         if (conv.id != id) return@synchronized null
         val next = conv.copy(goal = transform(conv.goal), goalChangedAt = maxOf(System.currentTimeMillis(), conv.goalChangedAt + 1))
         writeConv(next)
@@ -384,13 +410,15 @@ class Store(context: Context) {
     }
 
     /** 合并落盘成功后才清空。在同一把锁里完成，避免把刚到的下一批一起删掉。 */
-    fun takeInbox(beforeClear: (List<InboxItem>) -> Unit = {}): List<InboxItem> = synchronized(LOCK) {
-        val list = loadUnlocked("inbox.json", InboxItem.serializer())
-        if (list.isNotEmpty()) {
-            beforeClear(list)
-            AtomicFile(File(dir, "inbox.json")).delete()
+    fun takeInbox(accept: (InboxItem) -> Boolean = { true },
+                  beforeClear: (List<InboxItem>) -> Unit = {}): List<InboxItem> = synchronized(LOCK) {
+        val (ready, held) = loadUnlocked("inbox.json", InboxItem.serializer()).partition(accept)
+        if (ready.isNotEmpty()) {
+            beforeClear(ready)
+            if (held.isEmpty()) AtomicFile(File(dir, "inbox.json")).delete()
+            else save("inbox.json", InboxItem.serializer(), held)
         }
-        list
+        ready
     }
 
     /** 攒着等 Kavi 看的微信消息。同一个人十分钟内的同一句话只留一条（微信会重发同一条通知）。返回是不是新的。 */

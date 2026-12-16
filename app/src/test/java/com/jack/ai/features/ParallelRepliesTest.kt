@@ -1,9 +1,11 @@
 package com.jack.ai.features
 
 import android.app.Application
+import android.content.ContextWrapper
 import com.jack.ai.WorkService
 import com.jack.ai.KaviApp
 import com.jack.ai.UiState
+import com.jack.ai.data.Backup
 import com.jack.ai.data.ChatMessage
 import com.jack.ai.data.Conversation
 import com.jack.ai.data.Project
@@ -23,6 +25,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -37,11 +41,16 @@ class ParallelRepliesTest {
         val core = AppCore(app, Store(app), this)
         val old = Conversation(id = "old", messages = listOf(ChatMessage(role = "user", content = "刚发")))
         val next = old.copy(id = "new")
+        val source = object : ContextWrapper(app) {
+            override fun getFilesDir() = File(app.cacheDir, "fixture-backup-source").apply { mkdirs() }
+        }
+        Store(source).saveConversations(listOf(next))
+        val backup = ByteArrayOutputStream().also { Backup.export(source, it) }.toByteArray()
         core.state.value = UiState(conversations = listOf(old))
         core.persist()
         core.withRestore {
             assertEquals(listOf("old"), core.store.loadConversations().map { it.id })
-            core.store.saveConversations(listOf(next))
+            Backup.import(app, backup.inputStream())
             core.state.value = UiState(conversations = listOf(next))
         }
         assertEquals(listOf("new"), core.store.loadConversations().map { it.id })
